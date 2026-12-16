@@ -1,0 +1,220 @@
+export type Scene = 'LIBRARY' | 'READER';
+
+export type FooterMode = 'pct-time' | 'page-pct' | 'pct' | 'hidden';
+export type MarginPreset = 'compact' | 'normal' | 'wide';
+export type SpacingPreset = 'tight' | 'normal' | 'relaxed';
+export type RenderFormat = 'reflow' | 'xtc2';
+
+export type FontFamilyId = 'literata-bold' | 'literata' | 'bitter' | 'merriweather' | 'atkinson';
+export type FontSizeId = 'small' | 'medium' | 'large' | 'xlarge' | 'jumbo' | 'max';
+
+export interface FontFamilyOption {
+  id: FontFamilyId;
+  name: string;
+  styleNote: string;
+  fontFamily: string;
+  fontWeight: number;
+  sizeScale: number;
+}
+
+export interface FontSizeOption {
+  id: FontSizeId;
+  name: string;
+  label: string;
+  lineHeightPx: number;
+}
+
+export interface FontOption {
+  familyId: FontFamilyId;
+  sizeId: FontSizeId;
+  name: string;
+  fontFamily: string;
+  fontSizePx: number;
+  lineHeightPx: number;
+  fontWeight?: number;
+}
+
+export interface BookEntry {
+  name: string;
+  filename: string;
+  ext: '.pdb' | '.txt' | '.epub' | '.xtc';
+  path: string;
+  isPDB: boolean;
+  customContent?: string;
+}
+
+export interface Chapter {
+  title: string;
+  index: number; // 0-based char offset in parsed body
+  rawByteIndex: number; // 1-based UTF-8 byte offset from PDB/EPUB
+}
+
+export interface ParsedBook {
+  isPDB: boolean;
+  body: string;
+  chapters: Chapter[];
+  totalChars: number;
+}
+
+export interface Bookmark {
+  index: number; // 0-based char offset
+  progress: number; // 0..1
+  snippet: string;
+  time: string;
+}
+
+export interface BookProgressState {
+  readIndex: number;
+  progress: number;
+  bookmarks: Bookmark[];
+}
+
+export interface FolioSettings {
+  darkMode: boolean;
+  fontFamilyId: FontFamilyId;
+  fontSizeId: FontSizeId;
+  marginPreset: MarginPreset;
+  spacingPreset: SpacingPreset;
+  footerMode: FooterMode;
+  hudLarge: boolean;
+  hyphenationEnabled: boolean;
+  guideDots: boolean;
+  charsPerMin: number;
+  pagesPerMin: number;
+  renderMode: RenderFormat;
+  xtcThreshold: number;
+}
+
+export interface PersistedState extends FolioSettings {
+  fontScaleV3?: boolean;
+  books: Record<string, BookProgressState>;
+  lastBookKey: string | null;
+  folders: string[];
+  folderMap: Record<string, string>;
+  customBooks: Array<{
+    name: string;
+    filename: string;
+    ext: '.pdb' | '.txt' | '.epub' | '.xtc';
+    isPDB: boolean;
+    content: string;
+  }>;
+}
+
+export interface LayoutLine {
+  text: string;
+  start: number;
+  stop: number;
+  height: number;
+  isBoldLine: boolean;
+  isParagraphStart: boolean;
+}
+
+export const DEVICE_WIDTH = 400;
+export const DEVICE_HEIGHT = 240;
+export const CONTENT_HEIGHT = 224; // Standard 400x224 XTC2 & base reflowable viewport
+export const HUD_STANDARD_HEIGHT = 18;
+export const HUD_LARGE_HEIGHT = 24;
+export const SETTINGS_ROW_COUNT = 9;
+export const DEFAULT_FONT_FAMILY_ID: FontFamilyId = 'literata-bold';
+export const DEFAULT_FONT_SIZE_ID: FontSizeId = 'large';
+
+export function getFooterHeightPx(footerMode: FooterMode, hudLarge: boolean): number {
+  if (footerMode === 'hidden') return 0;
+  return hudLarge ? HUD_LARGE_HEIGHT : HUD_STANDARD_HEIGHT;
+}
+
+export function getReflowContentHeight(footerMode: FooterMode, hudLarge: boolean): number {
+  if (footerMode === 'hidden') return CONTENT_HEIGHT;
+  return DEVICE_HEIGHT - getFooterHeightPx(footerMode, hudLarge);
+}
+
+export const MARGIN_PRESET_MAP: Record<
+  MarginPreset,
+  { label: string; x: number; y: number; indent: number }
+> = {
+  compact: { label: 'Compact', x: 10, y: 6, indent: 12 },
+  normal: { label: 'Normal', x: 16, y: 8, indent: 14 },
+  wide: { label: 'Wide', x: 26, y: 10, indent: 18 },
+};
+
+export const SPACING_PRESET_MAP: Record<SpacingPreset, { label: string; px: number }> = {
+  tight: { label: 'Tight', px: 0 },
+  normal: { label: 'Normal', px: 2 },
+  relaxed: { label: 'Relaxed', px: 5 },
+};
+
+export const FOOTER_MODE_OPTIONS: Array<{ id: FooterMode; label: string }> = [
+  { id: 'pct-time', label: '% + Time Left' },
+  { id: 'page-pct', label: 'Page + %' },
+  { id: 'pct', label: 'Minimal %' },
+  { id: 'hidden', label: 'Hidden' },
+];
+
+export const FONT_FAMILIES: FontFamilyOption[] = [
+  {
+    id: 'literata-bold',
+    name: 'Literata Bold',
+    styleNote: 'Bolder editorial serif',
+    fontFamily: "'Literata', Georgia, serif",
+    fontWeight: 600,
+    sizeScale: 0.74,
+  },
+  {
+    id: 'literata',
+    name: 'Literata',
+    styleNote: 'Classic literary serif',
+    fontFamily: "'Literata', Georgia, serif",
+    fontWeight: 500,
+    sizeScale: 0.74,
+  },
+  {
+    id: 'bitter',
+    name: 'Bitter',
+    styleNote: 'Sturdy slab serif',
+    fontFamily: "'Bitter', Georgia, serif",
+    fontWeight: 600,
+    sizeScale: 0.72,
+  },
+  {
+    id: 'merriweather',
+    name: 'Merriweather',
+    styleNote: 'Crisp book serif',
+    fontFamily: "'Merriweather', Georgia, serif",
+    fontWeight: 600,
+    sizeScale: 0.67,
+  },
+  {
+    id: 'atkinson',
+    name: 'Atkinson',
+    styleNote: 'Hyperlegible sans',
+    fontFamily: "'Atkinson Hyperlegible Next', system-ui, sans-serif",
+    fontWeight: 500,
+    sizeScale: 0.74,
+  },
+];
+
+export const FONT_SIZES: FontSizeOption[] = [
+  { id: 'small', name: 'Small', label: 'Small (24px)', lineHeightPx: 24 },
+  { id: 'medium', name: 'Medium', label: 'Medium (28px)', lineHeightPx: 28 },
+  { id: 'large', name: 'Large', label: 'Large (33px)', lineHeightPx: 33 },
+  { id: 'xlarge', name: 'X-Lrg', label: 'X-Lrg (38px)', lineHeightPx: 38 },
+  { id: 'jumbo', name: 'Jumbo', label: 'Jumbo (42px)', lineHeightPx: 42 },
+  { id: 'max', name: 'Max', label: 'Max (46px)', lineHeightPx: 46 },
+];
+
+export function resolveReaderFont(
+  familyId: FontFamilyId = DEFAULT_FONT_FAMILY_ID,
+  sizeId: FontSizeId = DEFAULT_FONT_SIZE_ID
+): FontOption {
+  const family = FONT_FAMILIES.find((f) => f.id === familyId) ?? FONT_FAMILIES[0];
+  const size = FONT_SIZES.find((s) => s.id === sizeId) ?? FONT_SIZES[2];
+  return {
+    familyId: family.id,
+    sizeId: size.id,
+    name: `${family.name} · ${size.name}`,
+    fontFamily: family.fontFamily,
+    fontWeight: family.fontWeight,
+    fontSizePx: Number((size.lineHeightPx * family.sizeScale).toFixed(2)),
+    lineHeightPx: size.lineHeightPx,
+  };
+}

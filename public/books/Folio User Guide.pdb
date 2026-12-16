@@ -1,0 +1,38 @@
+{"chapters":[{"title":"Welcome to Folio","index":1},{"title":"Adding Books & Formats","index":330},{"title":"Library & Custom Shelves","index":629},{"title":"Reading Controls","index":984},{"title":"Typography & Large HUD","index":1357},{"title":"Battery & Sleep Card","index":1783}]}
+---PDB---
+*WELCOME TO FOLIO*
+
+Folio is a min­i­mal­ist, ultra-low-bat­tery e-book read­er craft­ed for the Pan­ic Play­date.
+
+Every type­face, mar­gin, and re­fresh state is tuned for Play­date’s 2.7-inch (173 PPI) re­flec­tive 1-bit Sharp Mem­o­ry LCD so long read­ing ses­sions feel crisp, calm, and ef­fort­less.
+
+*ADDING BOOKS & FORMATS*
+
+Mount your Play­date in Data Disk mode and copy books in­to Data/com.folio.reader/books/.
+
+Folio sup­ports re­flow­a­ble .pdb and .txt files, on-de­vice .epub in­dex­ing (when built with the native C ex­ten­sion), and Zlib-com­pressed 1-bit .xtc (XTC2) books.
+
+*LIBRARY & CUSTOM SHELVES*
+
+Use Up, Down, or the Crank to browse your books four roomy rows at a time, with in­line read­ing pro­gress bars for start­ed ti­tles.
+
+Press Left or Right to switch be­tween Reading, All Books, and up to five cus­tom fold­ers. Hold A on any ti­tle to as­sign it to a shelf, or choose + Folder to cre­ate a new one.
+
+*READING CONTROLS*
+
+Press A or Down to turn for­ward one page, and B or Up to turn back. Rotate the Crank for gap­less scroll­ing across pre-ren­dered page buf­fers.
+
+Hold B for half a sec­ond to drop or re­tract a page book­mark rib­bon. Tap Left to open Book­marks and Chap­ters, or hold Left while turn­ing the Crank to Fast Skim through the en­tire book.
+
+*TYPOGRAPHY & LARGE HUD*
+
+Open the Play­date Sys­tem Menu and choose Ty­pog­ra­phy to pick from a 27px to 42px read­ing scale (de­fault­ing to Lit­er­a­ta Large at 33px), ad­just mar­gins, lead­ing, hy­phen­a­tion, guide dots, and In­vert­ed Dark mode.
+
+Switch HUD Size to Large for a high-con­trast 24px foot­er strip with big­ger chap­ter titles, per­cent­age, and a­dap­tive time re­main­ing.
+
+*BATTERY & SLEEP CARD*
+
+While you read a static page, Folio stops writ­ing to the dis­play and steps its loop down from 50Hz to 10Hz and then 4Hz idle, let­ting the Sharp Mem­o­ry LCD hold the page at mi­cro­watt pow­er.
+
+Press­ing Menu dis­plays your ed­i­to­ri­al sleep card with title, chap­ter, pro­gress, time re­main­ing, and bat­tery lev­el. Happy read­ing with Folio!
+

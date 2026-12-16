@@ -1,0 +1,70 @@
+import {
+  DEFAULT_FONT_FAMILY_ID,
+  DEFAULT_FONT_SIZE_ID,
+  FONT_FAMILIES,
+  FONT_SIZES,
+  type PersistedState,
+} from '../types';
+
+const STORAGE_KEY = 'folio_playdate_state_v1';
+
+export const DEFAULT_PERSISTED_STATE: PersistedState = {
+  fontScaleV3: true,
+  darkMode: false,
+  fontFamilyId: DEFAULT_FONT_FAMILY_ID, // Literata Bold
+  fontSizeId: DEFAULT_FONT_SIZE_ID, // Large (33px)
+  marginPreset: 'normal',
+  spacingPreset: 'normal',
+  footerMode: 'pct-time',
+  hudLarge: false,
+  hyphenationEnabled: true,
+  guideDots: false,
+  charsPerMin: 1350,
+  pagesPerMin: 1.4,
+  renderMode: 'reflow',
+  xtcThreshold: 155,
+  books: {},
+  lastBookKey: null,
+  folders: ['Favourites', 'To Read'],
+  folderMap: {},
+  customBooks: [],
+};
+
+export function loadPersistedState(): PersistedState {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return DEFAULT_PERSISTED_STATE;
+    const parsed = JSON.parse(raw) as Partial<PersistedState>;
+    const validFamily =
+      parsed.fontScaleV3 && FONT_FAMILIES.some((f) => f.id === parsed.fontFamilyId)
+        ? parsed.fontFamilyId!
+        : DEFAULT_FONT_FAMILY_ID;
+    const validSize =
+      parsed.fontScaleV3 && FONT_SIZES.some((s) => s.id === parsed.fontSizeId)
+        ? parsed.fontSizeId!
+        : DEFAULT_FONT_SIZE_ID;
+    return {
+      ...DEFAULT_PERSISTED_STATE,
+      ...parsed,
+      fontScaleV3: true,
+      fontFamilyId: validFamily,
+      fontSizeId: validSize,
+      hudLarge: Boolean(parsed.hudLarge),
+      books: parsed.books && typeof parsed.books === 'object' ? parsed.books : {},
+      folders: Array.isArray(parsed.folders) ? parsed.folders : DEFAULT_PERSISTED_STATE.folders,
+      folderMap:
+        parsed.folderMap && typeof parsed.folderMap === 'object' ? parsed.folderMap : {},
+      customBooks: Array.isArray(parsed.customBooks) ? parsed.customBooks : [],
+    };
+  } catch {
+    return DEFAULT_PERSISTED_STATE;
+  }
+}
+
+export function savePersistedState(state: PersistedState): void {
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // Ignore storage quota errors gracefully
+  }
+}

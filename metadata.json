@@ -1,0 +1,5 @@
+{
+  "name": "PlayBook++",
+  "description": "A faithful web port of PlayBook++, the tactile 1-bit monochrome ebook reader for Panic Playdate with burning candle progress, chapters, bookmarks, glossary lookups, and custom folders.",
+  "requestFramePermissions": []
+}

@@ -1,0 +1,186 @@
+import type { BookEntry, Bookmark, BookProgressState } from '../types';
+
+export const TAB_READING = -1;
+export const TAB_ALL_BOOKS = 0;
+export const MAX_CUSTOM_FOLDERS = 5;
+
+export const BUNDLED_BOOKS: BookEntry[] = [
+  {
+    name: 'Adventures of Sherlock Holmes',
+    filename: 'Adventures of Sherlock Holmes.txt',
+    ext: '.txt',
+    path: '/books/Adventures%20of%20Sherlock%20Holmes.txt',
+    isPDB: false,
+  },
+  {
+    name: 'Frankenstein',
+    filename: 'Frankenstein.txt',
+    ext: '.txt',
+    path: '/books/Frankenstein.txt',
+    isPDB: false,
+  },
+  {
+    name: 'Northanger Abbey',
+    filename: 'Northanger Abbey.txt',
+    ext: '.txt',
+    path: '/books/Northanger%20Abbey.txt',
+    isPDB: false,
+  },
+  {
+    name: 'Pride and Prejudice',
+    filename: 'Pride and Prejudice.txt',
+    ext: '.txt',
+    path: '/books/Pride%20and%20Prejudice.txt',
+    isPDB: false,
+  },
+  {
+    name: 'The Great Gatsby',
+    filename: 'The Great Gatsby.txt',
+    ext: '.txt',
+    path: '/books/The%20Great%20Gatsby.txt',
+    isPDB: false,
+  },
+  {
+    name: 'Folio User Guide',
+    filename: 'Folio User Guide.pdb',
+    ext: '.pdb',
+    path: '/books/Folio%20User%20Guide.pdb',
+    isPDB: true,
+  },
+  {
+    name: 'Ulysses - James Joyce',
+    filename: 'Ulysses - James Joyce.pdb',
+    ext: '.pdb',
+    path: '/books/Ulysses%20-%20James%20Joyce.pdb',
+    isPDB: true,
+  },
+];
+
+export function sortBooksAZ(books: BookEntry[]): BookEntry[] {
+  return [...books].sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+}
+
+export function buildMasterLibrary(customBooks: BookEntry[]): BookEntry[] {
+  const byName = new Map<string, BookEntry>();
+  for (const book of BUNDLED_BOOKS) byName.set(book.name, book);
+  for (const book of customBooks) byName.set(book.name, book);
+  return sortBooksAZ(Array.from(byName.values()));
+}
+
+export function getTabName(tabIndex: number, folders: string[]): string | null {
+  if (tabIndex === TAB_READING) return 'Reading';
+  if (tabIndex === TAB_ALL_BOOKS) return 'All Books';
+  if (tabIndex >= 1 && tabIndex <= folders.length) return folders[tabIndex - 1];
+  if (tabIndex === folders.length + 1 && folders.length < MAX_CUSTOM_FOLDERS) return '+ Folder';
+  return null;
+}
+
+export function getMaxTabIndex(folders: string[]): number {
+  return folders.length < MAX_CUSTOM_FOLDERS ? folders.length + 1 : folders.length;
+}
+
+export function getBooksForTab(
+  tabIndex: number,
+  masterLibrary: BookEntry[],
+  booksState: Record<string, BookProgressState>,
+  folders: string[],
+  folderMap: Record<string, string>
+): BookEntry[] {
+  if (tabIndex === TAB_ALL_BOOKS) {
+    return masterLibrary;
+  }
+  if (tabIndex === TAB_READING) {
+    return masterLibrary.filter((book) => {
+      const progress = booksState[book.name]?.progress ?? 0;
+      return progress > 0.005 && progress < 0.995;
+    });
+  }
+  if (tabIndex >= 1 && tabIndex <= folders.length) {
+    const folderName = folders[tabIndex - 1];
+    return masterLibrary.filter((book) => folderMap[book.name] === folderName);
+  }
+  return [];
+}
+
+export function createFolder(folders: string[], rawName: string): string[] {
+  const trimmed = rawName.trim().slice(0, 18);
+  if (!trimmed || folders.length >= MAX_CUSTOM_FOLDERS) return folders;
+  if (folders.some((f) => f.toLowerCase() === trimmed.toLowerCase())) return folders;
+  return [...folders, trimmed];
+}
+
+export function deleteFolderAt(
+  folders: string[],
+  folderMap: Record<string, string>,
+  folderIndex: number
+): { folders: string[]; folderMap: Record<string, string> } {
+  if (folderIndex < 1 || folderIndex > folders.length) {
+    return { folders, folderMap };
+  }
+  const removedName = folders[folderIndex - 1];
+  const nextFolders = folders.filter((_, idx) => idx !== folderIndex - 1);
+  const nextMap: Record<string, string> = {};
+  for (const [bookTitle, assigned] of Object.entries(folderMap)) {
+    if (assigned !== removedName) nextMap[bookTitle] = assigned;
+  }
+  return { folders: nextFolders, folderMap: nextMap };
+}
+
+export function assignBookToFolder(
+  folderMap: Record<string, string>,
+  bookName: string,
+  folderName: string | null
+): Record<string, string> {
+  const next = { ...folderMap };
+  if (!folderName) {
+    delete next[bookName];
+  } else {
+    next[bookName] = folderName;
+  }
+  return next;
+}
+
+export function isRangeBookmarked(
+  bookmarks: Bookmark[],
+  pageStart: number,
+  pageEnd: number
+): boolean {
+  return bookmarks.some((bm) => bm.index >= pageStart && bm.index <= Math.max(pageStart, pageEnd));
+}
+
+export function formatBookmarkTimestamp(date: Date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(
+    date.getHours()
+  )}:${pad(date.getMinutes())}`;
+}
+
+export function toggleBookmarkForPage(
+  bookmarks: Bookmark[],
+  pageStart: number,
+  pageEnd: number,
+  progress: number,
+  snippet: string,
+  now: Date = new Date()
+): { bookmarks: Bookmark[]; added: boolean } {
+  const existingIdx = bookmarks.findIndex(
+    (bm) => bm.index >= pageStart && bm.index <= Math.max(pageStart, pageEnd)
+  );
+  if (existingIdx !== -1) {
+    return {
+      bookmarks: bookmarks.filter((_, idx) => idx !== existingIdx),
+      added: false,
+    };
+  }
+  const cleanSnippet = snippet.trim().slice(0, 42) || `Page at ${Math.round(progress * 100)}%`;
+  const next = [
+    ...bookmarks,
+    {
+      index: pageStart,
+      progress,
+      snippet: cleanSnippet,
+      time: formatBookmarkTimestamp(now),
+    },
+  ].sort((a, b) => a.index - b.index);
+  return { bookmarks: next, added: true };
+}

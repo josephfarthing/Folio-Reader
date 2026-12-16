@@ -1,0 +1,2462 @@
+--[[
+  Folio — Minimalist, Low-Battery E-Book Reader for Panic Playdate
+  ================================================================
+  Pure editorial minimalism tuned for Playdate's 2.7" (173 PPI) 1-bit Sharp LCD:
+  - Hardware-calibrated 20px UI fonts, optional 21px Large HUD, and 5 reading families (24px–46px)
+  - 4-row Library with inline reading progress bars and gliding shelf tabs
+  - Battery-safe 50Hz micro-animations (135–155ms ease-out) that settle straight to 0-SPI idle
+  - 3-buffer LCDBitmap cache (prev / curr / next) for O(1) flips & gapless crank scrolling
+  - Dual-format engine: Reflowable .pdb / .txt, on-device C .epub indexing, and Zlib .xtc2
+--]]
+
+import "CoreLibs/graphics"
+import "CoreLibs/ui"
+import "CoreLibs/keyboard"
+import "CoreLibs/timer"
+
+local pd <const> = playdate
+local gfx <const> = pd.graphics
+local disp <const> = pd.display
+local floor <const> = math.floor
+local ceil <const> = math.ceil
+local max <const> = math.max
+local min <const> = math.min
+local abs <const> = math.abs
+local sub <const> = string.sub
+local byte <const> = string.byte
+local gsub <const> = string.gsub
+local lower <const> = string.lower
+local match <const> = string.match
+local find <const> = string.find
+local format <const> = string.format
+local insert <const> = table.insert
+local remove <const> = table.remove
+
+----------------------------------------------------------------------
+-- 1. HARDWARE, POWER & GEOMETRY CONSTANTS
+----------------------------------------------------------------------
+local SCREEN_W <const> = 400
+local SCREEN_H <const> = 240
+local CONTENT_H <const> = 224          -- Standard 400x224 XTC2 & reflowable buffer height
+local HUD_STD_H <const> = 18           -- Crisp 18px footer strip (17px Folio-UI-Meta)
+local HUD_LARGE_H <const> = 24         -- Accessible 24px footer strip (21px Folio-HUD-Large)
+local XTC_ROW_BYTES <const> = 50
+local XTC_PAGE_BYTES <const> = 11200   -- 50 bytes/row * 224 rows
+
+local ACTIVE_REFRESH_HZ <const> = 50
+local MENU_REFRESH_HZ <const>   = 30   -- Snappy zero-lag input in Library & open modals
+local READ_WAIT_HZ <const>      = 10   -- Fast page-turn responsiveness while reading
+local DEEP_IDLE_HZ <const>      = 4    -- Low-power static reader idle (<125ms avg wake, 0 SPI writes)
+local ACTIVE_HOLD_MS <const>    = 2000
+local DEEP_IDLE_MS <const>      = 8000
+local SAVE_DEBOUNCE_MS <const>    = 3000
+local MAX_CUSTOM_FOLDERS <const>  = 5
+local CRANK_TICK_DEG <const>      = 45   -- Deliberate 45-degree twist per menu row
+local CRANK_MENU_DEADZONE <const> = 2.0  -- Filter Hall-effect jitter & button-press vibration
+local CRANK_READ_DEADZONE <const> = 1.0  -- Filter resting micro-jitter while reading
+local CRANK_RESET_IDLE_MS <const> = 350  -- Clear partial crank twist after brief pause
+
+local SCENE_LIBRARY <const>  = 1
+local SCENE_READER <const>   = 2
+local SCENE_INDEXING <const> = 3
+
+local MODAL_NONE <const>     = 0
+local MODAL_NAV <const>      = 1
+local MODAL_FOLDER <const>   = 2
+local MODAL_SETTINGS <const> = 3
+local MODAL_ALERT <const>    = 4
+
+-- Precomputed black-pixel runs for pure-Lua uncompressed XTC1 fallback
+local BYTE_BLACK_RUNS <const> = {}
+for b = 0, 254 do
+    local runs = {}
+    local inRun = false
+    local runStart = 0
+    for bitPos = 0, 7 do
+        local mask = 128 >> bitPos
+        local isBlack = ((b & mask) == 0)
+        if isBlack and not inRun then
+            inRun = true
+            runStart = bitPos
+        elseif not isBlack and inRun then
+            insert(runs, runStart)
+            insert(runs, bitPos - runStart)
+            inRun = false
+        end
+    end
+    if inRun then
+        insert(runs, runStart)
+        insert(runs, 8 - runStart)
+    end
+    BYTE_BLACK_RUNS[b] = runs
+end
+
+----------------------------------------------------------------------
+-- 2. TYPOGRAPHY & DISPLAY PRESETS (173 PPI HARDWARE-CALIBRATED)
+----------------------------------------------------------------------
+local sysNormalFont <const> = gfx.getSystemFont(gfx.font.kVariantNormal)
+local sysBoldFont <const>   = gfx.getSystemFont(gfx.font.kVariantBold)
+
+local uiRegularFont <const>  = gfx.font.new("fonts/folio/Folio-UI-Regular") or sysNormalFont
+local uiBoldFont <const>     = gfx.font.new("fonts/folio/Folio-UI-Bold") or sysBoldFont
+local uiMetaFont <const>     = gfx.font.new("fonts/folio/Folio-UI-Meta") or uiRegularFont
+local uiHudLargeFont <const> = gfx.font.new("fonts/folio/Folio-HUD-Large") or uiBoldFont
+
+local uiFontFamily <const>  = {
+    [gfx.font.kVariantNormal] = uiRegularFont,
+    [gfx.font.kVariantBold]   = uiBoldFont,
+    [gfx.font.kVariantItalic] = uiRegularFont
+}
+local UI_FONT_H <const>      = uiRegularFont:getHeight()
+local UI_META_H <const>      = uiMetaFont:getHeight()
+local UI_HUD_LARGE_H <const> = uiHudLargeFont:getHeight()
+
+local function setUiFont()
+    gfx.setFontFamily(uiFontFamily)
+    gfx.setFont(uiRegularFont)
+end
+
+local function setUiMetaFont()
+    gfx.setFont(uiMetaFont)
+end
+
+local function setUiHudLargeFont()
+    gfx.setFont(uiHudLargeFont)
+end
+
+-- 5 hardware-calibrated 1-bit reading families x 6 sizes (24px–46px), lazy-loaded on demand
+local FONT_FAMILIES <const> = {
+    { name = "Literata Bold", prefix = "fonts/folio/Folio-LiterataBold" },
+    { name = "Literata",      prefix = "fonts/folio/Folio-Literata" },
+    { name = "Bitter",        prefix = "fonts/folio/Folio-Bitter" },
+    { name = "Merriweather",  prefix = "fonts/folio/Folio-Merriweather" },
+    { name = "Atkinson",      prefix = "fonts/folio/Folio-Atkinson" },
+}
+
+local FONT_SIZES <const> = {
+    { name = "Small (24px)",  suffix = "Small" },
+    { name = "Medium (28px)", suffix = "Medium" },
+    { name = "Large (33px)",  suffix = "Large" },
+    { name = "X-Lrg (38px)",  suffix = "XLarge" },
+    { name = "Jumbo (42px)",  suffix = "Jumbo" },
+    { name = "Max (46px)",    suffix = "Max" },
+}
+
+local DEFAULT_FONT_FAMILY_IDX <const> = 1 -- Literata Bold (slightly bolder editorial serif)
+local DEFAULT_FONT_SIZE_IDX <const>   = 3 -- Large (33px)
+
+local loadedReaderFontPath = nil
+local readerFont = uiRegularFont
+
+local function loadReaderFont(familyIdx, sizeIdx)
+    local fam = FONT_FAMILIES[familyIdx] or FONT_FAMILIES[DEFAULT_FONT_FAMILY_IDX]
+    local sz = FONT_SIZES[sizeIdx] or FONT_SIZES[DEFAULT_FONT_SIZE_IDX]
+    local path = fam.prefix .. "-" .. sz.suffix
+    if loadedReaderFontPath ~= path then
+        local f = gfx.font.new(path)
+        if f then
+            readerFont = f
+            loadedReaderFontPath = path
+        else
+            readerFont = uiRegularFont
+            loadedReaderFontPath = nil
+        end
+    end
+    return readerFont
+end
+
+local MARGIN_PRESETS <const> = {
+    { name = "Compact", x = 10, y = 6,  indent = 12 },
+    { name = "Normal",  x = 16, y = 8,  indent = 14 },
+    { name = "Wide",    x = 26, y = 10, indent = 18 },
+}
+
+local SPACING_PRESETS <const> = {
+    { name = "Tight",   px = 0 },
+    { name = "Normal",  px = 2 },
+    { name = "Relaxed", px = 5 },
+}
+
+local FOOTER_MODES <const> = {
+    "% + Time Left",
+    "Page + %",
+    "Minimal %",
+    "Hidden"
+}
+
+local SETTINGS_ROW_COUNT <const> = 9
+local SETTINGS_VISIBLE_ROWS <const> = 5
+local LIB_VISIBLE_ROWS <const> = 4
+local NAV_VISIBLE_ROWS <const> = 4
+local FOLDER_VISIBLE_ROWS <const> = 5
+
+----------------------------------------------------------------------
+-- 3. PERSISTENT STATE & RUNTIME VARIABLES
+----------------------------------------------------------------------
+local state = {
+    fontScaleV3 = true,
+    darkMode = false,
+    fontFamilyIdx = DEFAULT_FONT_FAMILY_IDX,
+    fontSizeIdx = DEFAULT_FONT_SIZE_IDX,
+    marginIdx = 2,
+    spacingIdx = 2,
+    footerMode = 1,
+    hudLarge = false,
+    hyphenate = true,
+    guideDots = false,
+    charsPerMin = 1350, -- Adaptive EMA reading pace for reflowable books
+    pagesPerMin = 1.4,  -- Adaptive EMA reading pace for XTC2 books
+    lastBookPath = nil,
+    folders = { "Favourites", "To Read" },
+    folderMap = {},
+    books = {}
+}
+
+local scene = SCENE_LIBRARY
+local activeModal = MODAL_NONE
+local alertMessage = ""
+local isDirty = true
+local currentRefreshHz = ACTIVE_REFRESH_HZ
+local lastInputTime = 0
+local stateDirty = false
+local pendingPreRender = nil
+
+local keyboardPrompt = { active = false, title = "", hint = "" }
+
+local lineHeight = 35
+local config = { marginX = 16, marginY = 8, lineSpacing = 2, paraIndent = 14 }
+
+-- Tabs: -1 = Reading, 0 = All Books, 1..N = Custom Folders, N+1 = + Folder
+local masterLibrary = {}
+local visibleBooks = {}
+local selectedBookIdx = 1
+local libScrollTop = 1
+local currentTabIdx = 0
+
+local currentBook = nil
+local bookFile = nil
+local isXTC = false
+local usingCBlitter = false
+local bookLength = 0
+local textStartOffset = 0
+local chapters = {}
+
+-- 3-Buffer 1-Bit Page Cache (3 * 11.2KB = ~33.6KB RAM)
+local pageBuffers = {
+    prev = gfx.image.new(SCREEN_W, CONTENT_H, gfx.kColorWhite),
+    curr = gfx.image.new(SCREEN_W, CONTENT_H, gfx.kColorWhite),
+    next = gfx.image.new(SCREEN_W, CONTENT_H, gfx.kColorWhite)
+}
+
+local scrollY = 0
+local pageLUT = { 1 }
+local currentPageIdx = 1
+local currPageMeta = { startByte = 1, endByte = 1, snippet = "" }
+local nextPageMeta = { startByte = 1, endByte = 1, snippet = "" }
+local prevPageMeta = { startByte = 1, endByte = 1, snippet = "" }
+
+-- Adaptive reading-speed session tracking
+local pageEnteredMs = 0
+
+-- Hold-button & fast-skim tracking
+local bHoldStart = 0
+local isHoldingB = false
+local bHoldTriggered = false
+
+local aHoldStart = 0
+local isHoldingA = false
+local aHoldTriggered = false
+
+local isHoldingLeft = false
+local isSkimming = false
+local skimRatio = 0
+local crankMenuAccum = 0
+local lastCrankEventMs = 0
+
+local navTab = 1 -- 1 = Bookmarks, 2 = Chapters
+local navSelectedRow = 1
+local navScrollTop = 1
+local folderSelectedRow = 1
+local folderScrollTop = 1
+local settingsSelectedRow = 1
+local settingsScrollTop = 1
+
+local indexingBook = nil
+local indexProgress = { curr = 0, total = 1 }
+
+----------------------------------------------------------------------
+-- 3B. SELF-EXPIRING 50Hz MICRO-ANIMATION ENGINE (ZERO IDLE SPI)
+----------------------------------------------------------------------
+local function makeTween(initial)
+    return { from = initial, to = initial, val = initial, startMs = 0, dur = 1, active = false }
+end
+
+local anim = {
+    libSelY   = makeTween(35),
+    tabX      = makeTween(0),
+    tabW      = makeTween(0),
+    tabInit   = false,
+    modalY    = makeTween(0),
+    listSelY  = makeTween(0),
+    listInit  = false,
+    bookmarkH = makeTween(0),
+}
+local animWasRunning = false
+
+local function easeOutCubic(t)
+    local inv = 1 - t
+    return 1 - (inv * inv * inv)
+end
+
+local function evalTween(tw, now)
+    if not tw.active then return tw.val end
+    local elapsed = now - tw.startMs
+    if elapsed >= tw.dur then
+        tw.val = tw.to
+        tw.active = false
+        return tw.val
+    end
+    local t = max(0, min(1, elapsed / tw.dur))
+    tw.val = tw.from + (tw.to - tw.from) * easeOutCubic(t)
+    return tw.val
+end
+
+local function startTween(tw, fromVal, toVal, durationMs)
+    local now = pd.getCurrentTimeMilliseconds()
+    if abs(toVal - fromVal) < 0.5 then
+        tw.from = toVal
+        tw.to = toVal
+        tw.val = toVal
+        tw.active = false
+        return
+    end
+    tw.from = fromVal
+    tw.to = toVal
+    tw.val = fromVal
+    tw.startMs = now
+    tw.dur = max(1, durationMs)
+    tw.active = true
+    lastInputTime = now
+    isDirty = true
+end
+
+local function snapTween(tw, targetVal)
+    tw.from = targetVal
+    tw.to = targetVal
+    tw.val = targetVal
+    tw.active = false
+end
+
+local function hasActiveAnimations()
+    return anim.libSelY.active
+        or anim.tabX.active
+        or anim.tabW.active
+        or anim.modalY.active
+        or anim.listSelY.active
+        or anim.bookmarkH.active
+end
+
+local setupMenus, rebuildPageCache, refreshVisibleBooks, executePendingPreRender, scanBooks
+
+----------------------------------------------------------------------
+-- 4. TYPOGRAPHY, DYNAMIC HUD & DEBOUNCED PERSISTENCE
+----------------------------------------------------------------------
+local function getFooterHeight()
+    if state.footerMode == 4 then return 0 end
+    return state.hudLarge and HUD_LARGE_H or HUD_STD_H
+end
+
+local function getReflowMaxH()
+    if state.footerMode == 4 then return CONTENT_H - 4 end
+    return SCREEN_H - getFooterHeight() - 4
+end
+
+local function getLayoutSignature()
+    return format("%d_%d_%d_%d_%s_%s",
+        state.fontFamilyIdx, state.fontSizeIdx, state.marginIdx, state.spacingIdx,
+        tostring(state.hyphenate), tostring(state.hudLarge and (state.footerMode ~= 4)))
+end
+
+local function applyTypographyMetrics()
+    state.fontFamilyIdx = max(1, min(#FONT_FAMILIES, state.fontFamilyIdx or DEFAULT_FONT_FAMILY_IDX))
+    state.fontSizeIdx = max(1, min(#FONT_SIZES, state.fontSizeIdx or DEFAULT_FONT_SIZE_IDX))
+    state.marginIdx = max(1, min(#MARGIN_PRESETS, state.marginIdx or 2))
+    state.spacingIdx = max(1, min(#SPACING_PRESETS, state.spacingIdx or 2))
+    state.footerMode = max(1, min(#FOOTER_MODES, state.footerMode or 1))
+
+    readerFont = loadReaderFont(state.fontFamilyIdx, state.fontSizeIdx)
+    local mp = MARGIN_PRESETS[state.marginIdx]
+    local sp = SPACING_PRESETS[state.spacingIdx]
+
+    config.marginX = mp.x
+    config.marginY = mp.y
+    config.paraIndent = mp.indent
+    config.lineSpacing = sp.px
+    lineHeight = readerFont:getHeight() + config.lineSpacing
+end
+
+local function recordReadingPace(unitsAdvanced)
+    if unitsAdvanced <= 0 or pageEnteredMs <= 0 then return end
+    local now = pd.getCurrentTimeMilliseconds()
+    local elapsedSec = (now - pageEnteredMs) / 1000
+    -- Only sample genuine reading intervals (4s .. 180s)
+    if elapsedSec >= 4 and elapsedSec <= 180 then
+        local elapsedMin = elapsedSec / 60
+        if isXTC then
+            local sample = max(0.3, min(4.5, unitsAdvanced / elapsedMin))
+            state.pagesPerMin = (state.pagesPerMin * 0.8) + (sample * 0.2)
+        else
+            local sample = max(350, min(3200, unitsAdvanced / elapsedMin))
+            state.charsPerMin = floor((state.charsPerMin * 0.85) + (sample * 0.15))
+        end
+    end
+end
+
+local function formatTimeRemaining()
+    if bookLength <= 0 then return "" end
+    local ratio = currPageMeta.startByte / max(1, bookLength)
+    if ratio >= 0.995 then return "Done" end
+
+    local remainingUnits = max(0, bookLength - currPageMeta.startByte)
+    local minsLeft = 1
+    if isXTC then
+        minsLeft = max(1, ceil(remainingUnits / max(0.3, state.pagesPerMin or 1.4)))
+    else
+        minsLeft = max(1, ceil(remainingUnits / max(350, state.charsPerMin or 1350)))
+    end
+
+    if minsLeft >= 60 then
+        return format("%dh %dm left", floor(minsLeft / 60), minsLeft % 60)
+    end
+    return format("%dm left", minsLeft)
+end
+
+local function flushStateToDisk()
+    if currentBook and state.books[currentBook.title] and currPageMeta.startByte then
+        local bEntry = state.books[currentBook.title]
+        bEntry.byte = currPageMeta.startByte
+        bEntry.pct = currPageMeta.startByte / max(1, bookLength)
+        if isXTC then
+            bEntry.lutKey = "xtc"
+            bEntry.lut = nil
+        else
+            bEntry.lutKey = getLayoutSignature()
+            bEntry.lut = pageLUT
+        end
+    end
+    pd.datastore.write(state, "folio_state")
+    stateDirty = false
+end
+
+local function markStateDirty()
+    if currentBook and state.books[currentBook.title] and currPageMeta.startByte then
+        local bEntry = state.books[currentBook.title]
+        bEntry.byte = currPageMeta.startByte
+        bEntry.pct = currPageMeta.startByte / max(1, bookLength)
+    end
+    stateDirty = true
+end
+
+local function loadState()
+    local loaded = pd.datastore.read("folio_state")
+    if loaded then
+        state.darkMode = loaded.darkMode or false
+        if loaded.fontScaleV3 then
+            state.fontFamilyIdx = loaded.fontFamilyIdx or DEFAULT_FONT_FAMILY_IDX
+            state.fontSizeIdx = loaded.fontSizeIdx or DEFAULT_FONT_SIZE_IDX
+        else
+            -- Upgrade older saves smoothly to the bolder Literata Bold 33px hardware default
+            state.fontFamilyIdx = DEFAULT_FONT_FAMILY_IDX
+            state.fontSizeIdx = DEFAULT_FONT_SIZE_IDX
+        end
+        state.fontScaleV3 = true
+        state.marginIdx = loaded.marginIdx or 2
+        state.spacingIdx = loaded.spacingIdx or 2
+        state.footerMode = loaded.footerMode or 1
+        state.hudLarge = loaded.hudLarge or false
+        if loaded.hyphenate ~= nil then state.hyphenate = loaded.hyphenate end
+        if loaded.guideDots ~= nil then state.guideDots = loaded.guideDots end
+        if loaded.charsPerMin then state.charsPerMin = loaded.charsPerMin end
+        if loaded.pagesPerMin then state.pagesPerMin = loaded.pagesPerMin end
+        state.lastBookPath = loaded.lastBookPath
+        state.folders = loaded.folders or { "Favourites", "To Read" }
+        state.folderMap = loaded.folderMap or {}
+        state.books = loaded.books or {}
+    end
+    disp.setInverted(state.darkMode)
+    applyTypographyMetrics()
+end
+
+----------------------------------------------------------------------
+-- 5. EVENT-DRIVEN 50Hz -> 30Hz (MENUS) -> 10Hz -> 4Hz BATTERY GOVERNOR
+----------------------------------------------------------------------
+local function setRefreshHz(hz)
+    if currentRefreshHz ~= hz then
+        disp.setRefreshRate(hz)
+        currentRefreshHz = hz
+    end
+end
+
+local function wakeDisplay()
+    lastInputTime = pd.getCurrentTimeMilliseconds()
+    isDirty = true
+    setRefreshHz(ACTIVE_REFRESH_HZ)
+end
+
+local function resetCrankAccum()
+    crankMenuAccum = 0
+    lastCrankEventMs = 0
+end
+
+local function consumeMenuCrankTicks(change)
+    if pd.isCrankDocked() or abs(change) < CRANK_MENU_DEADZONE then
+        return 0
+    end
+    local now = pd.getCurrentTimeMilliseconds()
+    if lastCrankEventMs > 0 and (now - lastCrankEventMs) > CRANK_RESET_IDLE_MS then
+        crankMenuAccum = 0
+    end
+    lastCrankEventMs = now
+    -- Reversing twist direction cancels prior partial buildup so jitter cannot oscillate across a tick
+    if (crankMenuAccum > 0 and change < 0) or (crankMenuAccum < 0 and change > 0) then
+        crankMenuAccum = 0
+    end
+    crankMenuAccum = crankMenuAccum + change
+    local ticks = 0
+    while crankMenuAccum >= CRANK_TICK_DEG do
+        ticks = ticks + 1
+        crankMenuAccum = crankMenuAccum - CRANK_TICK_DEG
+    end
+    while crankMenuAccum <= -CRANK_TICK_DEG do
+        ticks = ticks - 1
+        crankMenuAccum = crankMenuAccum + CRANK_TICK_DEG
+    end
+    return ticks
+end
+
+local function clearHoldStates()
+    isHoldingA = false
+    aHoldTriggered = false
+    isHoldingB = false
+    bHoldTriggered = false
+    isHoldingLeft = false
+    isSkimming = false
+    resetCrankAccum()
+end
+
+local function openModal(modalType)
+    clearHoldStates()
+    activeModal = modalType
+    anim.listInit = false
+    startTween(anim.modalY, 14, 0, 150)
+    wakeDisplay()
+end
+
+local function closeModal()
+    resetCrankAccum()
+    activeModal = MODAL_NONE
+    anim.listInit = false
+    snapTween(anim.modalY, 0)
+    wakeDisplay()
+end
+
+local function updatePowerGovernor()
+    local now = pd.getCurrentTimeMilliseconds()
+    local kbOpen = pd.keyboard.isVisible()
+    local animating = hasActiveAnimations()
+
+    if animating then
+        animWasRunning = true
+        lastInputTime = now
+        isDirty = true
+        setRefreshHz(ACTIVE_REFRESH_HZ)
+        return
+    elseif animWasRunning then
+        -- Draw one final settled frame at exact target coordinates, then release SPI
+        animWasRunning = false
+        isDirty = true
+    end
+
+    if scene == SCENE_INDEXING or kbOpen or isHoldingB or isHoldingA or isSkimming or pendingPreRender then
+        lastInputTime = now
+        setRefreshHz(ACTIVE_REFRESH_HZ)
+        if kbOpen then isDirty = true end
+        return
+    end
+
+    local idleMs = now - lastInputTime
+
+    if stateDirty and (idleMs > SAVE_DEBOUNCE_MS) then
+        flushStateToDisk()
+    end
+
+    -- Keep Library & all open modals crisp and responsive (50Hz active -> 30Hz ready, 0 idle SPI writes)
+    if scene == SCENE_LIBRARY or activeModal ~= MODAL_NONE then
+        if idleMs > ACTIVE_HOLD_MS then
+            setRefreshHz(MENU_REFRESH_HZ)
+        else
+            setRefreshHz(ACTIVE_REFRESH_HZ)
+        end
+        return
+    end
+
+    -- Static Reader: ease down in two stages so page flips stay snappy while saving battery
+    if idleMs > DEEP_IDLE_MS then
+        setRefreshHz(DEEP_IDLE_HZ)
+    elseif idleMs > ACTIVE_HOLD_MS then
+        setRefreshHz(READ_WAIT_HZ)
+    else
+        setRefreshHz(ACTIVE_REFRESH_HZ)
+    end
+end
+
+----------------------------------------------------------------------
+-- 6. EDITORIAL UI PRIMITIVES, SCROLLBAR & KEYBOARD OVERLAY
+----------------------------------------------------------------------
+local function drawCard(x, y, w, h)
+    gfx.setColor(gfx.kColorBlack)
+    gfx.fillRoundRect(x + 3, y + 3, w, h, 5)
+    gfx.setColor(gfx.kColorWhite)
+    gfx.fillRoundRect(x, y, w, h, 5)
+    gfx.setColor(gfx.kColorBlack)
+    gfx.setLineWidth(2)
+    gfx.drawRoundRect(x, y, w, h, 5)
+    gfx.setLineWidth(1)
+end
+
+local function drawScrollBar(x, y, trackH, totalCount, visibleCount, scrollTop)
+    if totalCount <= visibleCount then return end
+    gfx.setColor(gfx.kColorBlack)
+    gfx.drawLine(x + 1, y, x + 1, y + trackH)
+    local thumbH = max(14, floor((visibleCount / totalCount) * trackH))
+    local maxScroll = max(1, totalCount - visibleCount)
+    local ratio = max(0, min(1, (scrollTop - 1) / maxScroll))
+    local thumbY = y + floor(ratio * (trackH - thumbH))
+    gfx.fillRoundRect(x, thumbY, 3, thumbH, 1)
+end
+
+local function drawRowText(text, x, rowY, rowH)
+    local ty = rowY + floor((rowH - UI_FONT_H) / 2)
+    gfx.drawText(text, x, ty)
+end
+
+local function drawBottomHint(label)
+    gfx.setColor(gfx.kColorWhite)
+    gfx.fillRect(0, SCREEN_H - 24, SCREEN_W, 24)
+    gfx.setColor(gfx.kColorBlack)
+    gfx.drawLine(0, SCREEN_H - 24, SCREEN_W, SCREEN_H - 24)
+    setUiMetaFont()
+    gfx.drawTextAligned(label, SCREEN_W / 2, SCREEN_H - 20, kTextAlignment.center)
+    setUiFont()
+end
+
+local function drawKeyboardOverlay()
+    if not pd.keyboard.isVisible() then return end
+    setUiFont()
+    local kx, ky, kw, kh = 8, 36, 204, 134
+    drawCard(kx, ky, kw, kh)
+
+    local title = keyboardPrompt.title ~= "" and keyboardPrompt.title or "New Folder"
+    gfx.drawTextAligned("*" .. title .. "*", kx + floor(kw / 2), ky + 10, kTextAlignment.center)
+
+    local fx, fy, fw, fh = kx + 10, ky + 38, kw - 20, 34
+    gfx.setColor(gfx.kColorBlack)
+    gfx.setLineWidth(2)
+    gfx.drawRoundRect(fx, fy, fw, fh, 4)
+    gfx.setLineWidth(1)
+
+    local txt = pd.keyboard.text or ""
+    local blink = ((pd.getCurrentTimeMilliseconds() // 450) % 2 == 0) and "_" or ""
+    local displayStr = txt .. blink
+    local tw = uiBoldFont:getTextWidth(displayStr)
+    local align = (tw > fw - 14) and kTextAlignment.right or kTextAlignment.left
+    gfx.drawTextInRect("*" .. displayStr .. "*", fx + 6, fy + 7, fw - 12, UI_FONT_H + 2, nil, nil, align)
+
+    setUiMetaFont()
+    if keyboardPrompt.hint ~= "" then
+        gfx.drawTextAligned(keyboardPrompt.hint, kx + floor(kw / 2), ky + 84, kTextAlignment.center)
+    end
+    gfx.drawTextAligned("Select OK when done", kx + floor(kw / 2), ky + 106, kTextAlignment.center)
+    setUiFont()
+end
+
+local function getChapterTitleAtByte(targetByte)
+    if #chapters == 0 then return nil end
+    local title = chapters[1].title
+    for i = 1, #chapters do
+        if chapters[i].index <= targetByte then
+            title = chapters[i].title
+        else
+            break
+        end
+    end
+    return title
+end
+
+local function sanitizeDisplayText(w)
+    w = gsub(w, "\194\173", "") -- Strip soft hyphens for display
+    w = gsub(w, "\194\160", " ")
+    w = gsub(w, "\226\128\153", "'")
+    w = gsub(w, "\226\128\152", "'")
+    w = gsub(w, "\226\128\156", "\"")
+    w = gsub(w, "\226\128\157", "\"")
+    w = gsub(w, "\226\128\148", "--")
+    w = gsub(w, "\226\128\147", "-")
+    w = gsub(w, "\226\128\166", "...")
+    w = gsub(w, "\226\128\162", "*")
+    return w
+end
+
+----------------------------------------------------------------------
+-- 7. BOOKMARKS & SOFT-HYPHEN + SUFFIX REFLOW ENGINE
+----------------------------------------------------------------------
+local function isByteBookmarked(startByte, endByte)
+    if not currentBook then return false, nil end
+    local bEntry = state.books[currentBook.title]
+    local bms = bEntry and bEntry.bookmarks or nil
+    if not bms then return false, nil end
+    for i = 1, #bms do
+        if bms[i].byte >= startByte and bms[i].byte <= max(startByte, endByte) then
+            return true, i
+        end
+    end
+    return false, nil
+end
+
+local function drawBookmarkRibbon(topY, ribbonH)
+    if ribbonH <= 1 then return end
+    local notch = min(6, floor(ribbonH * 0.28))
+    gfx.setColor(gfx.kColorBlack)
+    gfx.fillPolygon(
+        SCREEN_W - 22, topY,
+        SCREEN_W - 8,  topY,
+        SCREEN_W - 8,  topY + ribbonH,
+        SCREEN_W - 15, topY + ribbonH - notch,
+        SCREEN_W - 22, topY + ribbonH
+    )
+end
+
+local COMMON_SUFFIXES <const> = { "tion", "sion", "ment", "ness", "able", "ible", "ing", "ed", "ly", "er", "est", "ful", "less" }
+
+local function tryHyphenateWord(rawWord, maxPixelWidth)
+    if not state.hyphenate then return nil, nil end
+
+    -- 1. Pre-baked soft hyphen breakpoints (Folio .pdb style)
+    if find(rawWord, "\194\173", 1, true) then
+        local bestLeft, bestRight = nil, nil
+        local searchPos = 1
+        while true do
+            local s, e = find(rawWord, "\194\173", searchPos, true)
+            if not s then break end
+            local leftClean = sanitizeDisplayText(sub(rawWord, 1, s - 1)) .. "-"
+            if readerFont:getTextWidth(leftClean) <= maxPixelWidth then
+                bestLeft = leftClean
+                bestRight = sanitizeDisplayText(sub(rawWord, e + 1))
+                searchPos = e + 1
+            else
+                break
+            end
+        end
+        if bestLeft and bestRight and #bestRight > 0 then
+            return bestLeft, bestRight
+        end
+    end
+
+    -- 2. Fallback heuristic hyphenator for plain .txt / on-device .epub
+    local clean = sanitizeDisplayText(rawWord)
+    if #clean < 6 then return nil, nil end
+    local lw = lower(clean)
+    for i = 1, #COMMON_SUFFIXES do
+        local suf = COMMON_SUFFIXES[i]
+        if sub(lw, -#suf) == suf and (#clean - #suf) >= 3 then
+            local leftPart = sub(clean, 1, #clean - #suf) .. "-"
+            if readerFont:getTextWidth(leftPart) <= maxPixelWidth then
+                return leftPart, sub(clean, #clean - #suf + 1)
+            end
+        end
+    end
+    for splitPos = min(#clean - 3, 9), 3, -1 do
+        local leftPart = sub(clean, 1, splitPos) .. "-"
+        if readerFont:getTextWidth(leftPart) <= maxPixelWidth then
+            if match(sub(clean, splitPos, splitPos + 1), "^[a-zA-Z][a-zA-Z]$") then
+                return leftPart, sub(clean, splitPos + 1)
+            end
+        end
+    end
+    return nil, nil
+end
+
+local function readSafeChunk(startByte, length)
+    if not bookFile or startByte > bookLength then return "" end
+    local clamped = max(1, startByte)
+    bookFile:seek(textStartOffset + clamped - 1)
+    return bookFile:read(min(length, bookLength - clamped + 1)) or ""
+end
+
+local function alignToWordBoundary(rawByte)
+    if isXTC then return max(1, min(bookLength, floor(rawByte))) end
+    if rawByte <= 1 then return 1 end
+    if rawByte >= bookLength then return max(1, bookLength - 200) end
+    local probe = readSafeChunk(rawByte, 96)
+    local nlPos = find(probe, "\n")
+    if nlPos and nlPos <= 48 then
+        return min(bookLength, rawByte + nlPos)
+    end
+    local spPos = find(probe, " ")
+    if spPos then
+        return min(bookLength, rawByte + spPos)
+    end
+    return rawByte
+end
+
+local function renderXtcPagePureLua(pageNum, targetImage)
+    if not bookFile then return end
+    local targetOffset = textStartOffset + (pageNum - 1) * XTC_PAGE_BYTES
+    bookFile:seek(targetOffset)
+    local frame = bookFile:read(XTC_PAGE_BYTES)
+    if not frame or #frame < XTC_PAGE_BYTES then return end
+
+    gfx.pushContext(targetImage)
+    gfx.clear(gfx.kColorWhite)
+    gfx.setColor(gfx.kColorBlack)
+
+    local pos = 1
+    while pos <= XTC_PAGE_BYTES do
+        local s, e = find(frame, "[^\255]+", pos)
+        if not s then break end
+        for idx = s, e do
+            local b = byte(frame, idx)
+            local y = floor((idx - 1) / XTC_ROW_BYTES)
+            local baseX = ((idx - 1) % XTC_ROW_BYTES) * 8
+            if b == 0 then
+                gfx.fillRect(baseX, y, 8, 1)
+            else
+                local runs = BYTE_BLACK_RUNS[b]
+                for r = 1, #runs, 2 do
+                    gfx.fillRect(baseX + runs[r], y, runs[r + 1], 1)
+                end
+            end
+        end
+        pos = e + 1
+    end
+    gfx.popContext()
+end
+
+local function renderPageToBuffer(startByte, targetImage)
+    if isXTC then
+        local pageNum = max(1, min(bookLength, floor(startByte)))
+        if usingCBlitter and folio_c and folio_c.readXtcPage then
+            folio_c.readXtcPage(pageNum, targetImage)
+        else
+            renderXtcPagePureLua(pageNum, targetImage)
+        end
+
+        if state.guideDots then
+            gfx.pushContext(targetImage)
+            gfx.setColor(gfx.kColorBlack)
+            local dotY = 18
+            while dotY < CONTENT_H - 8 do
+                gfx.fillRect(2, dotY, 2, 2)
+                gfx.fillRect(SCREEN_W - 4, dotY, 2, 2)
+                dotY = dotY + 36
+            end
+            gfx.popContext()
+        end
+
+        local chap = getChapterTitleAtByte(pageNum)
+        return {
+            startByte = pageNum,
+            endByte   = pageNum,
+            snippet   = chap and (chap .. " (p." .. pageNum .. ")") or ("Page " .. pageNum)
+        }
+    end
+
+    gfx.pushContext(targetImage)
+    gfx.clear(gfx.kColorWhite)
+    gfx.setFont(readerFont)
+    gfx.setColor(gfx.kColorBlack)
+
+    local meta = { startByte = startByte, endByte = startByte, snippet = "" }
+    if not bookFile or startByte > bookLength then
+        gfx.popContext()
+        return meta
+    end
+
+    local rawChunk = readSafeChunk(startByte, 3600)
+    local maxH = getReflowMaxH()
+
+    local cursorX = config.marginX
+    local cursorY = config.marginY
+    local spaceW = readerFont:getTextWidth(" ")
+    local bytePos = 1
+    local chunkLen = #rawChunk
+    local isNewParagraph = true
+
+    while bytePos <= chunkLen and (cursorY + lineHeight <= maxH) do
+        local nlStart, nlEnd = find(rawChunk, "^\r?\n", bytePos)
+        if nlStart then
+            bytePos = nlEnd + 1
+            if cursorX > config.marginX then
+                cursorY = cursorY + lineHeight
+                cursorX = config.marginX
+            else
+                cursorY = cursorY + floor(lineHeight * 0.35)
+            end
+            isNewParagraph = true
+        else
+            local spStart, spEnd = find(rawChunk, "^[ \t]+", bytePos)
+            if spStart then bytePos = spEnd + 1 end
+
+            local wStart, wEnd, rawWord = find(rawChunk, "^([^ \t\r\n]+)", bytePos)
+            if not wStart then break end
+
+            if isNewParagraph then
+                cursorX = config.marginX + config.paraIndent
+                isNewParagraph = false
+            end
+
+            local cleanWord = sanitizeDisplayText(rawWord)
+            local wordW = readerFont:getTextWidth(cleanWord)
+
+            if #meta.snippet < 36 then
+                meta.snippet = meta.snippet .. (#meta.snippet > 0 and " " or "") .. cleanWord
+            end
+
+            if cursorX + wordW <= SCREEN_W - config.marginX then
+                readerFont:drawText(cleanWord, cursorX, cursorY)
+                cursorX = cursorX + wordW + spaceW
+                bytePos = wEnd + 1
+            else
+                -- Only hyphenate when a second line fits on this page; never split a word across a page break
+                local canFitSecondLine = (cursorY + (lineHeight * 2) <= maxH)
+                local leftHalf, rightHalf = nil, nil
+                if canFitSecondLine then
+                    local availW = (SCREEN_W - config.marginX) - cursorX
+                    leftHalf, rightHalf = tryHyphenateWord(rawWord, availW)
+                end
+
+                if leftHalf and rightHalf then
+                    readerFont:drawText(leftHalf, cursorX, cursorY)
+                    cursorY = cursorY + lineHeight
+                    cursorX = config.marginX
+                    local rightW = readerFont:getTextWidth(rightHalf)
+                    readerFont:drawText(rightHalf, cursorX, cursorY)
+                    cursorX = cursorX + rightW + spaceW
+                    bytePos = wEnd + 1
+                else
+                    cursorY = cursorY + lineHeight
+                    cursorX = config.marginX
+                    if cursorY + lineHeight <= maxH then
+                        readerFont:drawText(cleanWord, cursorX, cursorY)
+                        cursorX = cursorX + wordW + spaceW
+                        bytePos = wEnd + 1
+                    else
+                        break
+                    end
+                end
+            end
+        end
+    end
+
+    meta.endByte = min(bookLength, startByte + max(1, bytePos - 2))
+
+    if state.guideDots then
+        local dotY = config.marginY + floor(lineHeight * 0.5)
+        while dotY < maxH do
+            gfx.fillRect(2, dotY, 2, 2)
+            gfx.fillRect(SCREEN_W - 4, dotY, 2, 2)
+            dotY = dotY + (lineHeight * 2)
+        end
+    end
+
+    gfx.popContext()
+    return meta
+end
+
+local function getPrevPageTargetByte()
+    if isXTC then
+        return max(1, currPageMeta.startByte - 1)
+    end
+    if currentPageIdx > 1 and pageLUT[currentPageIdx - 1] then
+        return pageLUT[currentPageIdx - 1]
+    end
+    if currPageMeta.startByte > 1 then
+        local rawEst = max(1, currPageMeta.startByte - 650)
+        return (rawEst == 1) and 1 or alignToWordBoundary(rawEst)
+    end
+    return nil
+end
+
+executePendingPreRender = function()
+    if not pendingPreRender then return end
+    if pendingPreRender == "next" or pendingPreRender == "both" then
+        if currPageMeta.endByte < bookLength then
+            nextPageMeta = renderPageToBuffer(currPageMeta.endByte + 1, pageBuffers.next)
+        end
+    end
+    if pendingPreRender == "prev" or pendingPreRender == "both" then
+        local prevByte = getPrevPageTargetByte()
+        if prevByte then
+            prevPageMeta = renderPageToBuffer(prevByte, pageBuffers.prev)
+        end
+    end
+    pendingPreRender = nil
+end
+
+rebuildPageCache = function(targetStartByte)
+    targetStartByte = max(1, min(bookLength, floor(targetStartByte)))
+    if isXTC then
+        currentPageIdx = targetStartByte
+    end
+    currPageMeta = renderPageToBuffer(targetStartByte, pageBuffers.curr)
+    pendingPreRender = "both"
+    scrollY = 0
+    snapTween(anim.bookmarkH, isByteBookmarked(currPageMeta.startByte, currPageMeta.endByte) and 24 or 0)
+    pageEnteredMs = pd.getCurrentTimeMilliseconds()
+    markStateDirty()
+    wakeDisplay()
+end
+
+----------------------------------------------------------------------
+-- 8. O(1) BITMAP PAGE TURNS & GAPLESS 224px CRANK SCROLLING
+----------------------------------------------------------------------
+local function nextPage(keepScrollRemainder)
+    if currPageMeta.endByte >= bookLength then
+        scrollY = 0
+        return
+    end
+    wakeDisplay()
+
+    if pendingPreRender == "next" or pendingPreRender == "both" then
+        executePendingPreRender()
+    end
+
+    local advancedUnits = isXTC and 1 or max(1, nextPageMeta.startByte - currPageMeta.startByte)
+    recordReadingPace(advancedUnits)
+    pageEnteredMs = pd.getCurrentTimeMilliseconds()
+
+    if isXTC then
+        currentPageIdx = currPageMeta.endByte + 1
+    else
+        currentPageIdx = currentPageIdx + 1
+        pageLUT[currentPageIdx] = nextPageMeta.startByte
+    end
+
+    local oldPrev = pageBuffers.prev
+    pageBuffers.prev = pageBuffers.curr
+    pageBuffers.curr = pageBuffers.next
+    pageBuffers.next = oldPrev
+
+    prevPageMeta = currPageMeta
+    currPageMeta = nextPageMeta
+
+    scrollY = keepScrollRemainder and (scrollY + CONTENT_H) or 0
+    snapTween(anim.bookmarkH, isByteBookmarked(currPageMeta.startByte, currPageMeta.endByte) and 24 or 0)
+    pendingPreRender = "next"
+
+    if scrollY ~= 0 then
+        executePendingPreRender()
+    end
+    markStateDirty()
+end
+
+local function prevPage(keepScrollRemainder)
+    if currPageMeta.startByte <= 1 then
+        scrollY = 0
+        return
+    end
+    wakeDisplay()
+
+    if not keepScrollRemainder and scrollY < -10 then
+        scrollY = 0
+        return
+    end
+
+    if pendingPreRender == "prev" or pendingPreRender == "both" then
+        executePendingPreRender()
+    end
+
+    pageEnteredMs = pd.getCurrentTimeMilliseconds()
+
+    if isXTC then
+        currentPageIdx = max(1, currPageMeta.startByte - 1)
+    elseif currentPageIdx > 1 then
+        currentPageIdx = currentPageIdx - 1
+    else
+        pageLUT = { prevPageMeta.startByte, currPageMeta.startByte }
+        currentPageIdx = 1
+    end
+
+    local oldNext = pageBuffers.next
+    pageBuffers.next = pageBuffers.curr
+    pageBuffers.curr = pageBuffers.prev
+    pageBuffers.prev = oldNext
+
+    nextPageMeta = currPageMeta
+    currPageMeta = prevPageMeta
+
+    scrollY = keepScrollRemainder and (scrollY - CONTENT_H) or 0
+    snapTween(anim.bookmarkH, isByteBookmarked(currPageMeta.startByte, currPageMeta.endByte) and 24 or 0)
+    pendingPreRender = "prev"
+
+    if scrollY ~= 0 then
+        executePendingPreRender()
+    end
+    markStateDirty()
+end
+
+local function toggleCurrentPageBookmark()
+    if not currentBook then return end
+    local bms = state.books[currentBook.title].bookmarks
+    local found, idx = isByteBookmarked(currPageMeta.startByte, currPageMeta.endByte)
+
+    if found then
+        remove(bms, idx)
+        startTween(anim.bookmarkH, 24, 0, 150)
+    else
+        local pct = floor((currPageMeta.startByte / max(1, bookLength)) * 100)
+        insert(bms, {
+            byte = currPageMeta.startByte,
+            pct = pct,
+            snippet = currPageMeta.snippet ~= "" and currPageMeta.snippet or ("Page at " .. pct .. "%")
+        })
+        table.sort(bms, function(a, b) return a.byte < b.byte end)
+        startTween(anim.bookmarkH, 0, 24, 155)
+    end
+    flushStateToDisk()
+    wakeDisplay()
+end
+
+----------------------------------------------------------------------
+-- 9. MEMORY-SAFE PDB HEADER PARSER & LIBRARY MANAGEMENT
+----------------------------------------------------------------------
+local function parsePdbChaptersOnly(file)
+    local extractedChapters = {}
+    local sepPos = nil
+    local chunks = {}
+    local prevTail = ""
+    local totalRead = 0
+    local foundChapters = false
+    local chaptersJson = nil
+
+    file:seek(0)
+    while totalRead < 8 * 1024 * 1024 do
+        local c = file:read(64 * 1024)
+        if not c or #c == 0 then break end
+        local chunkStart = totalRead + 1
+        totalRead = totalRead + #c
+
+        if not foundChapters and totalRead <= 256 * 1024 then
+            insert(chunks, c)
+            local probe = table.concat(chunks)
+            local cStart = find(probe, '"chapters"%s*:%s*%[')
+            if cStart then
+                local bracketStart = find(probe, '%[', cStart)
+                if bracketStart then
+                    local depth = 0
+                    local inStr = false
+                    local esc = false
+                    for i = bracketStart, #probe do
+                        local ch = sub(probe, i, i)
+                        if esc then
+                            esc = false
+                        elseif ch == '\\' and inStr then
+                            esc = true
+                        elseif ch == '"' then
+                            inStr = not inStr
+                        elseif not inStr then
+                            if ch == '[' then
+                                depth = depth + 1
+                            elseif ch == ']' then
+                                depth = depth - 1
+                                if depth == 0 then
+                                    chaptersJson = sub(probe, bracketStart, i)
+                                    foundChapters = true
+                                    chunks = {}
+                                    break
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        local scanStr = (#prevTail > 0) and (prevTail .. c) or c
+        local s = find(scanStr, "\n%-%-%-PDB%-%-%-\n")
+        if s then
+            sepPos = (chunkStart - #prevTail) + s - 1
+            break
+        end
+        prevTail = sub(c, -16)
+    end
+
+    chunks = nil
+    collectgarbage("collect")
+
+    if chaptersJson then
+        local ok, parsed = pcall(json.decode, chaptersJson)
+        if ok and type(parsed) == "table" then
+            extractedChapters = parsed
+        end
+        chaptersJson = nil
+        collectgarbage("collect")
+    end
+
+    return extractedChapters, sepPos and (sepPos + 10) or 0
+end
+
+local function syncLibrarySelection(animate)
+    local total = #visibleBooks
+    if total == 0 then
+        selectedBookIdx = 1
+        libScrollTop = 1
+        return
+    end
+    local prevScroll = libScrollTop
+    selectedBookIdx = max(1, min(selectedBookIdx, total))
+    if selectedBookIdx < libScrollTop then
+        libScrollTop = selectedBookIdx
+    elseif selectedBookIdx > libScrollTop + LIB_VISIBLE_ROWS - 1 then
+        libScrollTop = selectedBookIdx - LIB_VISIBLE_ROWS + 1
+    end
+    libScrollTop = max(1, min(libScrollTop, max(1, total - LIB_VISIBLE_ROWS + 1)))
+
+    local targetY = 35 + (selectedBookIdx - libScrollTop) * 44
+    if animate and (prevScroll == libScrollTop) then
+        startTween(anim.libSelY, evalTween(anim.libSelY, pd.getCurrentTimeMilliseconds()), targetY, 135)
+    else
+        snapTween(anim.libSelY, targetY)
+    end
+end
+
+refreshVisibleBooks = function()
+    visibleBooks = {}
+    if currentTabIdx == 0 then
+        for i = 1, #masterLibrary do insert(visibleBooks, masterLibrary[i]) end
+    elseif currentTabIdx == -1 then
+        for i = 1, #masterLibrary do
+            local b = masterLibrary[i]
+            local bState = state.books[b.title]
+            if bState and bState.pct and bState.pct > 0.005 and bState.pct < 0.995 then
+                insert(visibleBooks, b)
+            end
+        end
+    elseif currentTabIdx > 0 and currentTabIdx <= #state.folders then
+        local folderName = state.folders[currentTabIdx]
+        for i = 1, #masterLibrary do
+            local b = masterLibrary[i]
+            if state.folderMap[b.title] == folderName then
+                insert(visibleBooks, b)
+            end
+        end
+    end
+    selectedBookIdx = max(1, min(selectedBookIdx, max(1, #visibleBooks)))
+    syncLibrarySelection(false)
+    setupMenus()
+    wakeDisplay()
+end
+
+scanBooks = function()
+    masterLibrary = {}
+    if not pd.file.isdir("books") then pd.file.mkdir("books") end
+    if not pd.file.isdir("cache") then pd.file.mkdir("cache") end
+
+    local files = pd.file.listFiles("books") or {}
+    for i = 1, #files do
+        local f = files[i]
+        if not pd.file.isdir("books/" .. f) then
+            local ext5 = lower(sub(f, -5))
+            local ext4 = lower(sub(f, -4))
+            if ext5 == ".epub" or ext4 == ".pdb" or ext4 == ".txt" or ext4 == ".xtc" then
+                local title = gsub(f, "%.[a-zA-Z]+$", "")
+                insert(masterLibrary, { path = f, title = title, ext = (ext5 == ".epub" and ".epub" or ext4) })
+                if not state.books[title] then
+                    state.books[title] = { byte = 1, pct = 0, bookmarks = {}, lutKey = "", lut = { 1 } }
+                end
+            end
+        end
+    end
+    table.sort(masterLibrary, function(a, b) return lower(a.title) < lower(b.title) end)
+    refreshVisibleBooks()
+end
+
+local function openBookStream(book, filePath)
+    if bookFile then
+        bookFile:close()
+        bookFile = nil
+    end
+    if folio_c and folio_c.closeXtc then
+        folio_c.closeXtc()
+    end
+    collectgarbage("collect")
+
+    currentBook = book
+    state.lastBookPath = book.path
+    textStartOffset = 0
+    chapters = {}
+    isXTC = (lower(sub(filePath, -4)) == ".xtc")
+    usingCBlitter = false
+
+    if isXTC then
+        if folio_c and folio_c.openXtc then
+            local ok, totalPages, jsonStr = folio_c.openXtc(filePath)
+            if ok then
+                usingCBlitter = true
+                bookLength = max(1, totalPages)
+                if jsonStr and #jsonStr > 0 then
+                    local okMeta, meta = pcall(json.decode, jsonStr)
+                    if okMeta and meta and meta.chapters then chapters = meta.chapters end
+                end
+            end
+        end
+
+        if not usingCBlitter then
+            bookFile = pd.file.open(filePath)
+            if not bookFile then return end
+            local hdrProbe = bookFile:read(64 * 1024) or ""
+            local sep = find(hdrProbe, "\n%-%-%-XTC%-%-%-\n")
+            if not sep then
+                bookFile:close()
+                bookFile = nil
+                alertMessage = "Compressed .XTC2 requires the Folio C extension."
+                openModal(MODAL_ALERT)
+                return
+            end
+            local jsonStr = sub(hdrProbe, 1, sep - 1)
+            local okMeta, meta = pcall(json.decode, jsonStr)
+            if okMeta and meta and meta.chapters then chapters = meta.chapters end
+            textStartOffset = sep + 10
+            bookFile:seek(0, pd.file.kSeekFromEnd)
+            local payloadBytes = bookFile:tell() - textStartOffset
+            bookLength = max(1, floor(payloadBytes / XTC_PAGE_BYTES))
+        end
+
+        local bEntry = state.books[book.title]
+        local savedPage = max(1, min(bookLength, (bEntry and bEntry.byte) or 1))
+        pageLUT = {}
+        currentPageIdx = savedPage
+        scene = SCENE_READER
+        activeModal = MODAL_NONE
+        setupMenus()
+        rebuildPageCache(savedPage)
+        return
+    end
+
+    bookFile = pd.file.open(filePath)
+    if not bookFile then return end
+
+    if lower(sub(filePath, -4)) == ".pdb" then
+        chapters, textStartOffset = parsePdbChaptersOnly(bookFile)
+    end
+
+    bookFile:seek(0, pd.file.kSeekFromEnd)
+    bookLength = max(1, bookFile:tell() - textStartOffset)
+
+    local bEntry = state.books[book.title]
+    local savedByte = (bEntry and bEntry.byte) or 1
+    local currentSig = getLayoutSignature()
+
+    if bEntry and bEntry.lutKey == currentSig and type(bEntry.lut) == "table" and #bEntry.lut > 0 then
+        pageLUT = bEntry.lut
+        currentPageIdx = 1
+        for i = 1, #pageLUT do
+            if pageLUT[i] == savedByte then
+                currentPageIdx = i
+                break
+            end
+        end
+        if pageLUT[currentPageIdx] ~= savedByte then
+            pageLUT = { savedByte }
+            currentPageIdx = 1
+        end
+    else
+        pageLUT = { savedByte }
+        currentPageIdx = 1
+    end
+
+    scene = SCENE_READER
+    activeModal = MODAL_NONE
+    setupMenus()
+    rebuildPageCache(savedByte)
+end
+
+local function openBook(book)
+    wakeDisplay()
+    if lower(sub(book.path, -5)) == ".epub" then
+        local cachePath = "cache/" .. book.title .. ".pdb"
+        if pd.file.exists(cachePath) then
+            openBookStream(book, cachePath)
+            return
+        end
+        if folio_c and folio_c.beginEpubIndex then
+            local ok, totalOrErr = folio_c.beginEpubIndex("books/" .. book.path, cachePath)
+            if ok then
+                indexingBook = { book = book, cachePath = cachePath }
+                indexProgress.curr = 0
+                indexProgress.total = max(1, totalOrErr)
+                scene = SCENE_INDEXING
+                return
+            else
+                alertMessage = "EPUB Error: " .. tostring(totalOrErr)
+                openModal(MODAL_ALERT)
+                return
+            end
+        else
+            alertMessage = "Raw .EPUB requires the Folio C extension.\nConvert to .PDB or .XTC2 in Folio Studio."
+            openModal(MODAL_ALERT)
+            return
+        end
+    end
+    openBookStream(book, "books/" .. book.path)
+end
+
+local function promptCreateFolder()
+    if #state.folders >= MAX_CUSTOM_FOLDERS then
+        alertMessage = "Maximum of " .. MAX_CUSTOM_FOLDERS .. " custom folders reached."
+        openModal(MODAL_ALERT)
+        return
+    end
+    keyboardPrompt.active = true
+    keyboardPrompt.title = "New Folder"
+    keyboardPrompt.hint = "e.g. Classics, Essays"
+
+    pd.keyboard.textChangedCallback = function()
+        wakeDisplay()
+    end
+
+    pd.keyboard.keyboardWillHideCallback = function(pressedOK)
+        keyboardPrompt.active = false
+        pd.keyboard.textChangedCallback = nil
+        if pressedOK then
+            local name = pd.keyboard.text
+            if name and match(name, "%S") then
+                name = gsub(name, "^%s*(.-)%s*$", "%1")
+                if #name > 18 then name = sub(name, 1, 18) end
+                insert(state.folders, name)
+                currentTabIdx = #state.folders
+                flushStateToDisk()
+                refreshVisibleBooks()
+            end
+        end
+        wakeDisplay()
+    end
+    pd.keyboard.show("")
+    wakeDisplay()
+end
+
+----------------------------------------------------------------------
+-- 10. EDITORIAL RENDERERS (4-ROW LIBRARY, LARGE-TYPE MODALS, READER)
+----------------------------------------------------------------------
+local function computeTabLayout()
+    local tabs = {
+        { idx = -1, label = "Reading" },
+        { idx = 0,  label = "All Books" },
+    }
+    for i = 1, #state.folders do
+        insert(tabs, { idx = i, label = state.folders[i] })
+    end
+    if #state.folders < MAX_CUSTOM_FOLDERS then
+        insert(tabs, { idx = #state.folders + 1, label = "+ Folder" })
+    end
+
+    local activePos = 1
+    local cursorX = 8
+    for i = 1, #tabs do
+        local t = tabs[i]
+        t.w = uiBoldFont:getTextWidth(t.label) + 12
+        t.x = cursorX
+        cursorX = cursorX + t.w + 4
+        if t.idx == currentTabIdx then activePos = i end
+    end
+
+    -- Keep active shelf tab cleanly inside the 400px viewport when custom folders overflow
+    local activeTab = tabs[activePos]
+    local scrollX = 0
+    if activeTab.x + activeTab.w > SCREEN_W - 8 then
+        scrollX = (activeTab.x + activeTab.w) - (SCREEN_W - 8)
+    end
+    for i = 1, #tabs do
+        tabs[i].drawX = tabs[i].x - scrollX
+    end
+    return tabs, activeTab
+end
+
+local function updateModalListTween(targetRowY, animate)
+    local now = pd.getCurrentTimeMilliseconds()
+    if not anim.listInit or not animate then
+        anim.listInit = true
+        snapTween(anim.listSelY, targetRowY)
+    else
+        startTween(anim.listSelY, evalTween(anim.listSelY, now), targetRowY, 130)
+    end
+end
+
+local function drawAlertModal(now)
+    local my = floor(evalTween(anim.modalY, now))
+    drawCard(26, 48 + my, 348, 140)
+    setUiFont()
+    gfx.drawTextAligned("*Notice*", SCREEN_W / 2, 58 + my, kTextAlignment.center)
+    gfx.drawLine(38, 82 + my, 362, 82 + my)
+    gfx.drawTextInRect(alertMessage, 38, 90 + my, 324, 62, nil, nil, kTextAlignment.center)
+    setUiMetaFont()
+    gfx.drawTextAligned("Press [A] or [B] to dismiss", SCREEN_W / 2, 164 + my, kTextAlignment.center)
+    setUiFont()
+end
+
+local function drawSettingsModal(now)
+    local my = floor(evalTween(anim.modalY, now))
+    drawCard(18, 10 + my, 364, 218)
+    setUiFont()
+    gfx.drawTextAligned("*Typography & Display*", SCREEN_W / 2, 16 + my, kTextAlignment.center)
+    gfx.drawLine(28, 39 + my, 372, 39 + my)
+
+    local rows = {
+        { label = "Footer HUD",   val = FOOTER_MODES[state.footerMode],        disabled = false },
+        { label = "HUD Size",     val = state.hudLarge and "Large" or "Standard", disabled = (state.footerMode == 4) },
+        { label = "Font Family",  val = isXTC and "Fixed (XTC2)" or FONT_FAMILIES[state.fontFamilyIdx].name, disabled = isXTC },
+        { label = "Font Size",    val = isXTC and "Fixed (XTC2)" or FONT_SIZES[state.fontSizeIdx].name, disabled = isXTC },
+        { label = "Margins",      val = isXTC and "Fixed (XTC2)" or MARGIN_PRESETS[state.marginIdx].name, disabled = isXTC },
+        { label = "Line Spacing", val = isXTC and "Fixed (XTC2)" or SPACING_PRESETS[state.spacingIdx].name, disabled = isXTC },
+        { label = "Hyphenation",  val = isXTC and "Baked (XTC2)" or (state.hyphenate and "On" or "Off"), disabled = isXTC },
+        { label = "Guide Dots",   val = state.guideDots and "On" or "Off",     disabled = false },
+        { label = "Dark Mode",    val = state.darkMode and "Inverted" or "Paper", disabled = false },
+    }
+
+    -- Maintain 5-row scrolling window
+    if settingsSelectedRow < settingsScrollTop then
+        settingsScrollTop = settingsSelectedRow
+    elseif settingsSelectedRow > settingsScrollTop + SETTINGS_VISIBLE_ROWS - 1 then
+        settingsScrollTop = settingsSelectedRow - SETTINGS_VISIBLE_ROWS + 1
+    end
+    settingsScrollTop = max(1, min(settingsScrollTop, SETTINGS_ROW_COUNT - SETTINGS_VISIBLE_ROWS + 1))
+
+    local yStart = 45
+    local rowPitch = 30
+    local rowH = 27
+    local targetLocalY = yStart + (settingsSelectedRow - settingsScrollTop) * rowPitch
+    if not anim.listInit then
+        anim.listInit = true
+        snapTween(anim.listSelY, targetLocalY)
+    end
+
+    gfx.setColor(gfx.kColorBlack)
+    gfx.setImageDrawMode(gfx.kDrawModeCopy)
+    for vis = 0, SETTINGS_VISIBLE_ROWS - 1 do
+        local idx = settingsScrollTop + vis
+        local r = rows[idx]
+        if r then
+            local ry = yStart + vis * rowPitch + my
+            local labelStr = (idx == settingsSelectedRow) and ("*" .. r.label .. "*") or r.label
+            drawRowText(labelStr, 34, ry, rowH)
+            local valStr = r.disabled and r.val or ("< " .. r.val .. " >")
+            local ty = ry + floor((rowH - UI_FONT_H) / 2)
+            gfx.drawTextAligned(valStr, 358, ty, kTextAlignment.right)
+        end
+    end
+
+    -- Smooth gliding 1-bit XOR selection pill
+    local selY = floor(evalTween(anim.listSelY, now)) + my
+    gfx.setColor(gfx.kColorXOR)
+    gfx.fillRoundRect(26, selY, 340, rowH, 4)
+    gfx.setColor(gfx.kColorBlack)
+
+    drawScrollBar(371, 46 + my, 146, SETTINGS_ROW_COUNT, SETTINGS_VISIBLE_ROWS, settingsScrollTop)
+
+    gfx.drawLine(28, 198 + my, 372, 198 + my)
+    setUiMetaFont()
+    gfx.drawTextAligned("[L/R] Change · [B] Close", SCREEN_W / 2, 203 + my, kTextAlignment.center)
+    setUiFont()
+end
+
+local function drawFolderModal(now)
+    local targetBook = visibleBooks[selectedBookIdx]
+    if not targetBook then return end
+    local my = floor(evalTween(anim.modalY, now))
+    drawCard(42, 16 + my, 316, 206)
+    setUiFont()
+    gfx.drawTextAligned("*Move to Folder*", SCREEN_W / 2, 24 + my, kTextAlignment.center)
+    gfx.drawLine(54, 47 + my, 346, 47 + my)
+
+    local totalRows = #state.folders + 1
+    if folderSelectedRow < folderScrollTop then
+        folderScrollTop = folderSelectedRow
+    elseif folderSelectedRow > folderScrollTop + FOLDER_VISIBLE_ROWS - 1 then
+        folderScrollTop = folderSelectedRow - FOLDER_VISIBLE_ROWS + 1
+    end
+    folderScrollTop = max(1, min(folderScrollTop, max(1, totalRows - FOLDER_VISIBLE_ROWS + 1)))
+
+    local yStart = 54
+    local rowPitch = 28
+    local rowH = 26
+    local targetLocalY = yStart + (folderSelectedRow - folderScrollTop) * rowPitch
+    if not anim.listInit then
+        anim.listInit = true
+        snapTween(anim.listSelY, targetLocalY)
+    end
+
+    gfx.setColor(gfx.kColorBlack)
+    for vis = 0, FOLDER_VISIBLE_ROWS - 1 do
+        local rowIdx = folderScrollTop + vis
+        if rowIdx <= totalRows then
+            local f = rowIdx - 1
+            local fName = (f == 0) and "None (Remove)" or state.folders[f]
+            local isCurrent = (f == 0 and not state.folderMap[targetBook.title]) or (state.folderMap[targetBook.title] == fName)
+            local fy = yStart + vis * rowPitch + my
+            drawRowText((isCurrent and "> " or "  ") .. fName, 60, fy, rowH)
+        end
+    end
+
+    local selY = floor(evalTween(anim.listSelY, now)) + my
+    gfx.setColor(gfx.kColorXOR)
+    gfx.fillRoundRect(52, selY, 288, rowH, 4)
+    gfx.setColor(gfx.kColorBlack)
+
+    drawScrollBar(346, 54 + my, 138, totalRows, FOLDER_VISIBLE_ROWS, folderScrollTop)
+
+    setUiMetaFont()
+    gfx.drawTextAligned("[A] Assign · [B] Cancel", SCREEN_W / 2, 198 + my, kTextAlignment.center)
+    setUiFont()
+end
+
+local function drawNavModal(now)
+    local my = floor(evalTween(anim.modalY, now))
+    drawCard(18, 12 + my, 364, 214)
+    setUiFont()
+
+    -- Crisp larger tab header
+    local bmLabel = "Bookmarks"
+    local chLabel = "Chapters"
+    local bmW = uiBoldFont:getTextWidth(bmLabel) + 14
+    local chW = uiBoldFont:getTextWidth(chLabel) + 14
+    local tabTop = 18 + my
+    gfx.setColor(gfx.kColorBlack)
+    gfx.drawText((navTab == 1) and ("*" .. bmLabel .. "*") or bmLabel, 36, tabTop + 1)
+    gfx.drawText((navTab == 2) and ("*" .. chLabel .. "*") or chLabel, 36 + bmW + 10, tabTop + 1)
+    gfx.setColor(gfx.kColorXOR)
+    if navTab == 1 then
+        gfx.fillRoundRect(29, tabTop, bmW, 22, 4)
+    else
+        gfx.fillRoundRect(29 + bmW + 10, tabTop, chW, 22, 4)
+    end
+    gfx.setColor(gfx.kColorBlack)
+
+    setUiMetaFont()
+    gfx.drawTextAligned("[L/R]", 370, tabTop + 3, kTextAlignment.right)
+    setUiFont()
+    gfx.drawLine(28, 45 + my, 372, 45 + my)
+
+    local list = (navTab == 1) and (state.books[currentBook.title].bookmarks) or chapters
+    if #list == 0 then
+        local emptyMsg = (navTab == 1)
+            and "No bookmarks yet.\nHold [B] while reading to mark."
+            or "No chapters indexed in this book."
+        gfx.drawTextAligned(emptyMsg, SCREEN_W / 2, 102 + my, kTextAlignment.center)
+    else
+        navSelectedRow = max(1, min(navSelectedRow, #list))
+        if navSelectedRow < navScrollTop then
+            navScrollTop = navSelectedRow
+        elseif navSelectedRow > navScrollTop + NAV_VISIBLE_ROWS - 1 then
+            navScrollTop = navSelectedRow - NAV_VISIBLE_ROWS + 1
+        end
+        navScrollTop = max(1, min(navScrollTop, max(1, #list - NAV_VISIBLE_ROWS + 1)))
+
+        local yStart = 52
+        local rowPitch = 36
+        local rowH = 33
+        local targetLocalY = yStart + (navSelectedRow - navScrollTop) * rowPitch
+        if not anim.listInit then
+            anim.listInit = true
+            snapTween(anim.listSelY, targetLocalY)
+        end
+
+        for vis = 0, NAV_VISIBLE_ROWS - 1 do
+            local idx = navScrollTop + vis
+            local item = list[idx]
+            if item then
+                local ry = yStart + vis * rowPitch + my
+                local rawLabel = (navTab == 1) and (item.pct .. "% · " .. item.snippet) or item.title
+                local label = sanitizeDisplayText(rawLabel)
+                local ty = ry + floor((rowH - UI_FONT_H) / 2)
+                gfx.drawTextInRect(label, 36, ty, 322, UI_FONT_H + 2, nil, "...", kTextAlignment.left)
+                if vis < NAV_VISIBLE_ROWS - 1 and idx < #list then
+                    gfx.drawLine(32, ry + rowH + 1, 362, ry + rowH + 1)
+                end
+            end
+        end
+
+        local selY = floor(evalTween(anim.listSelY, now)) + my
+        gfx.setColor(gfx.kColorXOR)
+        gfx.fillRoundRect(28, selY, 338, rowH, 4)
+        gfx.setColor(gfx.kColorBlack)
+
+        drawScrollBar(371, 52 + my, 141, #list, NAV_VISIBLE_ROWS, navScrollTop)
+    end
+
+    gfx.drawLine(28, 198 + my, 372, 198 + my)
+    setUiMetaFont()
+    gfx.drawTextAligned("[A] Jump · [B] Close", SCREEN_W / 2, 202 + my, kTextAlignment.center)
+    setUiFont()
+end
+
+local function drawLibrary(now)
+    gfx.clear(gfx.kColorWhite)
+    setUiFont()
+
+    -- 30px Minimalist Editorial Tab Bar with Gliding XOR Highlight
+    local tabs, activeTab = computeTabLayout()
+    if not anim.tabInit then
+        anim.tabInit = true
+        snapTween(anim.tabX, activeTab.drawX)
+        snapTween(anim.tabW, activeTab.w)
+    end
+
+    gfx.setColor(gfx.kColorBlack)
+    for i = 1, #tabs do
+        local t = tabs[i]
+        if t.drawX + t.w > 0 and t.drawX < SCREEN_W then
+            local label = (t.idx == currentTabIdx) and ("*" .. t.label .. "*") or t.label
+            gfx.drawText(label, t.drawX + 6, 5)
+        end
+    end
+
+    local pillX = floor(evalTween(anim.tabX, now))
+    local pillW = floor(evalTween(anim.tabW, now))
+    gfx.setColor(gfx.kColorXOR)
+    gfx.fillRoundRect(pillX, 4, pillW, 22, 4)
+    gfx.setColor(gfx.kColorBlack)
+    gfx.drawLine(0, 30, SCREEN_W, 30)
+
+    -- 4-Row Roomy Book List with Inline Reading Progress Bars
+    if currentTabIdx == #state.folders + 1 then
+        gfx.drawTextAligned("*Create a Custom Shelf*", SCREEN_W / 2, 90, kTextAlignment.center)
+        setUiMetaFont()
+        gfx.drawTextAligned("Press [A] to name a new folder.", SCREEN_W / 2, 118, kTextAlignment.center)
+        setUiFont()
+    elseif #visibleBooks == 0 then
+        local emptyMsg = (currentTabIdx == -1)
+            and "No books in progress yet."
+            or "No books in this shelf yet."
+        gfx.drawTextAligned(emptyMsg, SCREEN_W / 2, 92, kTextAlignment.center)
+        setUiMetaFont()
+        gfx.drawTextAligned("Copy .pdb, .epub, .xtc, or .txt into books/", SCREEN_W / 2, 120, kTextAlignment.center)
+        setUiFont()
+    else
+        local endIdx = min(#visibleBooks, libScrollTop + LIB_VISIBLE_ROWS - 1)
+        local rowH = 40
+        local rowPitch = 44
+        local yStart = 35
+        local barW = SCREEN_W - 44
+
+        for i = libScrollTop, endIdx do
+            local vis = i - libScrollTop
+            local y = yStart + vis * rowPitch
+            local b = visibleBooks[i]
+            local bState = state.books[b.title]
+            local pctRatio = bState and max(0, min(1, bState.pct or 0)) or 0
+            local pct = floor(pctRatio * 100)
+            local folderBadge = state.folderMap[b.title]
+            local isSel = (i == selectedBookIdx)
+
+            local rightLabel = (pct > 0) and (pct .. "%") or sub(b.ext, 2)
+            if folderBadge and currentTabIdx <= 0 then
+                rightLabel = folderBadge .. " · " .. rightLabel
+            end
+            local rw = uiMetaFont:getTextWidth(rightLabel)
+            local hasProgress = pct > 0
+            local ty = hasProgress and (y + 5) or (y + floor((rowH - UI_FONT_H) / 2))
+            local rty = hasProgress and (y + 7) or (y + floor((rowH - UI_META_H) / 2))
+
+            setUiFont()
+            gfx.drawTextInRect(
+                isSel and ("*" .. b.title .. "*") or b.title,
+                18,
+                ty,
+                SCREEN_W - 50 - rw,
+                UI_FONT_H + 2,
+                nil,
+                "...",
+                kTextAlignment.left
+            )
+            setUiMetaFont()
+            gfx.drawTextAligned(rightLabel, SCREEN_W - 22, rty, kTextAlignment.right)
+            setUiFont()
+
+            -- Inline 3px editorial progress bar for started books
+            if hasProgress then
+                local barY = y + 31
+                gfx.drawLine(18, barY + 1, 18 + barW, barY + 1)
+                gfx.fillRect(18, barY, max(4, floor(barW * pctRatio)), 3)
+            end
+
+            -- Subtle row hairline in the 4px gutter between rows
+            if vis < LIB_VISIBLE_ROWS - 1 and i < #visibleBooks then
+                gfx.drawLine(14, y + rowH + 2, SCREEN_W - 18, y + rowH + 2)
+            end
+        end
+
+        -- Gliding 1-bit XOR selection highlight pill
+        local selY = floor(evalTween(anim.libSelY, now))
+        gfx.setColor(gfx.kColorXOR)
+        gfx.fillRoundRect(10, selY, SCREEN_W - 24, rowH, 5)
+        gfx.setColor(gfx.kColorBlack)
+
+        drawScrollBar(SCREEN_W - 8, 37, 170, #visibleBooks, LIB_VISIBLE_ROWS, libScrollTop)
+    end
+
+    drawBottomHint("[A] Open · Hold [A] Shelf · [L/R] Tab")
+
+    if activeModal == MODAL_FOLDER and visibleBooks[selectedBookIdx] then
+        drawFolderModal(now)
+    elseif activeModal == MODAL_SETTINGS then
+        drawSettingsModal(now)
+    elseif activeModal == MODAL_ALERT then
+        drawAlertModal(now)
+    end
+
+    drawKeyboardOverlay()
+end
+
+local function drawDynamicFooterHud()
+    local hudH = getFooterHeight()
+    if hudH == 0 then
+        -- Hidden footer mode: clear bottom 16px strip cleanly
+        gfx.setColor(gfx.kColorWhite)
+        gfx.fillRect(0, CONTENT_H, SCREEN_W, SCREEN_H - CONTENT_H)
+        return
+    end
+
+    local hudY = SCREEN_H - hudH
+    gfx.setColor(gfx.kColorWhite)
+    gfx.fillRect(0, hudY, SCREEN_W, hudH)
+    gfx.setColor(gfx.kColorBlack)
+
+    local activeHudFont = state.hudLarge and uiHudLargeFont or uiMetaFont
+    local activeHudFontH = state.hudLarge and UI_HUD_LARGE_H or UI_META_H
+    if state.hudLarge then
+        setUiHudLargeFont()
+    else
+        setUiMetaFont()
+    end
+
+    local pct = floor((currPageMeta.startByte / max(1, bookLength)) * 100)
+    local rightStr = ""
+    if state.footerMode == 1 then
+        rightStr = pct .. "% · " .. formatTimeRemaining()
+    elseif state.footerMode == 2 then
+        rightStr = "p." .. currentPageIdx .. " · " .. pct .. "%"
+    elseif state.footerMode == 3 then
+        rightStr = pct .. "%"
+    end
+
+    local rw = activeHudFont:getTextWidth(rightStr)
+    local hudTy = hudY + floor((hudH - 2 - activeHudFontH) / 2)
+    gfx.drawText(rightStr, SCREEN_W - config.marginX - rw, hudTy)
+
+    local chapTitle = getChapterTitleAtByte(currPageMeta.startByte)
+    if chapTitle then
+        gfx.drawTextInRect(
+            sanitizeDisplayText(chapTitle),
+            config.marginX,
+            hudTy,
+            max(40, SCREEN_W - (config.marginX * 2) - rw - 12),
+            activeHudFontH + 1,
+            nil,
+            "...",
+            kTextAlignment.left
+        )
+    end
+
+    -- 2px editorial progress hairline along the bottom edge
+    gfx.fillRect(0, SCREEN_H - 2, floor((currPageMeta.startByte / max(1, bookLength)) * SCREEN_W), 2)
+    setUiFont()
+end
+
+local function drawReader(now)
+    if scrollY == 0 then
+        pageBuffers.curr:draw(0, 0)
+        local ribbonH = floor(evalTween(anim.bookmarkH, now))
+        drawBookmarkRibbon(0, ribbonH)
+        drawDynamicFooterHud()
+    else
+        if pendingPreRender then
+            executePendingPreRender()
+        end
+        gfx.clear(gfx.kColorWhite)
+        pageBuffers.curr:draw(0, scrollY)
+        local ribbonH = floor(evalTween(anim.bookmarkH, now))
+        drawBookmarkRibbon(scrollY, ribbonH)
+        if scrollY < 0 then
+            pageBuffers.next:draw(0, CONTENT_H + scrollY)
+        elseif scrollY > 0 then
+            pageBuffers.prev:draw(0, -CONTENT_H + scrollY)
+        end
+        drawDynamicFooterHud()
+    end
+
+    if isSkimming then
+        drawCard(40, 44, 320, 148)
+        setUiFont()
+        local pct = floor(skimRatio * 100)
+        local targetPos = max(1, floor(skimRatio * bookLength))
+        local headerStr = isXTC
+            and ("*Skim: p." .. targetPos .. " / " .. bookLength .. " (" .. pct .. "%)*")
+            or ("*Fast Skim: " .. pct .. "%*")
+        gfx.drawTextAligned(headerStr, SCREEN_W / 2, 56, kTextAlignment.center)
+
+        local chap = getChapterTitleAtByte(targetPos)
+        if chap then
+            gfx.drawTextInRect(sanitizeDisplayText(chap), 54, 88, 292, 24, nil, "...", kTextAlignment.center)
+        end
+
+        local barW = 268
+        local barX = (SCREEN_W - barW) / 2
+        gfx.drawRoundRect(barX, 124, barW, 16, 4)
+        local fillW = floor(skimRatio * (barW - 4))
+        if fillW > 0 then
+            gfx.fillRoundRect(barX + 2, 126, fillW, 12, 3)
+        end
+        setUiMetaFont()
+        gfx.drawTextAligned("Release [Left] to jump", SCREEN_W / 2, 154, kTextAlignment.center)
+        setUiFont()
+        return
+    end
+
+    if activeModal == MODAL_NAV then
+        drawNavModal(now)
+    elseif activeModal == MODAL_SETTINGS then
+        drawSettingsModal(now)
+    elseif activeModal == MODAL_ALERT then
+        drawAlertModal(now)
+    end
+end
+
+local function adjustSettingOption(delta)
+    if settingsSelectedRow == 1 then
+        state.footerMode = ((state.footerMode - 1 + delta) % #FOOTER_MODES) + 1
+    elseif settingsSelectedRow == 2 and state.footerMode ~= 4 then
+        state.hudLarge = not state.hudLarge
+    elseif settingsSelectedRow == 3 and not isXTC then
+        state.fontFamilyIdx = ((state.fontFamilyIdx - 1 + delta) % #FONT_FAMILIES) + 1
+    elseif settingsSelectedRow == 4 and not isXTC then
+        state.fontSizeIdx = ((state.fontSizeIdx - 1 + delta) % #FONT_SIZES) + 1
+    elseif settingsSelectedRow == 5 and not isXTC then
+        state.marginIdx = ((state.marginIdx - 1 + delta) % #MARGIN_PRESETS) + 1
+    elseif settingsSelectedRow == 6 and not isXTC then
+        state.spacingIdx = ((state.spacingIdx - 1 + delta) % #SPACING_PRESETS) + 1
+    elseif settingsSelectedRow == 7 and not isXTC then
+        state.hyphenate = not state.hyphenate
+    elseif settingsSelectedRow == 8 then
+        state.guideDots = not state.guideDots
+    elseif settingsSelectedRow == 9 then
+        state.darkMode = not state.darkMode
+        disp.setInverted(state.darkMode)
+    end
+    applyTypographyMetrics()
+    if scene == SCENE_READER and (bookFile or isXTC) then
+        if not isXTC and (settingsSelectedRow >= 1 and settingsSelectedRow <= 7) then
+            pageLUT = { currPageMeta.startByte }
+            currentPageIdx = 1
+        end
+        rebuildPageCache(currPageMeta.startByte)
+    else
+        markStateDirty()
+        wakeDisplay()
+    end
+end
+
+local function switchShelfTab(nextTab)
+    if nextTab == currentTabIdx then return end
+    local now = pd.getCurrentTimeMilliseconds()
+    local prevX = evalTween(anim.tabX, now)
+    local prevW = evalTween(anim.tabW, now)
+    currentTabIdx = nextTab
+    local _, nextActive = computeTabLayout()
+    anim.tabInit = true
+    startTween(anim.tabX, prevX, nextActive.drawX, 150)
+    startTween(anim.tabW, prevW, nextActive.w, 150)
+    refreshVisibleBooks()
+end
+
+local function moveSettingsSelection(nextRow)
+    local prevScroll = settingsScrollTop
+    settingsSelectedRow = nextRow
+    if settingsSelectedRow < settingsScrollTop then
+        settingsScrollTop = settingsSelectedRow
+    elseif settingsSelectedRow > settingsScrollTop + SETTINGS_VISIBLE_ROWS - 1 then
+        settingsScrollTop = settingsSelectedRow - SETTINGS_VISIBLE_ROWS + 1
+    end
+    settingsScrollTop = max(1, min(settingsScrollTop, SETTINGS_ROW_COUNT - SETTINGS_VISIBLE_ROWS + 1))
+    local targetLocalY = 45 + (settingsSelectedRow - settingsScrollTop) * 30
+    updateModalListTween(targetLocalY, prevScroll == settingsScrollTop)
+end
+
+local function moveNavSelection(nextRow, listLen)
+    local prevScroll = navScrollTop
+    navSelectedRow = max(1, min(max(1, listLen), nextRow))
+    if navSelectedRow < navScrollTop then
+        navScrollTop = navSelectedRow
+    elseif navSelectedRow > navScrollTop + NAV_VISIBLE_ROWS - 1 then
+        navScrollTop = navSelectedRow - NAV_VISIBLE_ROWS + 1
+    end
+    navScrollTop = max(1, min(navScrollTop, max(1, listLen - NAV_VISIBLE_ROWS + 1)))
+    local targetLocalY = 52 + (navSelectedRow - navScrollTop) * 36
+    updateModalListTween(targetLocalY, prevScroll == navScrollTop)
+end
+
+local function moveFolderSelection(nextRow)
+    local totalRows = #state.folders + 1
+    local prevScroll = folderScrollTop
+    folderSelectedRow = max(1, min(totalRows, nextRow))
+    if folderSelectedRow < folderScrollTop then
+        folderScrollTop = folderSelectedRow
+    elseif folderSelectedRow > folderScrollTop + FOLDER_VISIBLE_ROWS - 1 then
+        folderScrollTop = folderSelectedRow - FOLDER_VISIBLE_ROWS + 1
+    end
+    folderScrollTop = max(1, min(folderScrollTop, max(1, totalRows - FOLDER_VISIBLE_ROWS + 1)))
+    local targetLocalY = 54 + (folderSelectedRow - folderScrollTop) * 28
+    updateModalListTween(targetLocalY, prevScroll == folderScrollTop)
+end
+
+----------------------------------------------------------------------
+-- 11. MAIN UPDATE LOOP & HARDWARE INPUT CALLBACKS
+----------------------------------------------------------------------
+function pd.update()
+    updatePowerGovernor()
+    local now = pd.getCurrentTimeMilliseconds()
+
+    if scene == SCENE_READER and isHoldingB and not bHoldTriggered then
+        if now - bHoldStart >= 500 then
+            bHoldTriggered = true
+            toggleCurrentPageBookmark()
+        end
+    end
+
+    if scene == SCENE_LIBRARY and isHoldingA and not aHoldTriggered then
+        if now - aHoldStart >= 600 then
+            aHoldTriggered = true
+            if #visibleBooks > 0 and currentTabIdx <= #state.folders then
+                folderSelectedRow = 1
+                folderScrollTop = 1
+                openModal(MODAL_FOLDER)
+            end
+        end
+    end
+
+    if scene == SCENE_INDEXING then
+        local done, curr, total = folio_c.stepEpubIndex()
+        indexProgress.curr = curr
+        indexProgress.total = max(1, total)
+
+        gfx.clear(gfx.kColorWhite)
+        setUiFont()
+        gfx.drawTextAligned("*Indexing EPUB*", SCREEN_W / 2, 76, kTextAlignment.center)
+        gfx.drawTextInRect(indexingBook.book.title, 32, 106, 336, 26, nil, "...", kTextAlignment.center)
+
+        local barW = 268
+        local barX = (SCREEN_W - barW) / 2
+        gfx.drawRoundRect(barX, 144, barW, 16, 4)
+        local fillW = floor((indexProgress.curr / indexProgress.total) * (barW - 4))
+        if fillW > 0 then gfx.fillRoundRect(barX + 2, 146, fillW, 12, 3) end
+
+        if done then
+            openBookStream(indexingBook.book, indexingBook.cachePath)
+        end
+        return
+    end
+
+    if isDirty then
+        isDirty = false
+        if scene == SCENE_LIBRARY then
+            drawLibrary(now)
+        elseif scene == SCENE_READER then
+            drawReader(now)
+        end
+        pd.timer.updateTimers()
+        return
+    end
+
+    if scene == SCENE_READER and pendingPreRender then
+        executePendingPreRender()
+    end
+end
+
+function pd.AButtonDown()
+    if pd.keyboard.isVisible() then return end
+    resetCrankAccum()
+    wakeDisplay()
+    if activeModal == MODAL_ALERT then
+        closeModal()
+        return
+    end
+    if activeModal == MODAL_SETTINGS then
+        adjustSettingOption(1)
+        return
+    end
+    if scene == SCENE_LIBRARY then
+        if activeModal == MODAL_FOLDER then
+            local targetBook = visibleBooks[selectedBookIdx]
+            if targetBook then
+                state.folderMap[targetBook.title] = (folderSelectedRow == 1) and nil or state.folders[folderSelectedRow - 1]
+                flushStateToDisk()
+                refreshVisibleBooks()
+            end
+            closeModal()
+            return
+        end
+        if currentTabIdx == #state.folders + 1 then
+            promptCreateFolder()
+            return
+        end
+        aHoldStart = pd.getCurrentTimeMilliseconds()
+        isHoldingA = true
+        aHoldTriggered = false
+    elseif scene == SCENE_READER then
+        if activeModal == MODAL_NAV then
+            local list = (navTab == 1) and state.books[currentBook.title].bookmarks or chapters
+            if list[navSelectedRow] then
+                local targetByte = list[navSelectedRow].byte or list[navSelectedRow].index
+                closeModal()
+                pageLUT = { targetByte }
+                currentPageIdx = isXTC and targetByte or 1
+                rebuildPageCache(targetByte)
+            end
+        elseif not isSkimming then
+            nextPage(false)
+        end
+    end
+end
+
+function pd.AButtonUp()
+    if pd.keyboard.isVisible() then return end
+    if scene == SCENE_LIBRARY and isHoldingA then
+        isHoldingA = false
+        if not aHoldTriggered and visibleBooks[selectedBookIdx] then
+            openBook(visibleBooks[selectedBookIdx])
+        end
+    end
+end
+
+function pd.BButtonDown()
+    if pd.keyboard.isVisible() then return end
+    resetCrankAccum()
+    wakeDisplay()
+    if activeModal ~= MODAL_NONE then
+        closeModal()
+        return
+    end
+    if scene == SCENE_READER and not isSkimming then
+        bHoldStart = pd.getCurrentTimeMilliseconds()
+        isHoldingB = true
+        bHoldTriggered = false
+    end
+end
+
+function pd.BButtonUp()
+    if pd.keyboard.isVisible() then return end
+    if scene == SCENE_READER and isHoldingB then
+        isHoldingB = false
+        if not bHoldTriggered then
+            prevPage(false)
+        end
+    end
+end
+
+function pd.upButtonDown()
+    if pd.keyboard.isVisible() then return end
+    resetCrankAccum()
+    wakeDisplay()
+    if activeModal == MODAL_SETTINGS then
+        moveSettingsSelection(((settingsSelectedRow - 2) % SETTINGS_ROW_COUNT) + 1)
+        return
+    end
+    if scene == SCENE_LIBRARY then
+        if activeModal == MODAL_FOLDER then
+            moveFolderSelection(folderSelectedRow - 1)
+        else
+            selectedBookIdx = max(1, selectedBookIdx - 1)
+            syncLibrarySelection(true)
+        end
+    elseif scene == SCENE_READER then
+        if activeModal == MODAL_NAV then
+            local list = (navTab == 1) and (currentBook and state.books[currentBook.title].bookmarks or {}) or chapters
+            moveNavSelection(navSelectedRow - 1, #list)
+        elseif activeModal == MODAL_NONE and not isSkimming then
+            prevPage(false)
+        end
+    end
+end
+
+function pd.downButtonDown()
+    if pd.keyboard.isVisible() then return end
+    resetCrankAccum()
+    wakeDisplay()
+    if activeModal == MODAL_SETTINGS then
+        moveSettingsSelection((settingsSelectedRow % SETTINGS_ROW_COUNT) + 1)
+        return
+    end
+    if scene == SCENE_LIBRARY then
+        if activeModal == MODAL_FOLDER then
+            moveFolderSelection(folderSelectedRow + 1)
+        else
+            selectedBookIdx = min(max(1, #visibleBooks), selectedBookIdx + 1)
+            syncLibrarySelection(true)
+        end
+    elseif scene == SCENE_READER then
+        if activeModal == MODAL_NAV then
+            local list = (navTab == 1) and (currentBook and state.books[currentBook.title].bookmarks or {}) or chapters
+            moveNavSelection(navSelectedRow + 1, #list)
+        elseif activeModal == MODAL_NONE and not isSkimming then
+            nextPage(false)
+        end
+    end
+end
+
+function pd.leftButtonDown()
+    if pd.keyboard.isVisible() then return end
+    resetCrankAccum()
+    wakeDisplay()
+    if activeModal == MODAL_SETTINGS then
+        adjustSettingOption(-1)
+        return
+    end
+    if scene == SCENE_LIBRARY and activeModal == MODAL_NONE then
+        switchShelfTab(max(-1, currentTabIdx - 1))
+    elseif scene == SCENE_READER then
+        if activeModal == MODAL_NAV then
+            navTab = (navTab == 1) and 2 or 1
+            navSelectedRow = 1
+            navScrollTop = 1
+            anim.listInit = false
+        elseif activeModal == MODAL_NONE then
+            isHoldingLeft = true
+            isSkimming = false
+        end
+    end
+end
+
+function pd.leftButtonUp()
+    if pd.keyboard.isVisible() then return end
+    wakeDisplay()
+    if scene == SCENE_READER and isHoldingLeft then
+        isHoldingLeft = false
+        if isSkimming then
+            isSkimming = false
+            local rawTarget = max(1, floor(skimRatio * bookLength + 0.5))
+            local alignedTarget = isXTC and rawTarget or ((rawTarget <= 10) and 1 or alignToWordBoundary(rawTarget))
+            pageLUT = { alignedTarget }
+            currentPageIdx = isXTC and alignedTarget or 1
+            rebuildPageCache(alignedTarget)
+        elseif activeModal == MODAL_NONE then
+            navTab = 1
+            navSelectedRow = 1
+            navScrollTop = 1
+            openModal(MODAL_NAV)
+        end
+    end
+end
+
+function pd.rightButtonDown()
+    if pd.keyboard.isVisible() then return end
+    resetCrankAccum()
+    wakeDisplay()
+    if activeModal == MODAL_SETTINGS then
+        adjustSettingOption(1)
+        return
+    end
+    if scene == SCENE_LIBRARY and activeModal == MODAL_NONE then
+        local maxTab = (#state.folders < MAX_CUSTOM_FOLDERS) and (#state.folders + 1) or #state.folders
+        switchShelfTab(min(maxTab, currentTabIdx + 1))
+    elseif scene == SCENE_READER and activeModal == MODAL_NAV then
+        navTab = (navTab == 1) and 2 or 1
+        navSelectedRow = 1
+        navScrollTop = 1
+        anim.listInit = false
+    end
+end
+
+function pd.crankDocked()
+    resetCrankAccum()
+end
+
+function pd.crankUndocked()
+    resetCrankAccum()
+end
+
+function pd.cranked(change, _)
+    if pd.keyboard.isVisible() or pd.isCrankDocked() then
+        resetCrankAccum()
+        return
+    end
+    if activeModal == MODAL_SETTINGS then
+        local ticks = consumeMenuCrankTicks(change)
+        if ticks ~= 0 then
+            wakeDisplay()
+            local targetRow = max(1, min(SETTINGS_ROW_COUNT, settingsSelectedRow + ticks))
+            if targetRow ~= settingsSelectedRow then
+                moveSettingsSelection(targetRow)
+            end
+        end
+        return
+    end
+    if scene == SCENE_LIBRARY then
+        local ticks = consumeMenuCrankTicks(change)
+        if ticks ~= 0 then
+            wakeDisplay()
+            if activeModal == MODAL_FOLDER then
+                moveFolderSelection(folderSelectedRow + ticks)
+            else
+                selectedBookIdx = max(1, min(max(1, #visibleBooks), selectedBookIdx + ticks))
+                syncLibrarySelection(true)
+            end
+        end
+    elseif scene == SCENE_READER then
+        if activeModal == MODAL_NAV then
+            local ticks = consumeMenuCrankTicks(change)
+            if ticks ~= 0 then
+                wakeDisplay()
+                local list = (navTab == 1) and (currentBook and state.books[currentBook.title].bookmarks or {}) or chapters
+                moveNavSelection(navSelectedRow + ticks, #list)
+            end
+        elseif isHoldingLeft and activeModal == MODAL_NONE then
+            if abs(change) < CRANK_READ_DEADZONE then return end
+            wakeDisplay()
+            if not isSkimming then
+                isSkimming = true
+                skimRatio = currPageMeta.startByte / max(1, bookLength)
+            end
+            skimRatio = max(0, min(1, skimRatio + (change / 360) * 0.08))
+        elseif activeModal == MODAL_NONE then
+            if abs(change) < CRANK_READ_DEADZONE then return end
+            wakeDisplay()
+            scrollY = scrollY - floor(change * 1.3)
+
+            if currPageMeta.startByte <= 1 and scrollY > 0 then
+                scrollY = 0
+            elseif currPageMeta.endByte >= bookLength and scrollY < 0 then
+                scrollY = 0
+            end
+
+            if scrollY <= -CONTENT_H then
+                nextPage(true)
+            elseif scrollY >= CONTENT_H then
+                prevPage(true)
+            end
+        end
+    end
+end
+
+----------------------------------------------------------------------
+-- 12. PAUSE SLEEP CARD, SYSTEM MENU & BOOTSTRAP
+----------------------------------------------------------------------
+function pd.gameWillPause()
+    clearHoldStates()
+    flushStateToDisk()
+    if scene == SCENE_READER and currentBook then
+        local menuImg = gfx.image.new(SCREEN_W, SCREEN_H, gfx.kColorWhite)
+        gfx.pushContext(menuImg)
+        pageBuffers.curr:draw(0, 0)
+        if isByteBookmarked(currPageMeta.startByte, currPageMeta.endByte) then
+            drawBookmarkRibbon(0, 24)
+        end
+        drawDynamicFooterHud()
+
+        gfx.setColor(gfx.kColorWhite)
+        gfx.setDitherPattern(0.25, gfx.image.kDitherTypeBayer4x4)
+        gfx.fillRect(0, 0, 200, SCREEN_H)
+
+        drawCard(8, 16, 184, 206)
+        setUiFont()
+        gfx.drawTextInRect("*" .. currentBook.title .. "*", 18, 26, 164, 46, nil, "...")
+        gfx.drawLine(18, 76, 182, 76)
+
+        local pct = floor((currPageMeta.startByte / max(1, bookLength)) * 100)
+        local progLabel = isXTC
+            and ("*p." .. currPageMeta.startByte .. "/" .. bookLength .. " · " .. pct .. "%*")
+            or ("*" .. pct .. "% · " .. formatTimeRemaining() .. "*")
+        gfx.drawTextInRect(progLabel, 18, 84, 164, 24, nil, "...")
+
+        local chap = getChapterTitleAtByte(currPageMeta.startByte)
+        if chap then
+            setUiMetaFont()
+            gfx.drawTextInRect(sanitizeDisplayText(chap), 18, 114, 164, 62, nil, "...")
+        end
+
+        gfx.drawLine(18, 186, 182, 186)
+        setUiMetaFont()
+        local bat = floor(pd.getBatteryPercentage()) .. "% Bat"
+        gfx.drawText(bat, 18, 194)
+        gfx.drawTextAligned("4Hz Idle", 182, 194, kTextAlignment.right)
+        setUiFont()
+
+        gfx.popContext()
+        pd.setMenuImage(menuImg)
+    else
+        pd.setMenuImage(nil)
+    end
+end
+
+function pd.gameWillResume()
+    resetCrankAccum()
+    wakeDisplay()
+end
+
+setupMenus = function()
+    local sysMenu = pd.getSystemMenu()
+    sysMenu:removeAllMenuItems()
+
+    if scene == SCENE_READER then
+        sysMenu:addMenuItem("Library", function()
+            flushStateToDisk()
+            activeModal = MODAL_NONE
+            scene = SCENE_LIBRARY
+            anim.tabInit = false
+            refreshVisibleBooks()
+        end)
+        sysMenu:addMenuItem("Chapters", function()
+            navTab = 2
+            navSelectedRow = 1
+            navScrollTop = 1
+            openModal(MODAL_NAV)
+        end)
+    else
+        if currentTabIdx > 0 and currentTabIdx <= #state.folders then
+            sysMenu:addMenuItem("Del Folder", function()
+                local delName = state.folders[currentTabIdx]
+                remove(state.folders, currentTabIdx)
+                for k, v in pairs(state.folderMap) do
+                    if v == delName then state.folderMap[k] = nil end
+                end
+                currentTabIdx = 0
+                anim.tabInit = false
+                flushStateToDisk()
+                refreshVisibleBooks()
+            end)
+        end
+    end
+
+    sysMenu:addMenuItem("Typography", function()
+        settingsSelectedRow = 1
+        settingsScrollTop = 1
+        openModal(MODAL_SETTINGS)
+    end)
+end
+
+function pd.gameWillTerminate() flushStateToDisk() end
+function pd.deviceWillSleep() flushStateToDisk() end
+function pd.deviceWillLock() flushStateToDisk() end
+
+loadState()
+scanBooks()
+setupMenus()
+
+if state.lastBookPath then
+    for i = 1, #masterLibrary do
+        if masterLibrary[i].path == state.lastBookPath then
+            openBook(masterLibrary[i])
+            break
+        end
+    end
+end
+
+wakeDisplay()

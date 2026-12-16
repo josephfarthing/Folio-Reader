@@ -1,0 +1,148 @@
+import type { Chapter, ParsedBook } from '../types';
+
+const PDB_SEPARATOR = '\n---PDB---\n';
+
+/**
+ * Converts sorted 1-based UTF-8 byte offsets into 0-based JS UTF-16 string indices.
+ */
+export function mapUtf8ByteOffsetsToCharIndices(
+  body: string,
+  byteOffsets: number[]
+): Map<number, number> {
+  const result = new Map<number, number>();
+  if (byteOffsets.length === 0) return result;
+
+  const uniqueSorted = Array.from(new Set(byteOffsets)).sort((a, b) => a - b);
+  let targetIdx = 0;
+  let currentByte = 1;
+
+  for (let i = 0; i < body.length && targetIdx < uniqueSorted.length; i++) {
+    while (targetIdx < uniqueSorted.length && uniqueSorted[targetIdx] <= currentByte) {
+      result.set(uniqueSorted[targetIdx], i);
+      targetIdx++;
+    }
+    const code = body.charCodeAt(i);
+    if (code < 0x80) {
+      currentByte += 1;
+    } else if (code < 0x800) {
+      currentByte += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < body.length) {
+      currentByte += 4;
+      i++;
+    } else {
+      currentByte += 3;
+    }
+  }
+
+  while (targetIdx < uniqueSorted.length) {
+    result.set(uniqueSorted[targetIdx], Math.max(0, body.length - 1));
+    targetIdx++;
+  }
+
+  return result;
+}
+
+/**
+ * Extracts only the `chapters` metadata from a `.pdb` header (mirroring Folio's
+ * memory-safe Lua parser that avoids loading multi-megabyte glossary blobs into RAM).
+ */
+export function parseBookContent(rawText: string, isPDB: boolean): ParsedBook {
+  const normalized = rawText.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+
+  if (!isPDB) {
+    return {
+      isPDB: false,
+      body: normalized,
+      chapters: [],
+      totalChars: normalized.length,
+    };
+  }
+
+  const sepIdx = normalized.indexOf(PDB_SEPARATOR);
+  if (sepIdx === -1) {
+    return {
+      isPDB: true,
+      body: normalized,
+      chapters: [],
+      totalChars: normalized.length,
+    };
+  }
+
+  const headerJson = normalized.slice(0, sepIdx);
+  const body = normalized.slice(sepIdx + PDB_SEPARATOR.length);
+
+  let rawChapters: Array<{ title?: string; index?: number }> = [];
+  try {
+    const metadata = JSON.parse(headerJson) as {
+      chapters?: Array<{ title?: string; index?: number }>;
+    };
+    if (Array.isArray(metadata.chapters)) {
+      rawChapters = metadata.chapters;
+    }
+  } catch {
+    // Graceful fallback if header JSON is malformed
+  }
+
+  const byteOffsets = rawChapters.map((c) => Math.max(1, Number(c.index ?? 1)));
+  const offsetMap = mapUtf8ByteOffsetsToCharIndices(body, byteOffsets);
+
+  const chapters: Chapter[] = rawChapters.map((c, idx) => {
+    const rawByteIndex = Math.max(1, Number(c.index ?? 1));
+    return {
+      title: c.title?.trim() || `Chapter ${idx + 1}`,
+      rawByteIndex,
+      index: offsetMap.get(rawByteIndex) ?? 0,
+    };
+  });
+
+  return {
+    isPDB: true,
+    body,
+    chapters,
+    totalChars: body.length,
+  };
+}
+
+/**
+ * Updates the adaptive exponential moving average reading pace (matching source/main.lua).
+ * Only samples genuine reading intervals (4s .. 180s).
+ */
+export function updateReadingPaceEma(
+  currentCharsPerMin: number,
+  charsAdvanced: number,
+  elapsedSec: number
+): number {
+  if (charsAdvanced <= 0 || elapsedSec < 4 || elapsedSec > 180) {
+    return currentCharsPerMin;
+  }
+  const sample = Math.max(350, Math.min(3200, charsAdvanced / (elapsedSec / 60)));
+  return Math.round(currentCharsPerMin * 0.85 + sample * 0.15);
+}
+
+export function formatRemainingTime(
+  progress: number,
+  totalChars: number,
+  charsPerMin = 1350
+): string {
+  const clamped = Math.max(0, Math.min(1, progress));
+  if (clamped >= 0.995) return 'Done';
+  const safeSpeed = Math.max(350, charsPerMin);
+  const minsRemaining = Math.max(1, Math.ceil(((1 - clamped) * totalChars) / safeSpeed));
+  if (minsRemaining >= 60) {
+    return `${Math.floor(minsRemaining / 60)}h ${minsRemaining % 60}m left`;
+  }
+  return `${minsRemaining}m left`;
+}
+
+export function findCurrentChapter(chapters: Chapter[], charIndex: number): string | null {
+  if (chapters.length === 0) return null;
+  let current = chapters[0].title;
+  for (let i = 0; i < chapters.length; i++) {
+    if (chapters[i].index <= charIndex) {
+      current = chapters[i].title;
+    } else {
+      break;
+    }
+  }
+  return current;
+}

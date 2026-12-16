@@ -1,11 +1,56 @@
-<div align="center">
+# Folio
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+**Folio** is a minimalist, ultra-low-battery e-book reader for Panic Playdate (`source/` + `c_src/`), paired with a 1:1 synced 400×240 web simulator and EPUB/XTC2 book studio (`src/`).
 
-  <h1>Built with AI Studio</h2>
+## Highlights
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+- **Hardware-Calibrated Typography**: 1-bit pixel fonts tuned for Playdate's 2.7" (173 PPI) reflective Sharp Memory LCD — 20 px UI text, an optional **Large HUD** mode, and a **27–42 px** reading scale defaulting to **Literata Large (33 px)**.
+- **Zero-SPI Battery Governor**: Runs at 50 Hz during brief micro-animations and input, 30 Hz in Library/modals, and eases down to 10 Hz → **4 Hz** with zero idle display writes while reading.
+- **3-Buffer O(1) Page Cache**: Pre-renders `prev` / `curr` / `next` bitmaps for instant button page turns and gapless crank scrolling.
+- **Clean Format Support**: Reflowable `.pdb` & `.txt`, on-device `.epub` indexing via the native C extension (`c_src/epub_bridge.c`), and Zlib-compressed 1-bit `.xtc` (XTC2) books.
+- **Essential Reading Tools**: Chapters & bookmarks (hold `[B]` to mark), adaptive reading time remaining, Fast Skim (hold `[Left]` + Crank), and up to 5 custom library shelves.
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+## Building for Playdate
 
-</div>
+### Option A — Lua-only build (`.pdb`, `.txt`, uncompressed `.xtc`)
+
+```bash
+pdc source Folio.pdx
+```
+
+### Option B — Full Lua + C build (adds on-device `.epub` & Zlib `.xtc2`)
+
+1. Download single-file `miniz.c` and `miniz.h` from [richgel999/miniz](https://github.com/richgel999/miniz) and place them in `c_src/`.
+2. Ensure `PLAYDATE_SDK_PATH` is set.
+3. Build for the Playdate Simulator:
+
+```bash
+cmake -B build-sim
+cmake --build build-sim
+```
+
+4. Build for Playdate Hardware (ARM Cortex-M7):
+
+```bash
+cmake -B build-device -DCMAKE_TOOLCHAIN_FILE="$PLAYDATE_SDK_PATH/C_API/buildsupport/arm.cmake"
+cmake --build build-device
+```
+
+## Adding Books to Playdate
+
+Mount your Playdate in Data Disk mode and copy `.pdb`, `.epub`, `.xtc`, or `.txt` files into:
+
+```text
+PLAYDATE/Data/com.folio.reader/books/
+```
+
+You can also convert `.epub` files to soft-hyphenated `.pdb` via the web studio (`npm run dev`) or the CLI helper:
+
+```bash
+pip install ebooklib beautifulsoup4 pyphen
+python build_pdb.py "book.epub" "book.pdb"
+```
+
+## License
+
+Licensed under the Mozilla Public License 2.0 (`LICENSE`).

@@ -1,0 +1,1037 @@
+/**
+ * epub_bridge.c — Folio Native C Extension for Panic Playdate
+ * ===========================================================
+ * 1. Stepped EPUB -> PDB streaming indexer (miniz, 1 spine chapter per frame)
+ *    for low-RAM on-device indexing without watchdog stalls.
+ * 2. CrossPoint-style XTC2 (Zlib 400x224 1-bit + 8-byte LUT) and XTC1 raw
+ *    1-bit page blitter directly into Playdate LCDBitmap*.
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "pd_api.h"
+
+#ifndef MINIZ_NO_STDIO
+#define MINIZ_NO_STDIO 1
+#endif
+#ifndef MINIZ_NO_TIME
+#define MINIZ_NO_TIME 1
+#endif
+#ifndef MINIZ_NO_ARCHIVE_WRITING_APIS
+#define MINIZ_NO_ARCHIVE_WRITING_APIS 1
+#endif
+#ifndef MINIZ_USE_UNALIGNED_LOADS_AND_STORES
+#define MINIZ_USE_UNALIGNED_LOADS_AND_STORES 0
+#endif
+#include "miniz.h"
+
+#define MAX_EXTRACTED_FILE_BYTES (2 * 1024 * 1024)
+#define MAX_SPINE_ITEMS          512
+#define MAX_PATH_LEN             256
+#define MAX_TITLE_LEN            96
+
+/* XTC 1-Bit Geometry: 400px wide = 50 bytes/row; content = 224 rows (11,200B), full = 240 rows (12,000B) */
+#define XTC_ROW_BYTES            50
+#define XTC_CONTENT_H            224
+#define XTC_SCREEN_H             240
+#define XTC_CONTENT_BYTES        (XTC_ROW_BYTES * XTC_CONTENT_H)
+#define XTC_FULL_BYTES           (XTC_ROW_BYTES * XTC_SCREEN_H)
+
+static PlaydateAPI* pd = NULL;
+
+/* ==========================================================================
+ * 1. PLAYDATE HEAP ALLOCATOR WRAPPERS
+ * ========================================================================== */
+static void* pd_malloc(size_t size) {
+    if (size == 0) return NULL;
+    return pd->system->realloc(NULL, size);
+}
+
+static void pd_free(void* ptr) {
+    if (ptr != NULL) {
+        pd->system->realloc(ptr, 0);
+    }
+}
+
+static void* pd_calloc(size_t count, size_t size) {
+    size_t total = count * size;
+    void* ptr = pd_malloc(total);
+    if (ptr != NULL) {
+        memset(ptr, 0, total);
+    }
+    return ptr;
+}
+
+static void* miniz_alloc_cb(void* opaque, size_t items, size_t size) {
+    (void)opaque;
+    return pd_malloc(items * size);
+}
+
+static void miniz_free_cb(void* opaque, void* address) {
+    (void)opaque;
+    pd_free(address);
+}
+
+static void* miniz_realloc_cb(void* opaque, void* address, size_t items, size_t size) {
+    (void)opaque;
+    if (size == 0 || items == 0) {
+        pd_free(address);
+        return NULL;
+    }
+    return pd->system->realloc(address, items * size);
+}
+
+static size_t miniz_pd_read_cb(void* opaque, mz_uint64 file_ofs, void* buf, size_t n) {
+    SDFile* file = (SDFile*)opaque;
+    if (!file) return 0;
+    if (pd->file->seek(file, (int)file_ofs, SEEK_SET) != 0) return 0;
+    int bytes_read = pd->file->read(file, buf, (unsigned int)n);
+    return (bytes_read > 0) ? (size_t)bytes_read : 0;
+}
+
+/* ==========================================================================
+ * 2. XTC2 (ZLIB 1-BIT) & XTC1 (RAW 1-BIT) BITMAP BLITTER
+ * ========================================================================== */
+typedef struct {
+    uint32_t offset;
+    uint32_t length;
+} XtcPageEntry;
+
+typedef struct {
+    SDFile*       file;
+    bool          is_compressed;     /* true = XTC2 (zlib), false = XTC1 (raw) */
+    uint32_t      data_start_offset;
+    int           total_pages;
+    int           page_height;       /* 224 or 240 */
+    XtcPageEntry* page_lut;
+    uint8_t*      comp_scratch_buf;
+    uint8_t*      page_scratch_buf;
+} XtcStream;
+
+static XtcStream active_xtc = { NULL, false, 0, 0, XTC_CONTENT_H, NULL, NULL, NULL };
+
+static void cleanup_active_xtc(void) {
+    if (active_xtc.file) {
+        pd->file->close(active_xtc.file);
+        active_xtc.file = NULL;
+    }
+    if (active_xtc.page_lut) {
+        pd_free(active_xtc.page_lut);
+        active_xtc.page_lut = NULL;
+    }
+    if (active_xtc.comp_scratch_buf) {
+        pd_free(active_xtc.comp_scratch_buf);
+        active_xtc.comp_scratch_buf = NULL;
+    }
+    if (active_xtc.page_scratch_buf) {
+        pd_free(active_xtc.page_scratch_buf);
+        active_xtc.page_scratch_buf = NULL;
+    }
+    active_xtc.is_compressed = false;
+    active_xtc.data_start_offset = 0;
+    active_xtc.total_pages = 0;
+    active_xtc.page_height = XTC_CONTENT_H;
+}
+
+static int parse_json_int(const char* buf, const char* limit, const char* key, int fallback) {
+    const char* p = strstr(buf, key);
+    if (!p || p >= limit) return fallback;
+    p += strlen(key);
+    while (p < limit && (*p == ' ' || *p == '\t')) p++;
+    int val = atoi(p);
+    return (val > 0) ? val : fallback;
+}
+
+/**
+ * Lua signature: local ok, totalPages, jsonMetaStr = folio_c.openXtc(path)
+ */
+static int l_open_xtc(lua_State* L) {
+    (void)L;
+    cleanup_active_xtc();
+
+    const char* path = pd->lua->getArgString(1);
+    if (!path) {
+        pd->lua->pushBool(0);
+        return 1;
+    }
+
+    SDFile* f = pd->file->open(path, kFileRead | kFileReadData);
+    if (!f) {
+        pd->lua->pushBool(0);
+        return 1;
+    }
+
+    size_t max_hdr = 64 * 1024;
+    char* hdr_buf = (char*)pd_malloc(max_hdr + 1);
+    if (!hdr_buf) {
+        pd->file->close(f);
+        pd->lua->pushBool(0);
+        return 1;
+    }
+
+    int nread = pd->file->read(f, hdr_buf, (unsigned int)max_hdr);
+    if (nread <= 0) {
+        pd_free(hdr_buf);
+        pd->file->close(f);
+        pd->lua->pushBool(0);
+        return 1;
+    }
+    hdr_buf[nread] = '\0';
+
+    bool is_v2 = false;
+    const char* sep = strstr(hdr_buf, "\n---XTC2---\n");
+    size_t sep_len = 12;
+
+    if (sep) {
+        is_v2 = true;
+    } else {
+        sep = strstr(hdr_buf, "\n---XTC---\n");
+        sep_len = 11;
+    }
+
+    if (!sep) {
+        pd_free(hdr_buf);
+        pd->file->close(f);
+        pd->lua->pushBool(0);
+        return 1;
+    }
+
+    size_t json_len = (size_t)(sep - hdr_buf);
+    uint32_t after_header_offset = (uint32_t)(json_len + sep_len);
+    int page_h = parse_json_int(hdr_buf, sep, "\"pageH\":", XTC_CONTENT_H);
+    if (page_h != XTC_CONTENT_H && page_h != XTC_SCREEN_H) {
+        page_h = XTC_CONTENT_H;
+    }
+
+    int total_pages = 0;
+    if (is_v2) {
+        total_pages = parse_json_int(hdr_buf, sep, "\"pages\":", 0);
+        if (total_pages <= 0 || total_pages > 25000) {
+            pd_free(hdr_buf);
+            pd->file->close(f);
+            pd->lua->pushBool(0);
+            return 1;
+        }
+
+        size_t lut_bytes = (size_t)total_pages * sizeof(XtcPageEntry);
+        active_xtc.page_lut = (XtcPageEntry*)pd_malloc(lut_bytes);
+        active_xtc.comp_scratch_buf = (uint8_t*)pd_malloc(XTC_FULL_BYTES + 1024);
+        if (!active_xtc.page_lut || !active_xtc.comp_scratch_buf) {
+            pd_free(hdr_buf);
+            cleanup_active_xtc();
+            pd->file->close(f);
+            pd->lua->pushBool(0);
+            return 1;
+        }
+
+        if (pd->file->seek(f, (int)after_header_offset, SEEK_SET) != 0 ||
+            pd->file->read(f, active_xtc.page_lut, (unsigned int)lut_bytes) != (int)lut_bytes) {
+            pd_free(hdr_buf);
+            cleanup_active_xtc();
+            pd->file->close(f);
+            pd->lua->pushBool(0);
+            return 1;
+        }
+
+        active_xtc.data_start_offset = after_header_offset + (uint32_t)lut_bytes;
+    } else {
+        int raw_page_bytes = page_h * XTC_ROW_BYTES;
+        pd->file->seek(f, 0, SEEK_END);
+        int total_file_bytes = pd->file->tell(f);
+        int payload_bytes = total_file_bytes - (int)after_header_offset;
+        total_pages = (payload_bytes >= raw_page_bytes) ? (payload_bytes / raw_page_bytes) : 0;
+        if (total_pages <= 0) {
+            pd_free(hdr_buf);
+            pd->file->close(f);
+            pd->lua->pushBool(0);
+            return 1;
+        }
+        active_xtc.data_start_offset = after_header_offset;
+    }
+
+    active_xtc.page_scratch_buf = (uint8_t*)pd_malloc(XTC_FULL_BYTES);
+    if (!active_xtc.page_scratch_buf) {
+        pd_free(hdr_buf);
+        cleanup_active_xtc();
+        pd->file->close(f);
+        pd->lua->pushBool(0);
+        return 1;
+    }
+
+    active_xtc.file = f;
+    active_xtc.is_compressed = is_v2;
+    active_xtc.total_pages = total_pages;
+    active_xtc.page_height = page_h;
+
+    pd->lua->pushBool(1);
+    pd->lua->pushInt(total_pages);
+    pd->lua->pushBytes(hdr_buf, json_len);
+
+    pd_free(hdr_buf);
+    return 3;
+}
+
+/**
+ * Lua signature: local ok = folio_c.readXtcPage(pageIndex, targetBitmap)
+ * Accepts 400x224 or 400x240 target LCDBitmap*.
+ */
+static int l_read_xtc_page(lua_State* L) {
+    (void)L;
+    if (!active_xtc.file || !active_xtc.page_scratch_buf) {
+        pd->lua->pushBool(0);
+        return 1;
+    }
+
+    int page_idx = pd->lua->getArgInt(1);
+    LCDBitmap* bitmap = pd->lua->getBitmap(2);
+
+    if (page_idx < 1 || page_idx > active_xtc.total_pages || !bitmap) {
+        pd->lua->pushBool(0);
+        return 1;
+    }
+
+    int width = 0, height = 0, rowbytes = 0;
+    uint8_t* mask = NULL;
+    uint8_t* data = NULL;
+    pd->graphics->getBitmapData(bitmap, &width, &height, &rowbytes, &mask, &data);
+
+    if (!data || width < 400 || height < XTC_CONTENT_H || rowbytes < XTC_ROW_BYTES) {
+        pd->lua->pushBool(0);
+        return 1;
+    }
+
+    int decoded_rows = active_xtc.page_height;
+
+    if (active_xtc.is_compressed) {
+        XtcPageEntry entry = active_xtc.page_lut[page_idx - 1];
+        if (entry.length == 0 || entry.length > XTC_FULL_BYTES + 1024) {
+            pd->lua->pushBool(0);
+            return 1;
+        }
+
+        uint32_t target_ofs = active_xtc.data_start_offset + entry.offset;
+        if (pd->file->seek(active_xtc.file, (int)target_ofs, SEEK_SET) != 0) {
+            pd->lua->pushBool(0);
+            return 1;
+        }
+
+        int nread = pd->file->read(active_xtc.file, active_xtc.comp_scratch_buf, entry.length);
+        if (nread != (int)entry.length) {
+            pd->lua->pushBool(0);
+            return 1;
+        }
+
+        mz_ulong dest_len = XTC_FULL_BYTES;
+        int status = mz_uncompress(
+            active_xtc.page_scratch_buf,
+            &dest_len,
+            active_xtc.comp_scratch_buf,
+            (mz_ulong)entry.length
+        );
+        if (status != MZ_OK || dest_len < XTC_CONTENT_BYTES || dest_len > XTC_FULL_BYTES) {
+            pd->lua->pushBool(0);
+            return 1;
+        }
+        decoded_rows = (int)(dest_len / XTC_ROW_BYTES);
+    } else {
+        int raw_bytes = active_xtc.page_height * XTC_ROW_BYTES;
+        uint32_t target_ofs = active_xtc.data_start_offset + (uint32_t)(page_idx - 1) * (uint32_t)raw_bytes;
+        if (pd->file->seek(active_xtc.file, (int)target_ofs, SEEK_SET) != 0) {
+            pd->lua->pushBool(0);
+            return 1;
+        }
+        int bytes_read = pd->file->read(active_xtc.file, active_xtc.page_scratch_buf, (unsigned int)raw_bytes);
+        if (bytes_read != raw_bytes) {
+            pd->lua->pushBool(0);
+            return 1;
+        }
+        decoded_rows = active_xtc.page_height;
+    }
+
+    int copy_rows = (decoded_rows < height) ? decoded_rows : height;
+    for (int y = 0; y < copy_rows; y++) {
+        memcpy(data + (y * rowbytes), active_xtc.page_scratch_buf + (y * XTC_ROW_BYTES), XTC_ROW_BYTES);
+    }
+    for (int y = copy_rows; y < height; y++) {
+        memset(data + (y * rowbytes), 0xFF, XTC_ROW_BYTES);
+    }
+
+    pd->lua->pushBool(1);
+    return 1;
+}
+
+static int l_close_xtc(lua_State* L) {
+    (void)L;
+    cleanup_active_xtc();
+    return 0;
+}
+
+/* ==========================================================================
+ * 3. PATH, URL & XHTML HELPERS (EPUB INDEXER)
+ * ========================================================================== */
+static char ascii_tolower(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+}
+
+static bool str_istarts_with(const char* str, size_t str_len, const char* prefix) {
+    size_t plen = strlen(prefix);
+    if (str_len < plen) return false;
+    for (size_t i = 0; i < plen; i++) {
+        if (ascii_tolower(str[i]) != ascii_tolower(prefix[i])) return false;
+    }
+    return true;
+}
+
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static void url_decode_in_place(char* s) {
+    char* r = s;
+    char* w = s;
+    while (*r) {
+        if (*r == '%' && r[1] && r[2]) {
+            int hi = hex_val(r[1]);
+            int lo = hex_val(r[2]);
+            if (hi >= 0 && lo >= 0) {
+                *w++ = (char)((hi << 4) | lo);
+                r += 3;
+                continue;
+            }
+        }
+        *w++ = *r++;
+    }
+    *w = '\0';
+}
+
+static void build_normalized_zip_path(const char* base_dir, const char* rel_path, char* out_path, size_t max_len) {
+    char combined[MAX_PATH_LEN];
+    if (rel_path[0] == '/') {
+        strncpy(combined, rel_path + 1, sizeof(combined) - 1);
+    } else {
+        snprintf(combined, sizeof(combined), "%s%s", base_dir, rel_path);
+    }
+    combined[sizeof(combined) - 1] = '\0';
+    url_decode_in_place(combined);
+
+    char* segments[32];
+    int seg_count = 0;
+    char* p = combined;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        char* seg_start = p;
+        while (*p && *p != '/') p++;
+        if (*p == '/') {
+            *p = '\0';
+            p++;
+        }
+        if (strcmp(seg_start, ".") == 0) {
+            continue;
+        } else if (strcmp(seg_start, "..") == 0) {
+            if (seg_count > 0) seg_count--;
+        } else if (seg_count < 32) {
+            segments[seg_count++] = seg_start;
+        }
+    }
+
+    out_path[0] = '\0';
+    size_t pos = 0;
+    for (int i = 0; i < seg_count; i++) {
+        size_t slen = strlen(segments[i]);
+        if (pos + slen + 2 >= max_len) break;
+        if (i > 0) out_path[pos++] = '/';
+        memcpy(&out_path[pos], segments[i], slen);
+        pos += slen;
+        out_path[pos] = '\0';
+    }
+}
+
+/* ==========================================================================
+ * 4. STEPPED EPUB -> PDB STREAMING INDEXER
+ * ========================================================================== */
+typedef struct { char href[MAX_PATH_LEN]; } SpineItem;
+typedef struct { char title[MAX_TITLE_LEN]; uint32_t byte_index; } ChapterEntry;
+
+typedef struct {
+    SDFile*        epub_file;
+    SDFile*        temp_txt_file;
+    char           out_pdb_path[MAX_PATH_LEN];
+    char           temp_txt_path[MAX_PATH_LEN];
+    char           opf_dir[MAX_PATH_LEN];
+    mz_zip_archive zip;
+    bool           zip_initialised;
+    SpineItem      spine[MAX_SPINE_ITEMS];
+    int            spine_count;
+    int            current_spine_idx;
+    ChapterEntry   chapters[MAX_SPINE_ITEMS];
+    int            chapter_count;
+    uint32_t       total_bytes_written;
+} EpubJob;
+
+static EpubJob* active_job = NULL;
+
+static void cleanup_active_job(void) {
+    if (!active_job) return;
+    if (active_job->zip_initialised) {
+        mz_zip_reader_end(&active_job->zip);
+        active_job->zip_initialised = false;
+    }
+    if (active_job->epub_file) {
+        pd->file->close(active_job->epub_file);
+        active_job->epub_file = NULL;
+    }
+    if (active_job->temp_txt_file) {
+        pd->file->close(active_job->temp_txt_file);
+        active_job->temp_txt_file = NULL;
+        if (active_job->temp_txt_path[0] != '\0') {
+            pd->file->unlink(active_job->temp_txt_path, 0);
+        }
+    }
+    pd_free(active_job);
+    active_job = NULL;
+}
+
+static bool extract_xml_attr(const char* tag_start, const char* tag_end, const char* attr_name, char* out_val, size_t max_len) {
+    size_t attr_len = strlen(attr_name);
+    const char* p = tag_start;
+    while (p < tag_end) {
+        p = strstr(p, attr_name);
+        if (!p || p >= tag_end) return false;
+        if (p > tag_start && (p[-1] == ' ' || p[-1] == '\t' || p[-1] == '\n' || p[-1] == '\r' || p[-1] == ':')) {
+            const char* eq = p + attr_len;
+            while (eq < tag_end && (*eq == ' ' || *eq == '\t' || *eq == '\r' || *eq == '\n')) eq++;
+            if (eq < tag_end && *eq == '=') {
+                const char* q_start = eq + 1;
+                while (q_start < tag_end && (*q_start == ' ' || *q_start == '\t' || *q_start == '\r' || *q_start == '\n')) q_start++;
+                if (q_start < tag_end && (*q_start == '"' || *q_start == '\'')) {
+                    char quote_char = *q_start++;
+                    const char* q_end = memchr(q_start, quote_char, (size_t)(tag_end - q_start));
+                    if (q_end) {
+                        size_t copy_len = (size_t)(q_end - q_start);
+                        if (copy_len >= max_len) copy_len = max_len - 1;
+                        memcpy(out_val, q_start, copy_len);
+                        out_val[copy_len] = '\0';
+                        return true;
+                    }
+                }
+            }
+        }
+        p += attr_len;
+    }
+    return false;
+}
+
+static char* extract_zip_file_str(mz_zip_archive* zip, const char* zip_path, size_t* out_size) {
+    int file_idx = mz_zip_reader_locate_file(zip, zip_path, NULL, MZ_ZIP_FLAG_CASE_SENSITIVE);
+    if (file_idx < 0) file_idx = mz_zip_reader_locate_file(zip, zip_path, NULL, 0);
+    if (file_idx < 0) return NULL;
+
+    mz_zip_archive_file_stat stat;
+    if (!mz_zip_reader_file_stat(zip, (mz_uint)file_idx, &stat)) return NULL;
+    if (stat.m_uncomp_size == 0 || stat.m_uncomp_size > MAX_EXTRACTED_FILE_BYTES) return NULL;
+
+    size_t uncomp_size = 0;
+    char* buf = (char*)mz_zip_reader_extract_to_heap(zip, (mz_uint)file_idx, &uncomp_size, 0);
+    if (!buf) return NULL;
+
+    char* safe_str = (char*)pd->system->realloc(buf, uncomp_size + 1);
+    if (!safe_str) {
+        pd_free(buf);
+        return NULL;
+    }
+    safe_str[uncomp_size] = '\0';
+    if (out_size) *out_size = uncomp_size;
+    return safe_str;
+}
+
+static bool parse_opf_spine(EpubJob* job, const char* opf_xml) {
+    typedef struct { char id[64]; char href[MAX_PATH_LEN]; } ManifestEntry;
+    int max_manifest = 1024;
+    ManifestEntry* manifest = (ManifestEntry*)pd_calloc((size_t)max_manifest, sizeof(ManifestEntry));
+    if (!manifest) return false;
+
+    int manifest_count = 0;
+    const char* p = opf_xml;
+
+    while ((p = strstr(p, "item")) != NULL && manifest_count < max_manifest) {
+        bool is_open_tag = (p > opf_xml && (p[-1] == '<' || p[-1] == ':'));
+        char next_c = p[4];
+        if (is_open_tag && (next_c == ' ' || next_c == '\t' || next_c == '\r' || next_c == '\n')) {
+            const char* end = strchr(p, '>');
+            if (!end) break;
+            char id_val[64] = {0};
+            char href_val[MAX_PATH_LEN] = {0};
+            if (extract_xml_attr(p, end, "id", id_val, sizeof(id_val)) &&
+                extract_xml_attr(p, end, "href", href_val, sizeof(href_val))) {
+                char* hash = strchr(href_val, '#');
+                if (hash) *hash = '\0';
+                strncpy(manifest[manifest_count].id, id_val, sizeof(manifest[manifest_count].id) - 1);
+                strncpy(manifest[manifest_count].href, href_val, sizeof(manifest[manifest_count].href) - 1);
+                manifest_count++;
+            }
+            p = end + 1;
+        } else {
+            p += 4;
+        }
+    }
+
+    p = opf_xml;
+    job->spine_count = 0;
+    while ((p = strstr(p, "itemref")) != NULL && job->spine_count < MAX_SPINE_ITEMS) {
+        bool is_open_tag = (p > opf_xml && (p[-1] == '<' || p[-1] == ':'));
+        if (is_open_tag) {
+            const char* end = strchr(p, '>');
+            if (!end) break;
+            char idref[64] = {0};
+            if (extract_xml_attr(p, end, "idref", idref, sizeof(idref))) {
+                for (int i = 0; i < manifest_count; i++) {
+                    if (strcmp(manifest[i].id, idref) == 0) {
+                        build_normalized_zip_path(
+                            job->opf_dir,
+                            manifest[i].href,
+                            job->spine[job->spine_count].href,
+                            MAX_PATH_LEN
+                        );
+                        job->spine_count++;
+                        break;
+                    }
+                }
+            }
+            p = end + 1;
+        } else {
+            p += 7;
+        }
+    }
+
+    pd_free(manifest);
+    return (job->spine_count > 0);
+}
+
+static int encode_utf8(uint32_t cp, char* out) {
+    if (cp == 0x00A0) { out[0] = ' '; return 1; }
+    if (cp == 0x00AD) { out[0] = (char)0xC2; out[1] = (char)0xAD; return 2; } /* Preserve soft hyphen */
+    if (cp <= 0x7F) {
+        out[0] = (char)cp;
+        return 1;
+    } else if (cp <= 0x7FF) {
+        out[0] = (char)(0xC0 | ((cp >> 6) & 0x1F));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    } else if (cp <= 0xFFFF) {
+        out[0] = (char)(0xE0 | ((cp >> 12) & 0x0F));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    } else if (cp <= 0x10FFFF) {
+        out[0] = (char)(0xF0 | ((cp >> 18) & 0x07));
+        out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[3] = (char)(0x80 | (cp & 0x3F));
+        return 4;
+    }
+    out[0] = ' ';
+    return 1;
+}
+
+static int decode_html_entity(const char* src, size_t max_avail, char* out_utf8, size_t* consumed) {
+    size_t limit = (max_avail < 12) ? max_avail : 12;
+    size_t semi = 1;
+    while (semi < limit && src[semi] != ';' && src[semi] != ' ' && src[semi] != '<' && src[semi] != '&') semi++;
+    if (semi >= limit || src[semi] != ';') {
+        out_utf8[0] = '&';
+        *consumed = 1;
+        return 1;
+    }
+    *consumed = semi + 1;
+    const char* name = src + 1;
+    size_t nlen = semi - 1;
+
+    if (nlen >= 2 && name[0] == '#') {
+        uint32_t cp = 0;
+        if (name[1] == 'x' || name[1] == 'X') {
+            for (size_t i = 2; i < nlen; i++) {
+                int hv = hex_val(name[i]);
+                if (hv < 0) break;
+                cp = (cp << 4) | (uint32_t)hv;
+            }
+        } else {
+            for (size_t i = 1; i < nlen; i++) {
+                if (name[i] < '0' || name[i] > '9') break;
+                cp = (cp * 10) + (uint32_t)(name[i] - '0');
+            }
+        }
+        if (cp > 0) return encode_utf8(cp, out_utf8);
+    }
+
+    if (nlen == 3 && strncmp(name, "amp", 3) == 0)   { out_utf8[0] = '&'; return 1; }
+    if (nlen == 2 && strncmp(name, "lt", 2) == 0)    { out_utf8[0] = '<'; return 1; }
+    if (nlen == 2 && strncmp(name, "gt", 2) == 0)    { out_utf8[0] = '>'; return 1; }
+    if (nlen == 4 && strncmp(name, "quot", 4) == 0)  { out_utf8[0] = '"'; return 1; }
+    if (nlen == 4 && strncmp(name, "apos", 4) == 0)  { out_utf8[0] = '\''; return 1; }
+    if (nlen == 4 && strncmp(name, "nbsp", 4) == 0)  { out_utf8[0] = ' '; return 1; }
+    if (nlen == 3 && strncmp(name, "shy", 3) == 0)   { return encode_utf8(0x00AD, out_utf8); }
+    if (nlen == 5 && (strncmp(name, "rsquo", 5) == 0 || strncmp(name, "lsquo", 5) == 0)) { out_utf8[0] = '\''; return 1; }
+    if (nlen == 5 && (strncmp(name, "ldquo", 5) == 0 || strncmp(name, "rdquo", 5) == 0)) { out_utf8[0] = '"'; return 1; }
+    if (nlen == 5 && strncmp(name, "mdash", 5) == 0)  { return encode_utf8(0x2014, out_utf8); }
+    if (nlen == 5 && strncmp(name, "ndash", 5) == 0)  { return encode_utf8(0x2013, out_utf8); }
+    if (nlen == 6 && strncmp(name, "hellip", 6) == 0) { out_utf8[0] = '.'; out_utf8[1] = '.'; out_utf8[2] = '.'; return 3; }
+    if (nlen == 4 && strncmp(name, "copy", 4) == 0)   { return encode_utf8(0x00A9, out_utf8); }
+    if (nlen == 6 && strncmp(name, "eacute", 6) == 0) { return encode_utf8(0x00E9, out_utf8); }
+    if (nlen == 6 && strncmp(name, "egrave", 6) == 0) { return encode_utf8(0x00E8, out_utf8); }
+    return 0;
+}
+
+static size_t strip_xhtml_in_place(char* xhtml, size_t len, char* out_title, size_t title_max) {
+    size_t r = 0, w = 0, title_len = 0;
+    bool in_ignored_block = false, in_heading = false, last_was_space = true;
+    int consecutive_newlines = 2;
+    out_title[0] = '\0';
+
+    if (len >= 3 && (unsigned char)xhtml[0] == 0xEF &&
+        (unsigned char)xhtml[1] == 0xBB && (unsigned char)xhtml[2] == 0xBF) {
+        r = 3;
+    }
+
+    while (r < len) {
+        if (xhtml[r] == '<') {
+            if (r + 3 < len && xhtml[r+1] == '!' && xhtml[r+2] == '-' && xhtml[r+3] == '-') {
+                r += 4;
+                while (r + 2 < len && !(xhtml[r] == '-' && xhtml[r+1] == '-' && xhtml[r+2] == '>')) r++;
+                r += 3;
+                continue;
+            }
+            size_t tag_start = r + 1;
+            while (r < len && xhtml[r] != '>') r++;
+            size_t tag_len = (r > tag_start) ? (r - tag_start) : 0;
+
+            if (tag_len > 0) {
+                const char* t = &xhtml[tag_start];
+                if (str_istarts_with(t, tag_len, "head") || str_istarts_with(t, tag_len, "style") ||
+                    str_istarts_with(t, tag_len, "script") || str_istarts_with(t, tag_len, "title")) {
+                    in_ignored_block = true;
+                } else if (str_istarts_with(t, tag_len, "/head") || str_istarts_with(t, tag_len, "/style") ||
+                           str_istarts_with(t, tag_len, "/script") || str_istarts_with(t, tag_len, "/title")) {
+                    in_ignored_block = false;
+                } else if (!in_ignored_block) {
+                    if ((t[0] == 'h' || t[0] == 'H') && (t[1] >= '1' && t[1] <= '3') &&
+                        (tag_len == 2 || t[2] == ' ' || t[2] == '\t' || t[2] == '>')) {
+                        if (out_title[0] == '\0') in_heading = true;
+                    } else if (t[0] == '/' && (t[1] == 'h' || t[1] == 'H') && (t[2] >= '1' && t[2] <= '3')) {
+                        in_heading = false;
+                        if (consecutive_newlines < 2 && w > 0) {
+                            xhtml[w++] = '\n'; xhtml[w++] = '\n';
+                            consecutive_newlines = 2; last_was_space = true;
+                        }
+                    } else if (str_istarts_with(t, tag_len, "/p") || str_istarts_with(t, tag_len, "/div") ||
+                               str_istarts_with(t, tag_len, "/blockquote") || str_istarts_with(t, tag_len, "/li") ||
+                               str_istarts_with(t, tag_len, "br")) {
+                        if (consecutive_newlines < 2 && w > 0) {
+                            xhtml[w++] = '\n'; xhtml[w++] = '\n';
+                            consecutive_newlines = 2; last_was_space = true;
+                        }
+                    }
+                }
+            }
+            if (r < len && xhtml[r] == '>') r++;
+            continue;
+        }
+
+        if (in_ignored_block) { r++; continue; }
+
+        char out_seq[4] = {0};
+        int seq_len = 0;
+        if (xhtml[r] == '&') {
+            size_t consumed = 1;
+            seq_len = decode_html_entity(&xhtml[r], len - r, out_seq, &consumed);
+            r += consumed;
+            if (seq_len == 0) continue;
+        } else {
+            out_seq[0] = xhtml[r++];
+            seq_len = 1;
+        }
+
+        if (seq_len == 1 && (out_seq[0] == ' ' || out_seq[0] == '\t' || out_seq[0] == '\r' || out_seq[0] == '\n')) {
+            if (!last_was_space) {
+                xhtml[w++] = ' ';
+                last_was_space = true;
+                if (in_heading && title_len + 1 < title_max) {
+                    out_title[title_len++] = ' ';
+                    out_title[title_len] = '\0';
+                }
+            }
+        } else {
+            bool can_append_title = in_heading && (title_len + (size_t)seq_len < title_max);
+            for (int i = 0; i < seq_len; i++) {
+                xhtml[w++] = out_seq[i];
+                if (can_append_title) {
+                    out_title[title_len++] = out_seq[i];
+                }
+            }
+            if (can_append_title) {
+                out_title[title_len] = '\0';
+            }
+            last_was_space = false;
+            consecutive_newlines = 0;
+        }
+    }
+
+    while (title_len > 0 && out_title[title_len - 1] == ' ') out_title[--title_len] = '\0';
+    return w;
+}
+
+static int l_begin_epub_index(lua_State* L) {
+    (void)L;
+    cleanup_active_job();
+
+    const char* epub_path = pd->lua->getArgString(1);
+    const char* out_pdb_path = pd->lua->getArgString(2);
+    if (!epub_path || !out_pdb_path) {
+        pd->lua->pushBool(0);
+        pd->lua->pushString("Invalid arguments");
+        return 2;
+    }
+
+    active_job = (EpubJob*)pd_calloc(1, sizeof(EpubJob));
+    if (!active_job) {
+        pd->lua->pushBool(0);
+        pd->lua->pushString("Out of memory");
+        return 2;
+    }
+
+    strncpy(active_job->out_pdb_path, out_pdb_path, MAX_PATH_LEN - 1);
+    snprintf(active_job->temp_txt_path, MAX_PATH_LEN, "%s.tmp", out_pdb_path);
+
+    active_job->epub_file = pd->file->open(epub_path, kFileRead | kFileReadData);
+    if (!active_job->epub_file) {
+        cleanup_active_job();
+        pd->lua->pushBool(0);
+        pd->lua->pushString("Could not open .epub file");
+        return 2;
+    }
+
+    pd->file->seek(active_job->epub_file, 0, SEEK_END);
+    int epub_size = pd->file->tell(active_job->epub_file);
+    pd->file->seek(active_job->epub_file, 0, SEEK_SET);
+
+    if (epub_size <= 0) {
+        cleanup_active_job();
+        pd->lua->pushBool(0);
+        pd->lua->pushString("Empty .epub file");
+        return 2;
+    }
+
+    mz_zip_zero_struct(&active_job->zip);
+    active_job->zip.m_pAlloc = miniz_alloc_cb;
+    active_job->zip.m_pFree = miniz_free_cb;
+    active_job->zip.m_pRealloc = miniz_realloc_cb;
+    active_job->zip.m_pRead = miniz_pd_read_cb;
+    active_job->zip.m_pIO_opaque = active_job->epub_file;
+
+    if (!mz_zip_reader_init(&active_job->zip, (mz_uint64)epub_size, 0)) {
+        cleanup_active_job();
+        pd->lua->pushBool(0);
+        pd->lua->pushString("Invalid ZIP/EPUB archive");
+        return 2;
+    }
+    active_job->zip_initialised = true;
+
+    char* container_xml = extract_zip_file_str(&active_job->zip, "META-INF/container.xml", NULL);
+    if (!container_xml) {
+        cleanup_active_job();
+        pd->lua->pushBool(0);
+        pd->lua->pushString("Missing META-INF/container.xml");
+        return 2;
+    }
+
+    char opf_path[MAX_PATH_LEN] = {0};
+    const char* rf = strstr(container_xml, "rootfile");
+    if (rf) {
+        const char* rf_end = strchr(rf, '>');
+        if (rf_end) extract_xml_attr(rf, rf_end, "full-path", opf_path, sizeof(opf_path));
+    }
+    pd_free(container_xml);
+
+    if (opf_path[0] == '\0') {
+        cleanup_active_job();
+        pd->lua->pushBool(0);
+        pd->lua->pushString("Could not locate OPF package path");
+        return 2;
+    }
+
+    url_decode_in_place(opf_path);
+    const char* last_slash = strrchr(opf_path, '/');
+    if (last_slash) {
+        size_t dir_len = (size_t)(last_slash - opf_path + 1);
+        if (dir_len < MAX_PATH_LEN) {
+            memcpy(active_job->opf_dir, opf_path, dir_len);
+            active_job->opf_dir[dir_len] = '\0';
+        }
+    }
+
+    char* opf_xml = extract_zip_file_str(&active_job->zip, opf_path, NULL);
+    if (!opf_xml) {
+        cleanup_active_job();
+        pd->lua->pushBool(0);
+        pd->lua->pushString("Could not read OPF file");
+        return 2;
+    }
+
+    bool spine_ok = parse_opf_spine(active_job, opf_xml);
+    pd_free(opf_xml);
+
+    if (!spine_ok) {
+        cleanup_active_job();
+        pd->lua->pushBool(0);
+        pd->lua->pushString("No readable spine chapters found");
+        return 2;
+    }
+
+    active_job->temp_txt_file = pd->file->open(active_job->temp_txt_path, kFileWrite);
+    if (!active_job->temp_txt_file) {
+        cleanup_active_job();
+        pd->lua->pushBool(0);
+        pd->lua->pushString("Could not open temp file");
+        return 2;
+    }
+
+    active_job->current_spine_idx = 0;
+    active_job->chapter_count = 0;
+    active_job->total_bytes_written = 1;
+
+    pd->lua->pushBool(1);
+    pd->lua->pushInt(active_job->spine_count);
+    return 2;
+}
+
+static int l_step_epub_index(lua_State* L) {
+    (void)L;
+    if (!active_job) {
+        pd->lua->pushBool(1);
+        pd->lua->pushInt(0);
+        pd->lua->pushInt(0);
+        return 3;
+    }
+
+    if (active_job->current_spine_idx < active_job->spine_count) {
+        const char* zip_href = active_job->spine[active_job->current_spine_idx].href;
+        size_t raw_len = 0;
+        char* raw_xhtml = extract_zip_file_str(&active_job->zip, zip_href, &raw_len);
+
+        if (raw_xhtml && raw_len > 0) {
+            char detected_title[MAX_TITLE_LEN] = {0};
+            size_t clean_len = strip_xhtml_in_place(raw_xhtml, raw_len, detected_title, sizeof(detected_title));
+            if (clean_len > 0) {
+                int chap_idx = active_job->chapter_count;
+                if (chap_idx < MAX_SPINE_ITEMS) {
+                    if (detected_title[0] != '\0') {
+                        strncpy(active_job->chapters[chap_idx].title, detected_title, MAX_TITLE_LEN - 1);
+                    } else {
+                        snprintf(active_job->chapters[chap_idx].title, MAX_TITLE_LEN, "Section %d", chap_idx + 1);
+                    }
+                    active_job->chapters[chap_idx].byte_index = active_job->total_bytes_written;
+                    active_job->chapter_count++;
+                }
+
+                pd->file->write(active_job->temp_txt_file, raw_xhtml, (unsigned int)clean_len);
+                pd->file->write(active_job->temp_txt_file, "\n\n", 2);
+                active_job->total_bytes_written += (uint32_t)(clean_len + 2);
+            }
+            pd_free(raw_xhtml);
+        }
+
+        active_job->current_spine_idx++;
+        pd->lua->pushBool(0);
+        pd->lua->pushInt(active_job->current_spine_idx);
+        pd->lua->pushInt(active_job->spine_count);
+        return 3;
+    }
+
+    pd->file->close(active_job->temp_txt_file);
+    active_job->temp_txt_file = NULL;
+    mz_zip_reader_end(&active_job->zip);
+    active_job->zip_initialised = false;
+    pd->file->close(active_job->epub_file);
+    active_job->epub_file = NULL;
+
+    SDFile* out_pdb = pd->file->open(active_job->out_pdb_path, kFileWrite);
+    SDFile* in_tmp  = pd->file->open(active_job->temp_txt_path, kFileReadData);
+
+    if (out_pdb && in_tmp) {
+        const char* header_start = "{\"chapters\":[";
+        pd->file->write(out_pdb, header_start, (unsigned int)strlen(header_start));
+
+        char entry_buf[192];
+        for (int i = 0; i < active_job->chapter_count; i++) {
+            for (char* c = active_job->chapters[i].title; *c; c++) {
+                if (*c == '"' || *c == '\\' || (unsigned char)*c < 32) *c = ' ';
+            }
+            int n = snprintf(
+                entry_buf,
+                sizeof(entry_buf),
+                "%s{\"title\":\"%s\",\"index\":%u}",
+                (i > 0) ? "," : "",
+                active_job->chapters[i].title,
+                (unsigned int)active_job->chapters[i].byte_index
+            );
+            if (n > 0) pd->file->write(out_pdb, entry_buf, (unsigned int)n);
+        }
+
+        const char* header_end = "]}\n---PDB---\n";
+        pd->file->write(out_pdb, header_end, (unsigned int)strlen(header_end));
+
+        size_t copy_buf_size = 16 * 1024;
+        char* copy_buf = (char*)pd_malloc(copy_buf_size);
+        if (copy_buf) {
+            int bytes_read = 0;
+            while ((bytes_read = pd->file->read(in_tmp, copy_buf, (unsigned int)copy_buf_size)) > 0) {
+                pd->file->write(out_pdb, copy_buf, (unsigned int)bytes_read);
+            }
+            pd_free(copy_buf);
+        }
+    }
+
+    if (in_tmp)  pd->file->close(in_tmp);
+    if (out_pdb) pd->file->close(out_pdb);
+    pd->file->unlink(active_job->temp_txt_path, 0);
+
+    int total = active_job->spine_count;
+    cleanup_active_job();
+
+    pd->lua->pushBool(1);
+    pd->lua->pushInt(total);
+    pd->lua->pushInt(total);
+    return 3;
+}
+
+/* ==========================================================================
+ * 5. PLAYDATE C ENTRY POINT
+ * ========================================================================== */
+#ifdef _WINDLL
+__declspec(dllexport)
+#endif
+int eventHandler(PlaydateAPI* playdate, PDSystemEvent event, uint32_t arg) {
+    (void)arg;
+    if (event == kEventInit) {
+        pd = playdate;
+    } else if (event == kEventInitLua) {
+        pd = playdate;
+        const char* err = NULL;
+        pd->lua->addFunction(l_begin_epub_index, "folio_c.beginEpubIndex", &err);
+        pd->lua->addFunction(l_step_epub_index,  "folio_c.stepEpubIndex",  &err);
+        pd->lua->addFunction(l_open_xtc,         "folio_c.openXtc",         &err);
+        pd->lua->addFunction(l_read_xtc_page,    "folio_c.readXtcPage",    &err);
+        pd->lua->addFunction(l_close_xtc,        "folio_c.closeXtc",        &err);
+    } else if (event == kEventTerminate) {
+        cleanup_active_job();
+        cleanup_active_xtc();
+    }
+    return 0;
+}

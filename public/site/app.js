@@ -1,0 +1,446 @@
+/**
+ * Folio Static Website — Interactive Controller
+ * Zero external libraries. Wires file upload, drag-and-drop, format switching,
+ * live 400x240 Playdate 1-bit screen preview, and local .pdb / .xtc export.
+ */
+(function () {
+  'use strict';
+
+  const FC = window.FolioConverter;
+  if (!FC) return;
+
+  const state = {
+    sourceType: 'sample', // 'sample' | 'epub' | 'text'
+    sourceFileName: FC.SAMPLE_BOOK.fileName,
+    sourceArrayBuffer: null,
+    sourceRawText: FC.SAMPLE_BOOK.text,
+    book: null,
+    format: 'pdb', // 'pdb' | 'xtc'
+    softHyphens: true,
+    collapseNewlines: true,
+    xtcStyle: {
+      fontPreset: 'serif-bold',
+      fontSize: 20,
+      spacing: 'normal',
+      margins: 'standard',
+      indent: true,
+      threshold: 148,
+    },
+    pages: [],
+    currentPage: 0,
+    inverted: false,
+    isExporting: false,
+  };
+
+  // DOM handles
+  const el = {
+    dropzone: document.getElementById('dropzone'),
+    dropzoneTitle: document.getElementById('dropzone-title'),
+    dropzoneSub: document.getElementById('dropzone-sub'),
+    chooseFileBtn: document.getElementById('choose-file-btn'),
+    fileInput: document.getElementById('book-file-input'),
+    loadSampleBtn: document.getElementById('load-sample-btn'),
+    titleInput: document.getElementById('book-title-input'),
+    sourceFormatLabel: document.getElementById('source-format-label'),
+    fmtPdbBtn: document.getElementById('fmt-pdb-btn'),
+    fmtXtcBtn: document.getElementById('fmt-xtc-btn'),
+    formatCaption: document.getElementById('format-caption'),
+    pdbOptions: document.getElementById('pdb-options'),
+    xtcOptions: document.getElementById('xtc-options'),
+    optSoftHyphens: document.getElementById('opt-soft-hyphens'),
+    optCollapseLines: document.getElementById('opt-collapse-lines'),
+    xtcFontSelect: document.getElementById('xtc-font-select'),
+    xtcSizeRange: document.getElementById('xtc-size-range'),
+    xtcSizeValue: document.getElementById('xtc-size-value'),
+    spacingBtns: Array.from(document.querySelectorAll('.spacing-btn')),
+    xtcThresholdRange: document.getElementById('xtc-threshold-range'),
+    xtcThresholdValue: document.getElementById('xtc-threshold-value'),
+    statChapters: document.getElementById('stat-chapters'),
+    statWords: document.getElementById('stat-words'),
+    statSizeLabel: document.getElementById('stat-size-label'),
+    statSize: document.getElementById('stat-size'),
+    downloadBtn: document.getElementById('download-converted-btn'),
+    statusMsg: document.getElementById('converter-status'),
+    previewCanvas: document.getElementById('playdate-preview'),
+    previewFormatTag: document.getElementById('preview-format-tag'),
+    prevPageBtn: document.getElementById('prev-page-btn'),
+    nextPageBtn: document.getElementById('next-page-btn'),
+    pageCounter: document.getElementById('page-counter'),
+    invertLcdBtn: document.getElementById('invert-lcd-btn'),
+  };
+
+  const measureCanvas = document.createElement('canvas');
+  const measureCtx = measureCanvas.getContext('2d');
+
+  function formatBytes(byteCount) {
+    if (byteCount < 1024) return byteCount + ' B';
+    if (byteCount < 1024 * 1024) return (byteCount / 1024).toFixed(1) + ' KB';
+    return (byteCount / (1024 * 1024)).toFixed(2) + ' MB';
+  }
+
+  function sanitizeDownloadName(rawTitle, ext) {
+    const clean = (rawTitle || 'Folio_Book')
+      .trim()
+      .replace(/[^A-Za-z0-9\-_ .]+/g, '')
+      .replace(/\s+/g, '_')
+      .slice(0, 64);
+    return (clean || 'Folio_Book') + '.' + ext;
+  }
+
+  function setStatus(message, kind) {
+    el.statusMsg.textContent = message;
+    el.statusMsg.dataset.state = kind || 'idle';
+  }
+
+  function triggerBlobDownload(bytes, fileName, mimeType) {
+    const blob = new Blob([bytes], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(function () {
+      URL.revokeObjectURL(url);
+    }, 2000);
+  }
+
+  async function reparseCurrentSource() {
+    const opts = {
+      softHyphens: state.format === 'pdb' ? state.softHyphens : false,
+      collapseNewlines: state.collapseNewlines,
+    };
+
+    if (state.sourceType === 'epub' && state.sourceArrayBuffer) {
+      state.book = await FC.parseEpubBuffer(state.sourceArrayBuffer, state.sourceFileName, opts);
+    } else {
+      state.book = FC.parseTextDocument(state.sourceRawText || '', state.sourceFileName, opts);
+    }
+
+    repaginateAndRender(true);
+  }
+
+  function repaginateAndRender(resetPage) {
+    if (!state.book) return;
+
+    const previewStyle =
+      state.format === 'xtc'
+        ? state.xtcStyle
+        : {
+            fontPreset: 'serif-bold',
+            fontSize: 20,
+            spacing: 'normal',
+            margins: 'standard',
+            indent: true,
+            threshold: 148,
+          };
+
+    const layout = FC.paginateBookForCanvas(state.book, previewStyle, measureCtx);
+    state.pages = layout.pages;
+    if (resetPage || state.currentPage >= state.pages.length) {
+      state.currentPage = 0;
+    }
+
+    renderCurrentPreview();
+    updateSummaryStats();
+  }
+
+  function renderCurrentPreview() {
+    if (!state.pages.length) return;
+    const previewStyle =
+      state.format === 'xtc'
+        ? state.xtcStyle
+        : {
+            fontPreset: 'serif-bold',
+            fontSize: 20,
+            spacing: 'normal',
+            margins: 'standard',
+            indent: true,
+            threshold: 148,
+          };
+
+    FC.renderPreviewScreen(
+      el.previewCanvas,
+      state.pages[state.currentPage],
+      state.currentPage,
+      state.pages.length,
+      previewStyle,
+      state.inverted
+    );
+
+    el.pageCounter.textContent =
+      (state.currentPage + 1) + ' / ' + state.pages.length;
+    el.prevPageBtn.disabled = state.currentPage <= 0;
+    el.nextPageBtn.disabled = state.currentPage >= state.pages.length - 1;
+    el.previewFormatTag.textContent =
+      state.format === 'xtc' ? 'XTC' : 'PDB';
+  }
+
+  function updateSummaryStats() {
+    if (!state.book) return;
+    el.statChapters.textContent = String(state.book.chapters.length);
+    el.statWords.textContent = state.book.wordCount.toLocaleString();
+
+    if (state.format === 'pdb') {
+      const pdb = FC.buildPdbOutput(state.book);
+      el.statSizeLabel.textContent = 'Size';
+      el.statSize.textContent = formatBytes(pdb.byteLength);
+      el.downloadBtn.textContent = 'Download .pdb';
+    } else {
+      // Conservative estimate (~1.7 KB Zlib compressed per 400x224 1-bit text page)
+      const estBytes = state.pages.length * 1750 + state.pages.length * 8 + 512;
+      el.statSizeLabel.textContent = 'Est. (' + state.pages.length + ' pg)';
+      el.statSize.textContent = '~' + formatBytes(estBytes);
+      el.downloadBtn.textContent = 'Download .xtc';
+    }
+  }
+
+  function setFormat(nextFormat) {
+    state.format = nextFormat;
+    const isPdb = nextFormat === 'pdb';
+    el.fmtPdbBtn.setAttribute('aria-pressed', String(isPdb));
+    el.fmtXtcBtn.setAttribute('aria-pressed', String(!isPdb));
+    el.pdbOptions.classList.toggle('hidden', !isPdb);
+    el.xtcOptions.classList.toggle('hidden', isPdb);
+    el.formatCaption.textContent = isPdb
+      ? 'Folio’s pre-indexed text format — opens instantly while letting you change fonts and sizes on Playdate.'
+      : 'Folio’s pre-rendered 1-bit bitmap format — bakes your chosen desktop font into fixed 400×224 pages.';
+
+    reparseCurrentSource().catch(function (err) {
+      setStatus('Error: ' + err.message, 'error');
+    });
+  }
+
+  async function handleFileSelection(file) {
+    if (!file) return;
+    const lower = file.name.toLowerCase();
+    const allowed = ['.epub', '.txt', '.md', '.html', '.htm', '.pdb'];
+    const isSupported = allowed.some(function (ext) {
+      return lower.endsWith(ext);
+    });
+
+    if (!isSupported) {
+      setStatus('Unsupported file. Choose .epub, .txt, .md, or .html.', 'error');
+      return;
+    }
+
+    setStatus('Reading ' + file.name + '…', 'idle');
+
+    try {
+      if (lower.endsWith('.epub')) {
+        const buffer = await file.arrayBuffer();
+        state.sourceType = 'epub';
+        state.sourceFileName = file.name;
+        state.sourceArrayBuffer = buffer;
+        state.sourceRawText = null;
+      } else {
+        const text = await file.text();
+        state.sourceType = 'text';
+        state.sourceFileName = file.name;
+        state.sourceArrayBuffer = null;
+        state.sourceRawText = text;
+      }
+
+      await reparseCurrentSource();
+
+      el.titleInput.value = state.book.title;
+      el.dropzoneTitle.textContent = file.name;
+      el.dropzoneSub.textContent =
+        formatBytes(file.size) +
+        ' · ' +
+        state.book.chapters.length +
+        ' chapter' +
+        (state.book.chapters.length === 1 ? '' : 's');
+      el.sourceFormatLabel.textContent = state.book.sourceFormat.toUpperCase();
+      setStatus('Loaded "' + state.book.title + '".', 'success');
+    } catch (err) {
+      setStatus(err && err.message ? err.message : 'Could not read that file.', 'error');
+    }
+  }
+
+  async function loadSampleBook() {
+    state.sourceType = 'sample';
+    state.sourceFileName = FC.SAMPLE_BOOK.fileName;
+    state.sourceArrayBuffer = null;
+    state.sourceRawText = FC.SAMPLE_BOOK.text;
+    await reparseCurrentSource();
+
+    el.titleInput.value = FC.SAMPLE_BOOK.title;
+    el.dropzoneTitle.textContent = 'Drop a book here';
+    el.dropzoneSub.textContent = '.epub, .txt, .md, or .html';
+    el.sourceFormatLabel.textContent = 'Sample';
+    setStatus('Ready.', 'idle');
+  }
+
+  async function handleDownloadConverted() {
+    if (!state.book || state.isExporting) return;
+
+    const chosenTitle = el.titleInput.value.trim() || state.book.title;
+    state.isExporting = true;
+    el.downloadBtn.disabled = true;
+
+    try {
+      if (state.format === 'pdb') {
+        const pdb = FC.buildPdbOutput(state.book);
+        const fileName = sanitizeDownloadName(chosenTitle, 'pdb');
+        triggerBlobDownload(pdb.bytes, fileName, 'text/plain;charset=utf-8');
+        setStatus('Saved ' + fileName + ' (' + formatBytes(pdb.byteLength) + ').', 'success');
+      } else {
+        setStatus('Rendering 1-bit pages…', 'idle');
+        const result = await FC.buildXtc2File(
+          state.book,
+          state.xtcStyle,
+          function (donePages, totalPages) {
+            setStatus('Packing page ' + donePages + ' / ' + totalPages + '…', 'idle');
+          }
+        );
+        const fileName = sanitizeDownloadName(chosenTitle, 'xtc');
+        triggerBlobDownload(result.bytes, fileName, 'application/octet-stream');
+        el.statSizeLabel.textContent = 'Size (' + result.totalPages + ' pg)';
+        el.statSize.textContent = formatBytes(result.byteLength);
+        setStatus(
+          'Saved ' +
+            fileName +
+            ' (' +
+            result.totalPages +
+            ' pages, ' +
+            formatBytes(result.byteLength) +
+            ').',
+          'success'
+        );
+      }
+    } catch (err) {
+      setStatus(
+        'Export failed: ' + (err && err.message ? err.message : 'Unknown error'),
+        'error'
+      );
+    } finally {
+      state.isExporting = false;
+      el.downloadBtn.disabled = false;
+    }
+  }
+
+  // Wire UI listeners
+  el.chooseFileBtn.addEventListener('click', function () {
+    el.fileInput.click();
+  });
+
+  el.fileInput.addEventListener('change', function (e) {
+    const file = e.target.files && e.target.files[0];
+    if (file) handleFileSelection(file);
+    e.target.value = '';
+  });
+
+  el.loadSampleBtn.addEventListener('click', function () {
+    loadSampleBook();
+  });
+
+  ['dragenter', 'dragover'].forEach(function (evtName) {
+    el.dropzone.addEventListener(evtName, function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      el.dropzone.dataset.drag = 'true';
+    });
+  });
+
+  ['dragleave', 'drop'].forEach(function (evtName) {
+    el.dropzone.addEventListener(evtName, function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      el.dropzone.dataset.drag = 'false';
+    });
+  });
+
+  el.dropzone.addEventListener('drop', function (e) {
+    const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (file) handleFileSelection(file);
+  });
+
+  el.fmtPdbBtn.addEventListener('click', function () {
+    setFormat('pdb');
+  });
+
+  el.fmtXtcBtn.addEventListener('click', function () {
+    setFormat('xtc');
+  });
+
+  el.optSoftHyphens.addEventListener('change', function () {
+    state.softHyphens = el.optSoftHyphens.checked;
+    reparseCurrentSource();
+  });
+
+  el.optCollapseLines.addEventListener('change', function () {
+    state.collapseNewlines = el.optCollapseLines.checked;
+    reparseCurrentSource();
+  });
+
+  el.xtcFontSelect.addEventListener('change', function () {
+    state.xtcStyle.fontPreset = el.xtcFontSelect.value;
+    repaginateAndRender(false);
+  });
+
+  el.xtcSizeRange.addEventListener('input', function () {
+    state.xtcStyle.fontSize = Number(el.xtcSizeRange.value);
+    el.xtcSizeValue.textContent = state.xtcStyle.fontSize + ' px';
+    repaginateAndRender(false);
+  });
+
+  el.spacingBtns.forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      const next = btn.dataset.spacing;
+      state.xtcStyle.spacing = next;
+      el.spacingBtns.forEach(function (b) {
+        b.setAttribute('aria-pressed', String(b.dataset.spacing === next));
+      });
+      repaginateAndRender(false);
+    });
+  });
+
+  el.xtcThresholdRange.addEventListener('input', function () {
+    state.xtcStyle.threshold = Number(el.xtcThresholdRange.value);
+    el.xtcThresholdValue.textContent = String(state.xtcStyle.threshold);
+    renderCurrentPreview();
+  });
+
+  el.prevPageBtn.addEventListener('click', function () {
+    if (state.currentPage > 0) {
+      state.currentPage--;
+      renderCurrentPreview();
+    }
+  });
+
+  el.nextPageBtn.addEventListener('click', function () {
+    if (state.currentPage < state.pages.length - 1) {
+      state.currentPage++;
+      renderCurrentPreview();
+    }
+  });
+
+  el.invertLcdBtn.addEventListener('click', function () {
+    state.inverted = !state.inverted;
+    el.invertLcdBtn.setAttribute('aria-pressed', String(state.inverted));
+    el.invertLcdBtn.textContent = state.inverted ? 'Normal' : 'Invert';
+    renderCurrentPreview();
+  });
+
+  el.downloadBtn.addEventListener('click', handleDownloadConverted);
+
+  // Hero demo video: click to pause/resume, pause initially if reduced motion is preferred
+  const heroVideo = document.getElementById('hero-demo-video');
+  if (heroVideo) {
+    if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      heroVideo.pause();
+    }
+    heroVideo.addEventListener('click', function () {
+      if (heroVideo.paused) {
+        heroVideo.play().catch(function () {});
+      } else {
+        heroVideo.pause();
+      }
+    });
+  }
+
+  // Initial render with sample book so preview is immediately alive
+  loadSampleBook();
+})();

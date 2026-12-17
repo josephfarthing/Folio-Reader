@@ -1,0 +1,196 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { deflateRawSync } from 'node:zlib';
+import { createRequire } from 'node:module';
+import { parseBookContent } from './pdbParser';
+
+const require = createRequire(import.meta.url);
+const FC = require('../../public/site/converter.js');
+
+function crc32(buf: Uint8Array): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c ^= buf[i];
+    for (let k = 0; k < 8; k++) {
+      c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
+    }
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+/**
+ * Builds a minimal real ZIP archive (mix of Stored & Deflated entries) for testing
+ * public/site/converter.js's zero-dependency EPUB reader.
+ */
+function buildTestZip(files: Array<{ name: string; content: string; deflate?: boolean }>): ArrayBuffer {
+  const encoder = new TextEncoder();
+  const localParts: Uint8Array[] = [];
+  const cdParts: Uint8Array[] = [];
+  let offset = 0;
+
+  for (const f of files) {
+    const nameBytes = encoder.encode(f.name);
+    const rawBytes = encoder.encode(f.content);
+    const compBytes = f.deflate ? new Uint8Array(deflateRawSync(rawBytes)) : rawBytes;
+    const method = f.deflate ? 8 : 0;
+    const crc = crc32(rawBytes);
+
+    const lfh = new Uint8Array(30 + nameBytes.length);
+    const lfv = new DataView(lfh.buffer);
+    lfv.setUint32(0, 0x04034b50, true);
+    lfv.setUint16(4, 20, true);
+    lfv.setUint16(8, method, true);
+    lfv.setUint32(14, crc, true);
+    lfv.setUint32(18, compBytes.length, true);
+    lfv.setUint32(22, rawBytes.length, true);
+    lfv.setUint16(26, nameBytes.length, true);
+    lfh.set(nameBytes, 30);
+
+    const cdh = new Uint8Array(46 + nameBytes.length);
+    const cdv = new DataView(cdh.buffer);
+    cdv.setUint32(0, 0x02014b50, true);
+    cdv.setUint16(4, 20, true);
+    cdv.setUint16(6, 20, true);
+    cdv.setUint16(10, method, true);
+    cdv.setUint32(16, crc, true);
+    cdv.setUint32(20, compBytes.length, true);
+    cdv.setUint32(24, rawBytes.length, true);
+    cdv.setUint16(28, nameBytes.length, true);
+    cdv.setUint32(42, offset, true);
+    cdh.set(nameBytes, 46);
+
+    localParts.push(lfh, compBytes);
+    cdParts.push(cdh);
+    offset += lfh.length + compBytes.length;
+  }
+
+  const cdSize = cdParts.reduce((sum, p) => sum + p.length, 0);
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(8, files.length, true);
+  ev.setUint16(10, files.length, true);
+  ev.setUint32(12, cdSize, true);
+  ev.setUint32(16, offset, true);
+
+  const totalLen = offset + cdSize + eocd.length;
+  const out = new Uint8Array(totalLen);
+  let cursor = 0;
+  for (const part of [...localParts, ...cdParts, eocd]) {
+    out.set(part, cursor);
+    cursor += part.length;
+  }
+  return out.buffer;
+}
+
+test('static converter unpacks deflated EPUB, skips <rootfiles>, preserves <header>, and builds valid Folio .pdb', async () => {
+  const epubBuf = buildTestZip([
+    { name: 'mimetype', content: 'application/epub+zip', deflate: false },
+    {
+      name: 'META-INF/container.xml',
+      deflate: true,
+      content: `<?xml version="1.0" encoding="UTF-8"?>
+        <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+          <rootfiles>
+            <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+          </rootfiles>
+        </container>`,
+    },
+    {
+      name: 'OEBPS/content.opf',
+      deflate: true,
+      content: `<?xml version="1.0" encoding="UTF-8"?>
+        <package version="3.0">
+          <metadata><dc:title>The Pocket Lighthouse</dc:title></metadata>
+          <manifest>
+            <item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+            <item id="ch2" href="text/ch2.xhtml" media-type="application/xhtml+xml"/>
+          </manifest>
+          <spine>
+            <itemref idref="ch1"/>
+            <itemref idref="ch2"/>
+          </spine>
+        </package>`,
+    },
+    {
+      name: 'OEBPS/text/ch1.xhtml',
+      deflate: true,
+      content: `<html><head><title>Ignored</title><style>p{color:black}</style></head>
+        <body><header><h1>Chapter One: Fog</h1></header>
+        <p>Morning light &mdash; crisp &amp; bright &#x201C;across the harbor.&#x201D;</p></body></html>`,
+    },
+    {
+      name: 'OEBPS/text/ch2.xhtml',
+      deflate: true,
+      content: `<html><head><title/></head>
+        <body><h2>Chapter Two: Lantern</h2>
+        <p>A steady beam guided every vessel safely home.</p></body></html>`,
+    },
+  ]);
+
+  const book = await FC.parseEpubBuffer(epubBuf, 'lighthouse.epub', { softHyphens: true });
+  assert.equal(book.title, 'The Pocket Lighthouse');
+  assert.equal(book.chapters.length, 2);
+  assert.equal(book.chapters[0].title, 'Chapter One: Fog');
+  assert.equal(book.chapters[1].title, 'Chapter Two: Lantern');
+  assert.match(book.body, /\*Chapter One: Fog\*/);
+  assert.match(book.body, /Morning light \u2014 crisp & bright/);
+  assert.doesNotMatch(book.body, /Ignored|color:black/);
+
+  const pdb = FC.buildPdbOutput(book);
+  assert.ok(pdb.text.includes('\n---PDB---\n'));
+
+  // Verify Folio's main PDB parser reads it cleanly with matching chapter count
+  const parsed = parseBookContent(pdb.text, true);
+  assert.equal(parsed.isPDB, true);
+  assert.equal(parsed.chapters.length, 2);
+  assert.equal(parsed.chapters[0].title, 'Chapter One: Fog');
+  assert.equal(parsed.chapters[1].title, 'Chapter Two: Lantern');
+});
+
+test('static converter parses Markdown/Text sample and encodes roundtrip-valid XTC2 Zlib container', async () => {
+  const sample = FC.parseTextDocument(FC.SAMPLE_BOOK.text, FC.SAMPLE_BOOK.fileName, {
+    softHyphens: false,
+    collapseNewlines: true,
+  });
+  assert.equal(sample.chapters.length, 3);
+  assert.equal(sample.chapters[0].title, 'Chapter 1: Paper and Daylight');
+
+  // Create a synthetic 400x224 RGBA frame with a black horizontal stripe
+  const rgba = new Uint8ClampedArray(FC.XTC_SCREEN_W * FC.XTC_PAGE_H * 4);
+  rgba.fill(255);
+  for (let x = 0; x < 16; x++) {
+    const idx = (5 * FC.XTC_SCREEN_W + x) * 4;
+    rgba[idx] = 0;
+    rgba[idx + 1] = 0;
+    rgba[idx + 2] = 0;
+  }
+
+  const packed = FC.packRgbaTo1Bit(rgba, FC.XTC_SCREEN_W, FC.XTC_PAGE_H, 148, false);
+  assert.equal(packed.byteLength, 11200);
+  // Row 5, first 2 bytes (16 black pixels) must be 0x00; byte 2 (white pixels) must be 0xFF
+  assert.equal(packed[5 * 50], 0x00);
+  assert.equal(packed[5 * 50 + 1], 0x00);
+  assert.equal(packed[5 * 50 + 2], 0xff);
+
+  const compressed = await FC.compressZlibBytes(packed);
+  assert.ok(compressed.byteLength < 500);
+  // RFC 1950 zlib header check (CMF low nibble = 8 for deflate)
+  assert.equal(compressed[0] & 0x0f, 8);
+
+  const container = FC.encodeXtc2Container([compressed], [{ title: 'Page 1', index: 1 }]);
+  const textHead = new TextDecoder().decode(container.subarray(0, 128));
+  const sepIdx = textHead.indexOf('\n---XTC2---\n');
+  assert.ok(sepIdx > 0);
+
+  const lutOffset = sepIdx + 12;
+  const view = new DataView(container.buffer, container.byteOffset, container.byteLength);
+  assert.equal(view.getUint32(lutOffset, true), 0);
+  assert.equal(view.getUint32(lutOffset + 4, true), compressed.byteLength);
+
+  const payload = container.subarray(lutOffset + 8, lutOffset + 8 + compressed.byteLength);
+  const inflated = await FC.decompressZlibBytes(payload);
+  assert.equal(inflated.byteLength, 11200);
+  assert.equal(inflated[5 * 50], 0x00);
+  assert.equal(inflated[5 * 50 + 2], 0xff);
+});

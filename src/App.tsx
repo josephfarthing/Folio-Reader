@@ -39,6 +39,7 @@ import {
   toggleBookmarkForPage,
 } from './lib/libraryLogic';
 import { loadPersistedState, savePersistedState } from './lib/storage';
+import { stepTutorial, TUTORIAL_STEPS } from './lib/tutorialSteps';
 import {
   compress1BitPage,
   encodeXtc2Container,
@@ -364,11 +365,17 @@ export function App() {
     [persisted.books, saveProgressForBook]
   );
 
-  // Support ?autostart=1 to jump straight into reading for verification
+  // Support ?autostart=1 or ?tutorial=1 for direct verification flows
   const autostartDoneRef = useRef(false);
   useEffect(() => {
     if (autostartDoneRef.current) return;
     const params = new URLSearchParams(window.location.search);
+    if (params.get('tutorial') === '1') {
+      autostartDoneRef.current = true;
+      setModalSelectedIdx(0);
+      setActiveModal('tutorial');
+      return;
+    }
     if (params.get('autostart') === '1') {
       autostartDoneRef.current = true;
       const target =
@@ -378,6 +385,16 @@ export function App() {
       }
     }
   }, [masterLibrary, openBook]);
+
+  const handleOpenTutorial = useCallback(() => {
+    setModalSelectedIdx(0);
+    setActiveModal('tutorial');
+  }, []);
+
+  const handleCompleteTutorial = useCallback(() => {
+    setPersisted((prev) => (prev.tutorialSeen ? prev : { ...prev, tutorialSeen: true }));
+    setActiveModal('none');
+  }, []);
 
   // Page navigation with adaptive reading speed EMA update
   const goToNextPage = useCallback(() => {
@@ -555,6 +572,20 @@ export function App() {
   const handleCrankDelta = useCallback(
     (deltaDeg: number) => {
       setCrankAngle((a) => a + deltaDeg);
+      if (activeModal === 'tutorial') {
+        if ((crankAccumRef.current > 0 && deltaDeg < 0) || (crankAccumRef.current < 0 && deltaDeg > 0)) {
+          crankAccumRef.current = 0;
+        }
+        crankAccumRef.current += deltaDeg;
+        if (Math.abs(crankAccumRef.current) >= 45) {
+          const dir = crankAccumRef.current > 0 ? 1 : -1;
+          crankAccumRef.current = 0;
+          setModalSelectedIdx((idx) =>
+            Math.max(0, Math.min(TUTORIAL_STEPS.length - 1, idx + dir))
+          );
+        }
+        return;
+      }
       if (activeModal === 'settings') {
         if ((crankAccumRef.current > 0 && deltaDeg < 0) || (crankAccumRef.current < 0 && deltaDeg > 0)) {
           crankAccumRef.current = 0;
@@ -693,6 +724,10 @@ export function App() {
   }, [activeModal, navTab, persisted.folders.length, activeBookmarks.length, parsedBook?.chapters.length, scene, visibleBooks.length, goToNextPage]);
 
   const handleLeftDown = useCallback(() => {
+    if (activeModal === 'tutorial') {
+      setModalSelectedIdx((idx) => stepTutorial(idx, -1, TUTORIAL_STEPS.length).nextStep);
+      return;
+    }
     if (activeModal === 'settings') {
       adjustSettingRow(modalSelectedIdx, -1);
       return;
@@ -728,6 +763,12 @@ export function App() {
   }, [scene, parsedBook, skimProgress, activeModal, jumpToCharIndex]);
 
   const handleRightDown = useCallback(() => {
+    if (activeModal === 'tutorial') {
+      setModalSelectedIdx((idx) =>
+        Math.min(TUTORIAL_STEPS.length - 1, idx + 1)
+      );
+      return;
+    }
     if (activeModal === 'settings') {
       adjustSettingRow(modalSelectedIdx, 1);
       return;
@@ -747,6 +788,15 @@ export function App() {
   const handleRightUp = useCallback(() => {}, []);
 
   const handleADown = useCallback(() => {
+    if (activeModal === 'tutorial') {
+      const res = stepTutorial(modalSelectedIdx, 1, TUTORIAL_STEPS.length);
+      if (res.completed) {
+        handleCompleteTutorial();
+      } else {
+        setModalSelectedIdx(res.nextStep);
+      }
+      return;
+    }
     if (activeModal === 'settings') {
       adjustSettingRow(modalSelectedIdx, 1);
       return;
@@ -812,6 +862,7 @@ export function App() {
     highlightedIdx,
     isSkimming,
     goToNextPage,
+    handleCompleteTutorial,
   ]);
 
   const handleAUp = useCallback(() => {
@@ -830,6 +881,10 @@ export function App() {
   }, [scene, activeModal, visibleBooks, highlightedIdx, openBook]);
 
   const handleBDown = useCallback(() => {
+    if (activeModal === 'tutorial') {
+      handleCompleteTutorial();
+      return;
+    }
     if (activeModal !== 'none') {
       setActiveModal('none');
       return;
@@ -844,7 +899,7 @@ export function App() {
         handleToggleBookmark();
       }, HOLD_BOOKMARK_MS);
     }
-  }, [activeModal, scene, isSkimming, handleToggleBookmark]);
+  }, [activeModal, scene, isSkimming, handleToggleBookmark, handleCompleteTutorial]);
 
   const handleBUp = useCallback(() => {
     if (bHoldTimerRef.current) {
@@ -1196,6 +1251,12 @@ export function App() {
                 {item.label}
               </button>
             ))}
+            <a
+              href="/site/"
+              className="py-1 transition-colors whitespace-nowrap shrink-0 border-b-2 border-transparent hover:text-[#1C1917] hover:border-[#1C1917]"
+            >
+              Website
+            </a>
           </nav>
 
           {/* Zone 3: Single Primary Action */}
@@ -1359,6 +1420,8 @@ export function App() {
                   setModalSelectedIdx(0);
                   setActiveModal('settings');
                 }}
+                onOpenTutorial={handleOpenTutorial}
+                onCompleteTutorial={handleCompleteTutorial}
                 onJumpToIndex={jumpToCharIndex}
                 onDeleteBookmark={handleDeleteBookmark}
                 onUpdateSettings={updateSettings}
@@ -1402,13 +1465,23 @@ export function App() {
                     </button>
                   </>
                 ) : (
-                  <button
-                    type="button"
-                    onClick={() => setActiveModal('new-folder')}
-                    className="px-3 py-1.5 rounded-md border border-[#D9D3C7] bg-white text-[#1C1917] font-medium hover:bg-[#F2EEE6] cursor-pointer whitespace-nowrap"
-                  >
-                    New Folder
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setActiveModal('new-folder')}
+                      className="px-3 py-1.5 rounded-md border border-[#D9D3C7] bg-white text-[#1C1917] font-medium hover:bg-[#F2EEE6] cursor-pointer whitespace-nowrap"
+                    >
+                      New Folder
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleOpenTutorial}
+                      className="px-3 py-1.5 rounded-md border border-[#D9D3C7] bg-white text-[#1C1917] font-medium hover:bg-[#F2EEE6] cursor-pointer whitespace-nowrap"
+                      data-testid="open-tutorial-btn"
+                    >
+                      Tutorial
+                    </button>
+                  </>
                 )}
               </div>
 

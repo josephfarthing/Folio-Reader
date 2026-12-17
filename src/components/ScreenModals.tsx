@@ -12,8 +12,16 @@ import {
   type Scene,
   type SpacingPreset,
 } from '../types';
+import { TUTORIAL_STEPS, stepTutorial, type TutorialStep } from '../lib/tutorialSteps';
 
-export type ActiveModal = 'none' | 'pause' | 'nav' | 'settings' | 'folder-assign' | 'new-folder';
+export type ActiveModal =
+  | 'none'
+  | 'pause'
+  | 'nav'
+  | 'settings'
+  | 'folder-assign'
+  | 'new-folder'
+  | 'tutorial';
 
 export interface ScreenModalsProps {
   modal: ActiveModal;
@@ -39,6 +47,8 @@ export interface ScreenModalsProps {
   onReturnToLibrary: () => void;
   onOpenNav: (tab?: 'bookmarks' | 'chapters') => void;
   onOpenSettings: () => void;
+  onOpenTutorial: () => void;
+  onCompleteTutorial: () => void;
   onJumpToIndex: (charIndex: number) => void;
   onDeleteBookmark: (bookmarkIdx: number) => void;
   onUpdateSettings: (patch: Partial<FolioSettings>) => void;
@@ -52,6 +62,115 @@ const SPACING_KEYS: SpacingPreset[] = ['tight', 'normal', 'relaxed'];
 const SETTINGS_VISIBLE_ROWS = 5;
 const NAV_VISIBLE_ROWS = 4;
 const FOLDER_VISIBLE_ROWS = 5;
+
+const TutorialArt: React.FC<{ id: TutorialStep['id'] }> = ({ id }) => {
+  return (
+    <div
+      className="w-[82px] h-[88px] shrink-0 rounded-[4px] border border-current flex items-center justify-center overflow-hidden"
+      aria-hidden="true"
+    >
+      {id === 'welcome' && (
+        <svg viewBox="0 0 82 88" className="w-full h-full">
+          <rect x="10" y="16" width="62" height="44" rx="3" fill="none" stroke="currentColor" strokeWidth="2" />
+          <line x1="41" y1="16" x2="41" y2="60" stroke="currentColor" strokeWidth="2" />
+          {[25, 33, 41, 49].map((y) => (
+            <g key={y}>
+              <line x1="16" y1={y} x2="35" y2={y} stroke="currentColor" strokeWidth="1.5" />
+              <line x1="47" y1={y} x2="66" y2={y} stroke="currentColor" strokeWidth="1.5" />
+            </g>
+          ))}
+          <rect x="57" y="12" width="7" height="13" fill="currentColor" />
+          <text x="41" y="77" textAnchor="middle" fontSize="11" fontWeight="700" fill="currentColor">
+            4Hz
+          </text>
+        </svg>
+      )}
+      {id === 'pages' && (
+        <svg viewBox="0 0 82 88" className="w-full h-full">
+          <circle cx="24" cy="32" r="13" fill="none" stroke="currentColor" strokeWidth="2" />
+          <text x="24" y="37" textAnchor="middle" fontSize="13" fontWeight="800" fill="currentColor">
+            A
+          </text>
+          <circle cx="57" cy="32" r="11" fill="none" stroke="currentColor" strokeWidth="2" />
+          <circle cx="57" cy="32" r="3" fill="currentColor" />
+          <line x1="57" y1="32" x2="69" y2="20" stroke="currentColor" strokeWidth="2.5" />
+          <rect x="66" y="15" width="7" height="10" rx="2" fill="currentColor" />
+          <line x1="21" y1="60" x2="61" y2="60" stroke="currentColor" strokeWidth="1.5" />
+          <polygon points="16,60 23,55 23,65" fill="currentColor" />
+          <polygon points="66,60 59,55 59,65" fill="currentColor" />
+          <text x="41" y="79" textAnchor="middle" fontSize="9.5" fontWeight="700" fill="currentColor">
+            SCROLL
+          </text>
+        </svg>
+      )}
+      {id === 'bookmarks' && (
+        <svg viewBox="0 0 82 88" className="w-full h-full">
+          <rect x="16" y="9" width="50" height="44" rx="3" fill="none" stroke="currentColor" strokeWidth="2" />
+          <polygon points="48,9 58,9 58,31 53,26 48,31" fill="currentColor" />
+          <line x1="22" y1="21" x2="43" y2="21" stroke="currentColor" strokeWidth="1.5" />
+          <line x1="22" y1="29" x2="43" y2="29" stroke="currentColor" strokeWidth="1.5" />
+          <line x1="22" y1="37" x2="56" y2="37" stroke="currentColor" strokeWidth="1.5" />
+          <rect x="10" y="60" width="62" height="10" rx="3" fill="none" stroke="currentColor" strokeWidth="1.5" />
+          <rect x="12" y="62" width="38" height="6" rx="2" fill="currentColor" />
+          <text x="41" y="82" textAnchor="middle" fontSize="9.5" fontWeight="700" fill="currentColor">
+            SKIM
+          </text>
+        </svg>
+      )}
+      {id === 'shelves' && (
+        <svg viewBox="0 0 82 88" className="w-full h-full">
+          <rect x="8" y="10" width="26" height="13" rx="3" fill="currentColor" />
+          <rect x="38" y="10" width="36" height="13" rx="3" fill="none" stroke="currentColor" strokeWidth="1.5" />
+          <line x1="6" y1="28" x2="76" y2="28" stroke="currentColor" strokeWidth="1.2" />
+          <rect x="8" y="33" width="66" height="15" rx="3" fill="currentColor" />
+          <line x1="14" y1="40.5" x2="54" y2="40.5" stroke="#B7B5AD" strokeWidth="2" className="[.playdate-lcd-inverted_&]:stroke-[#1A1918]" />
+          <line x1="13" y1="57" x2="64" y2="57" stroke="currentColor" strokeWidth="1.5" />
+          <rect x="13" y="61" width="34" height="3" fill="currentColor" />
+          <line x1="13" y1="73" x2="58" y2="73" stroke="currentColor" strokeWidth="1.5" />
+        </svg>
+      )}
+      {id === 'typography' && (
+        <svg viewBox="0 0 82 88" className="w-full h-full">
+          <rect x="41" y="2" width="39" height="84" fill="currentColor" />
+          <text x="21" y="42" textAnchor="middle" fontSize="22" fontWeight="700" fill="currentColor">
+            A
+          </text>
+          <text
+            x="61"
+            y="42"
+            textAnchor="middle"
+            fontSize="22"
+            fontWeight="700"
+            fill="#B7B5AD"
+            className="[.playdate-lcd-inverted_&]:fill-[#1A1918]"
+          >
+            a
+          </text>
+          <line x1="10" y1="58" x2="33" y2="58" stroke="currentColor" strokeWidth="1.5" />
+          <line x1="10" y1="66" x2="29" y2="66" stroke="currentColor" strokeWidth="1.5" />
+          <line x1="49" y1="58" x2="72" y2="58" stroke="#B7B5AD" strokeWidth="1.5" className="[.playdate-lcd-inverted_&]:stroke-[#1A1918]" />
+          <line x1="49" y1="66" x2="68" y2="66" stroke="#B7B5AD" strokeWidth="1.5" className="[.playdate-lcd-inverted_&]:stroke-[#1A1918]" />
+        </svg>
+      )}
+      {id === 'books' && (
+        <svg viewBox="0 0 82 88" className="w-full h-full">
+          <path
+            d="M12 22 L12 17 Q12 15 14 15 L36 15 Q38 15 39 17 L41 22 L68 22 Q70 22 70 24 L70 59 Q70 61 68 61 L14 61 Q12 61 12 59 Z"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+          />
+          <text x="41" y="46" textAnchor="middle" fontSize="11.5" fontWeight="700" fill="currentColor">
+            .epub
+          </text>
+          <text x="41" y="77" textAnchor="middle" fontSize="10" fontWeight="700" fill="currentColor">
+            books/
+          </text>
+        </svg>
+      )}
+    </div>
+  );
+};
 
 export const ScreenModals: React.FC<ScreenModalsProps> = ({
   modal,
@@ -77,6 +196,8 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
   onReturnToLibrary,
   onOpenNav,
   onOpenSettings,
+  onOpenTutorial,
+  onCompleteTutorial,
   onJumpToIndex,
   onDeleteBookmark,
   onUpdateSettings,
@@ -177,6 +298,15 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
               className={`w-full text-left px-2.5 py-1.5 rounded-[4px] text-[13px] font-semibold border border-current ${hoverInvertBtnClass} cursor-pointer`}
             >
               Del Folder
+            </button>
+          )}
+          {scene === 'LIBRARY' && (
+            <button
+              type="button"
+              onClick={onOpenTutorial}
+              className={`w-full text-left px-2.5 py-1.5 rounded-[4px] text-[13px] font-semibold border border-current ${hoverInvertBtnClass} cursor-pointer`}
+            >
+              Tutorial
             </button>
           )}
           <button
@@ -717,6 +847,110 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
             </button>
           </div>
         </form>
+      </div>
+    );
+  }
+
+  // 6. Interactive 6-Step Folio Tutorial (1:1 parity with source/main.lua MODAL_TUTORIAL)
+  if (modal === 'tutorial') {
+    const total = TUTORIAL_STEPS.length;
+    const stepIdx = Math.max(0, Math.min(total - 1, selectedIndex));
+    const card = TUTORIAL_STEPS[stepIdx];
+    const isFirst = stepIdx === 0;
+    const isLast = stepIdx === total - 1;
+
+    const handleNext = () => {
+      const res = stepTutorial(stepIdx, 1, total);
+      if (res.completed) {
+        onCompleteTutorial();
+      } else {
+        onSelectIndex(res.nextStep);
+      }
+    };
+
+    const handleBack = () => {
+      const res = stepTutorial(stepIdx, -1, total);
+      onSelectIndex(res.nextStep);
+    };
+
+    return (
+      <div
+        className="absolute inset-0 z-20 flex items-center justify-center p-2 bg-[#B7B5AD]/90 [.playdate-lcd-inverted_&]:bg-[#1A1918]/90"
+        style={{ fontFamily: "'Plus Jakarta Sans', system-ui, sans-serif" }}
+        role="dialog"
+        aria-label="Folio Tutorial"
+        data-testid="tutorial-modal"
+      >
+        <div className={`w-[372px] h-[222px] px-2.5 py-2 flex flex-col justify-between ${modalShellClass}`}>
+          {/* Header */}
+          <div className="flex items-center justify-between pb-1 border-b border-current">
+            <span className="text-[14px] font-bold truncate pr-2" data-testid="tutorial-title">
+              {card.title}
+            </span>
+            <span className="text-[11px] font-bold font-mono-tabular shrink-0" data-testid="tutorial-step-counter">
+              {stepIdx + 1} / {total}
+            </span>
+          </div>
+
+          {/* Left 1-Bit Art + Right Copy */}
+          <div className="flex items-start gap-2.5 pt-1">
+            <TutorialArt id={card.id} />
+            <p className="text-[11.5px] leading-[1.38] font-medium flex-1 min-w-0">
+              {card.body}
+            </p>
+          </div>
+
+          {/* Control Highlight Strip */}
+          <div className="px-2 py-0.5 rounded-[3px] border border-current text-center text-[11px] font-bold font-mono-tabular truncate">
+            {card.controlNote}
+          </div>
+
+          {/* Step Dots + Action Footer */}
+          <div className="flex items-center justify-between pt-1 border-t border-current gap-2">
+            <div className="flex items-center gap-1.5">
+              {isFirst ? (
+                <button
+                  type="button"
+                  onClick={onCompleteTutorial}
+                  className={`px-2 py-0.5 rounded-[3px] border border-current text-[11px] font-semibold ${hoverInvertBtnClass} cursor-pointer`}
+                >
+                  Skip
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleBack}
+                  className={`px-2 py-0.5 rounded-[3px] border border-current text-[11px] font-semibold ${hoverInvertBtnClass} cursor-pointer`}
+                >
+                  Back
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5" aria-label="Tutorial progress">
+              {TUTORIAL_STEPS.map((s, i) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  onClick={() => onSelectIndex(i)}
+                  aria-label={`Go to step ${i + 1}: ${s.title}`}
+                  className={`w-[7px] h-[7px] rounded-full border border-current cursor-pointer ${
+                    i === stepIdx ? 'bg-current' : 'bg-transparent'
+                  }`}
+                />
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={handleNext}
+              className={`px-2.5 py-0.5 rounded-[3px] text-[11px] font-bold ${solidBtnClass} cursor-pointer whitespace-nowrap`}
+              data-testid="tutorial-next-btn"
+            >
+              {isLast ? 'Start Reading' : 'Next'}
+            </button>
+          </div>
+        </div>
       </div>
     );
   }

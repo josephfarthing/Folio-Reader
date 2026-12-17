@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Folio — Playdate E-Reader</title>
+    <meta
+      name="description"
+      content="Folio is a native EPUB e-reader for Panic Playdate, with an optional in-browser converter for TXT, Markdown, HTML, and custom Folio formats."
+    />
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="container header-inner">
+        <a href="#top" class="brand-wordmark">Folio</a>
+
+        <nav class="site-nav" aria-label="Primary navigation">
+          <a href="#download">Download</a>
+          <a href="#converter">Converter</a>
+          <a href="#install">Install</a>
+        </nav>
+
+        <a
+          href="./downloads/Folio.pdx.zip"
+          download="Folio.pdx.zip"
+          class="header-cta"
+        >
+          Download
+        </a>
+      </div>
+    </header>
+
+    <main id="top">
+      <!-- 1. Hero & App Download -->
+      <section id="download" class="hero-section">
+        <div class="container">
+          <div class="hero-grid">
+            <div class="hero-copy">
+              <p class="meta-line">Panic Playdate · Playdate OS 2.0+</p>
+
+              <h1 class="hero-title">An e-reader for Playdate.</h1>
+
+              <p class="hero-lead">
+                Drop DRM-free EPUB books straight onto your Playdate and read natively on
+                its 1-bit screen. Turn pages with the crank or D-pad, switch between five
+                built-in fonts, and pick up right where you left off.
+              </p>
+
+              <div class="hero-actions">
+                <a
+                  href="./downloads/Folio.pdx.zip"
+                  download="Folio.pdx.zip"
+                  class="btn-primary"
+                  id="hero-download-btn"
+                >
+                  Download Folio.pdx.zip
+                </a>
+                <a href="#converter" class="btn-secondary">Book Converter</a>
+              </div>
+            </div>
+
+            <!-- Real 400x240 Playdate Recording -->
+            <figure class="hero-screenshot-frame">
+              <video
+                id="hero-demo-video"
+                class="hero-screenshot"
+                src="./images/folio-demo.mp4"
+                poster="./images/folio-library.png"
+                width="400"
+                height="240"
+                autoplay
+                loop
+                muted
+                playsinline
+                aria-label="Folio running on Playdate: browsing shelves, reading Frankenstein, bookmarks, chapters, crank scrolling, and dark mode"
+              ></video>
+            </figure>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. Book Converter -->
+      <section id="converter" class="section">
+        <div class="container">
+          <div class="section-header">
+            <h2 class="section-title">Book Converter</h2>
+            <p class="section-desc">
+              Folio reads EPUB files directly on Playdate. Use this optional tool to pack
+              TXT, Markdown, HTML, or EPUB books into Folio’s custom formats for instant
+              opening or desktop fonts — nothing is uploaded.
+            </p>
+          </div>
+
+          <div class="converter-grid">
+            <!-- Left column: Controls -->
+            <div class="converter-panel">
+              <div
+                id="dropzone"
+                class="dropzone"
+                role="region"
+                aria-label="Book file upload area"
+              >
+                <p class="dropzone-title" id="dropzone-title">Drop a book here</p>
+                <p class="dropzone-sub" id="dropzone-sub">.epub, .txt, .md, or .html</p>
+                <div class="dropzone-actions">
+                  <button type="button" id="choose-file-btn" class="btn-secondary">
+                    Choose File
+                  </button>
+                  <input
+                    id="book-file-input"
+                    type="file"
+                    accept=".epub,.txt,.md,.html,.htm,.pdb"
+                    hidden
+                  />
+                  <button type="button" id="load-sample-btn" class="btn-subtle">
+                    Load Sample
+                  </button>
+                </div>
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="book-title-input">
+                  <span>File name</span>
+                  <span class="field-hint" id="source-format-label">Sample</span>
+                </label>
+                <input
+                  id="book-title-input"
+                  type="text"
+                  class="text-input"
+                  value="Field Notes on Pocket Reading"
+                  autocomplete="off"
+                />
+              </div>
+
+              <div class="field-group">
+                <span class="field-label">Format</span>
+                <div class="segmented-control" role="group" aria-label="Output format">
+                  <button
+                    type="button"
+                    id="fmt-pdb-btn"
+                    class="segment-btn"
+                    aria-pressed="true"
+                  >
+                    Folio Book (.pdb)
+                  </button>
+                  <button
+                    type="button"
+                    id="fmt-xtc-btn"
+                    class="segment-btn"
+                    aria-pressed="false"
+                  >
+                    1-Bit Pages (.xtc)
+                  </button>
+                </div>
+                <p id="format-caption" class="format-caption">
+                  Folio’s pre-indexed text format — opens instantly while letting you change
+                  fonts and sizes on Playdate.
+                </p>
+              </div>
+
+              <!-- Reflowable .pdb options -->
+              <div id="pdb-options" class="options-stack">
+                <label class="checkbox-row">
+                  <input id="opt-soft-hyphens" type="checkbox" checked />
+                  <span>Add soft hyphens</span>
+                </label>
+                <label class="checkbox-row">
+                  <input id="opt-collapse-lines" type="checkbox" checked />
+                  <span>Unwrap hard line breaks</span>
+                </label>
+              </div>
+
+              <!-- 1-Bit Bitmap .xtc (XTC2) options -->
+              <div id="xtc-options" class="options-stack hidden">
+                <div class="two-col-fields">
+                  <div>
+                    <label class="field-label" for="xtc-font-select">Typeface</label>
+                    <select id="xtc-font-select" class="select-input">
+                      <option value="serif-bold" selected>Literata Bold</option>
+                      <option value="serif-regular">Editorial Serif</option>
+                      <option value="slab-serif">Slab Serif</option>
+                      <option value="clean-sans">Clean Sans</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="field-label" for="xtc-size-range">
+                      <span>Size</span>
+                      <span class="tabular field-hint" id="xtc-size-value">20 px</span>
+                    </label>
+                    <input
+                      id="xtc-size-range"
+                      type="range"
+                      min="16"
+                      max="32"
+                      step="1"
+                      value="20"
+                      class="range-input"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <span class="field-label">Spacing</span>
+                  <div class="segmented-control three-col" role="group" aria-label="Line spacing">
+                    <button type="button" class="segment-btn spacing-btn" data-spacing="tight" aria-pressed="false">
+                      Tight
+                    </button>
+                    <button type="button" class="segment-btn spacing-btn" data-spacing="normal" aria-pressed="true">
+                      Normal
+                    </button>
+                    <button type="button" class="segment-btn spacing-btn" data-spacing="airy" aria-pressed="false">
+                      Airy
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label class="field-label" for="xtc-threshold-range">
+                    <span>Ink weight</span>
+                    <span class="tabular field-hint" id="xtc-threshold-value">148</span>
+                  </label>
+                  <input
+                    id="xtc-threshold-range"
+                    type="range"
+                    min="110"
+                    max="190"
+                    step="2"
+                    value="148"
+                    class="range-input"
+                  />
+                </div>
+              </div>
+
+              <div class="summary-bar" aria-live="polite">
+                <div>
+                  <span class="summary-stat-label">Chapters</span>
+                  <span class="summary-stat-value tabular" id="stat-chapters">3</span>
+                </div>
+                <div>
+                  <span class="summary-stat-label">Words</span>
+                  <span class="summary-stat-value tabular" id="stat-words">297</span>
+                </div>
+                <div>
+                  <span class="summary-stat-label" id="stat-size-label">Size</span>
+                  <span class="summary-stat-value tabular" id="stat-size">2.0 KB</span>
+                </div>
+              </div>
+
+              <div class="convert-footer">
+                <button type="button" id="download-converted-btn" class="btn-primary">
+                  Download .pdb
+                </button>
+                <p id="converter-status" class="status-message" role="status" aria-live="polite">
+                  Ready.
+                </p>
+              </div>
+            </div>
+
+            <!-- Right column: Authentic 400x240 Playdate 1-bit Screen Preview -->
+            <div class="preview-column">
+              <div class="playdate-frame">
+                <div class="playdate-bezel">
+                  <canvas
+                    id="playdate-preview"
+                    class="playdate-canvas"
+                    width="400"
+                    height="240"
+                    aria-label="Live 400 by 240 Playdate 1-bit screen preview"
+                    data-testid="playdate-preview-canvas"
+                  ></canvas>
+                </div>
+                <div class="playdate-deck">
+                  <span class="deck-label">400×240 · 1-BIT</span>
+                  <span class="deck-label tabular" id="preview-format-tag">PDB</span>
+                </div>
+              </div>
+
+              <div class="preview-controls">
+                <div class="pager-group">
+                  <button type="button" id="prev-page-btn" class="btn-subtle">
+                    Prev
+                  </button>
+                  <span class="page-counter tabular" id="page-counter">1 / 8</span>
+                  <button type="button" id="next-page-btn" class="btn-subtle">
+                    Next
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  id="invert-lcd-btn"
+                  class="btn-subtle"
+                  aria-pressed="false"
+                >
+                  Invert
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. Install, Formats & Controls -->
+      <section id="install" class="section">
+        <div class="container">
+          <div class="section-header">
+            <h2 class="section-title">Install on Playdate</h2>
+          </div>
+
+          <div class="sideload-grid">
+            <ol class="steps-list">
+              <li class="step-row">
+                <h3 class="step-heading">1. Download</h3>
+                <p class="step-body">
+                  Download <span class="tabular">Folio.pdx.zip</span> at the top of this page.
+                </p>
+              </li>
+              <li class="step-row">
+                <h3 class="step-heading">2. Sideload</h3>
+                <p class="step-body">
+                  Upload it at <strong>play.date/account</strong> (Sideload), then install
+                  and open Folio once on your Playdate.
+                </p>
+              </li>
+              <li class="step-row">
+                <h3 class="step-heading">3. Add books</h3>
+                <p class="step-body">
+                  Connect via USB, enable <strong>Settings → System → Reboot to Data Disk</strong>,
+                  and drop books into Folio’s <span class="tabular">books/</span> folder.
+                </p>
+              </li>
+            </ol>
+
+            <aside class="disk-card" aria-label="Playdate Data Disk folder layout">
+              <h3 class="disk-card-title">Data Disk layout</h3>
+              <pre class="folder-tree">PLAYDATE/
+└── Data/
+    └── user.&lt;id&gt;.folio/
+        ├── books/
+        │   ├── Novel.epub
+        │   ├── Essays.pdb
+        │   └── Illustrated.xtc
+        ├── cache/
+        └── folio_state.json</pre>
+            </aside>
+          </div>
+
+          <div class="reference-grid">
+            <div class="reference-block">
+              <h3 class="reference-title">Formats</h3>
+              <dl class="reference-list">
+                <div class="reference-row">
+                  <dt class="tabular">.epub</dt>
+                  <dd>Standard DRM-free e-books — copy straight onto Playdate and read natively.</dd>
+                </div>
+                <div class="reference-row">
+                  <dt class="tabular">.txt</dt>
+                  <dd>Plain UTF-8 text files, read directly without conversion.</dd>
+                </div>
+                <div class="reference-row">
+                  <dt class="tabular">.pdb</dt>
+                  <dd>Folio’s custom text format (Playdate Book). Pre-indexed with chapters and soft hyphens so large books open instantly using device fonts.</dd>
+                </div>
+                <div class="reference-row">
+                  <dt class="tabular">.xtc</dt>
+                  <dd>Folio’s custom 1-bit bitmap format. Pre-rendered 400×224 page images made by the converter when you want desktop fonts or fixed layouts.</dd>
+                </div>
+              </dl>
+            </div>
+
+            <div class="reference-block">
+              <h3 class="reference-title">Controls</h3>
+              <dl class="reference-list">
+                <div class="reference-row">
+                  <dt>Crank / D-Pad</dt>
+                  <dd>Turn pages</dd>
+                </div>
+                <div class="reference-row">
+                  <dt>A</dt>
+                  <dd>Chapters and bookmarks</dd>
+                </div>
+                <div class="reference-row">
+                  <dt>Hold B</dt>
+                  <dd>Toggle bookmark</dd>
+                </div>
+                <div class="reference-row">
+                  <dt>Menu</dt>
+                  <dd>Font, size, and display</dd>
+                </div>
+              </dl>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <a href="#top" class="brand-wordmark">Folio</a>
+        <div class="footer-links">
+          <a href="#download">Download</a>
+          <a href="#converter">Converter</a>
+          <a href="#install">Install</a>
+        </div>
+        <p class="footer-copy">For Panic Playdate</p>
+      </div>
+    </footer>
+
+    <script src="./converter.js"></script>
+    <script src="./app.js"></script>
+  </body>
+</html>

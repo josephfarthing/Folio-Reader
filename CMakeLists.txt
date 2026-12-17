@@ -21,6 +21,9 @@ endif()
 
 set(CMAKE_CONFIGURATION_TYPES "Debug;Release")
 set(CMAKE_XCODE_GENERATE_SCHEME TRUE)
+if (NOT CMAKE_BUILD_TYPE AND NOT XCODE AND NOT MSVC)
+    set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type" FORCE)
+endif()
 
 set(PLAYDATE_GAME_NAME Folio)
 set(PLAYDATE_GAME_DEVICE Folio_DEVICE)
@@ -35,7 +38,12 @@ set(C_SOURCES
 
 if (TOOLCHAIN STREQUAL "armgcc")
     add_executable(${PLAYDATE_GAME_DEVICE} ${SDK}/C_API/buildsupport/setup.c ${C_SOURCES})
+    target_compile_options(${PLAYDATE_GAME_DEVICE} PRIVATE
+        -O2
+        -fno-strict-aliasing
+    )
     target_compile_definitions(${PLAYDATE_GAME_DEVICE} PRIVATE
+        NDEBUG=1
         MINIZ_NO_STDIO=1
         MINIZ_NO_TIME=1
         MINIZ_NO_ARCHIVE_WRITING_APIS=1

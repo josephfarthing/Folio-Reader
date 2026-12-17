@@ -10,6 +10,7 @@ const STORAGE_KEY = 'folio_playdate_state_v1';
 
 export const DEFAULT_PERSISTED_STATE: PersistedState = {
   fontScaleV3: true,
+  tutorialSeen: false,
   darkMode: false,
   fontFamilyId: DEFAULT_FONT_FAMILY_ID, // Literata Bold
   fontSizeId: DEFAULT_FONT_SIZE_ID, // Large (33px)
@@ -47,6 +48,7 @@ export function loadPersistedState(): PersistedState {
       ...DEFAULT_PERSISTED_STATE,
       ...parsed,
       fontScaleV3: true,
+      tutorialSeen: Boolean(parsed.tutorialSeen),
       fontFamilyId: validFamily,
       fontSizeId: validSize,
       hudLarge: Boolean(parsed.hudLarge),

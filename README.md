@@ -4,7 +4,7 @@
 
 ## Highlights
 
-- **Hardware-Calibrated Typography**: 1-bit pixel fonts tuned for Playdate's 2.7" (173 PPI) reflective Sharp Memory LCD — 20 px UI text, an optional **Large HUD** mode, and a **27–42 px** reading scale defaulting to **Literata Large (33 px)**.
+- **Hardware-Calibrated Typography**: 1-bit pixel fonts tuned for Playdate's 2.7" (173 PPI) reflective Sharp Memory LCD — 20 px UI text, an optional **Large HUD** mode, and 5 reading families (**Literata Bold**, **Literata**, **Bitter**, **Merriweather**, **Atkinson**) from **24–46 px**.
 - **Zero-SPI Battery Governor**: Runs at 50 Hz during brief micro-animations and input, 30 Hz in Library/modals, and eases down to 10 Hz → **4 Hz** with zero idle display writes while reading.
 - **3-Buffer O(1) Page Cache**: Pre-renders `prev` / `curr` / `next` bitmaps for instant button page turns and gapless crank scrolling.
 - **Clean Format Support**: Reflowable `.pdb` & `.txt`, on-device `.epub` indexing via the native C extension (`c_src/epub_bridge.c`), and Zlib-compressed 1-bit `.xtc` (XTC2) books.
@@ -21,20 +21,22 @@ pdc source Folio.pdx
 ### Option B — Full Lua + C build (adds on-device `.epub` & Zlib `.xtc2`)
 
 1. Download single-file `miniz.c` and `miniz.h` from [richgel999/miniz](https://github.com/richgel999/miniz) and place them in `c_src/`.
-2. Ensure `PLAYDATE_SDK_PATH` is set.
-3. Build for the Playdate Simulator:
+2. Ensure `PLAYDATE_SDK_PATH` is set and the GNU ARM toolchain (`arm-none-eabi-gcc`) is installed.
+3. Build for Playdate Hardware (ARM Cortex-M7 — **required** to produce `pdex.bin` for the physical device):
+
+```bash
+cmake -B build-device -DCMAKE_TOOLCHAIN_FILE="$PLAYDATE_SDK_PATH/C_API/buildsupport/arm.cmake"
+cmake --build build-device
+```
+
+4. *(Optional)* Build for the Playdate Simulator (`pdex.dylib` / `.so` / `.dll` only — does not run C code on hardware):
 
 ```bash
 cmake -B build-sim
 cmake --build build-sim
 ```
 
-4. Build for Playdate Hardware (ARM Cortex-M7):
-
-```bash
-cmake -B build-device -DCMAKE_TOOLCHAIN_FILE="$PLAYDATE_SDK_PATH/C_API/buildsupport/arm.cmake"
-cmake --build build-device
-```
+5. Confirm `Folio.pdx` contains **`pdex.bin`** (`ls Folio.pdx`) before sideloading onto your Playdate. On case-sensitive filesystems (Linux / case-sensitive macOS), make sure `Source` symlinks to `source` (`ln -s source Source`) so `playdate_game.cmake` packages `pdex.elf` alongside `main.lua`.
 
 ## Adding Books to Playdate
 

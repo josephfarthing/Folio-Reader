@@ -87,6 +87,7 @@ export interface FolioSettings {
 
 export interface PersistedState extends FolioSettings {
   fontScaleV3?: boolean;
+  tutorialSeen?: boolean;
   books: Record<string, BookProgressState>;
   lastBookKey: string | null;
   folders: string[];

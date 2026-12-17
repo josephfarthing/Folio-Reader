@@ -65,6 +65,8 @@ local MODAL_NAV <const>      = 1
 local MODAL_FOLDER <const>   = 2
 local MODAL_SETTINGS <const> = 3
 local MODAL_ALERT <const>    = 4
+local MODAL_TUTORIAL <const> = 5
+local TUTORIAL_STEP_COUNT <const> = 6
 
 -- Precomputed black-pixel runs for pure-Lua uncompressed XTC1 fallback
 local BYTE_BLACK_RUNS <const> = {}
@@ -207,6 +209,7 @@ local state = {
     charsPerMin = 1350, -- Adaptive EMA reading pace for reflowable books
     pagesPerMin = 1.4,  -- Adaptive EMA reading pace for XTC2 books
     lastBookPath = nil,
+    tutorialSeen = false,
     folders = { "Favourites", "To Read" },
     folderMap = {},
     books = {}
@@ -251,9 +254,9 @@ local pageBuffers = {
 local scrollY = 0
 local pageLUT = { 1 }
 local currentPageIdx = 1
-local currPageMeta = { startByte = 1, endByte = 1, snippet = "" }
-local nextPageMeta = { startByte = 1, endByte = 1, snippet = "" }
-local prevPageMeta = { startByte = 1, endByte = 1, snippet = "" }
+local currPageMeta = { startByte = 1, endByte = 1, snippet = "", contentEndY = CONTENT_H, stitchH = CONTENT_H }
+local nextPageMeta = { startByte = 1, endByte = 1, snippet = "", contentEndY = CONTENT_H, stitchH = CONTENT_H }
+local prevPageMeta = { startByte = 1, endByte = 1, snippet = "", contentEndY = CONTENT_H, stitchH = CONTENT_H }
 
 -- Adaptive reading-speed session tracking
 local pageEnteredMs = 0
@@ -280,6 +283,7 @@ local folderSelectedRow = 1
 local folderScrollTop = 1
 local settingsSelectedRow = 1
 local settingsScrollTop = 1
+local tutorialStep = 1
 
 local indexingBook = nil
 local indexProgress = { curr = 0, total = 1 }
@@ -479,6 +483,7 @@ local function loadState()
         if loaded.charsPerMin then state.charsPerMin = loaded.charsPerMin end
         if loaded.pagesPerMin then state.pagesPerMin = loaded.pagesPerMin end
         state.lastBookPath = loaded.lastBookPath
+        if loaded.tutorialSeen ~= nil then state.tutorialSeen = loaded.tutorialSeen end
         state.folders = loaded.folders or { "Favourites", "To Read" }
         state.folderMap = loaded.folderMap or {}
         state.books = loaded.books or {}
@@ -842,6 +847,24 @@ local function renderXtcPagePureLua(pageNum, targetImage)
     gfx.popContext()
 end
 
+local function isStartOfParagraph(startByte)
+    if not bookFile or startByte <= 1 then return true end
+    local lookback = min(8, startByte - 1)
+    bookFile:seek(textStartOffset + (startByte - 1) - lookback)
+    local prev = bookFile:read(lookback)
+    if not prev then return false end
+    -- Walk backward past spaces/tabs; only a true paragraph start if preceded by a newline
+    for i = #prev, 1, -1 do
+        local b = byte(prev, i)
+        if b == 10 or b == 13 then
+            return true
+        elseif b ~= 32 and b ~= 9 then
+            return false
+        end
+    end
+    return (startByte - 1) <= lookback
+end
+
 local function renderPageToBuffer(startByte, targetImage)
     if isXTC then
         local pageNum = max(1, min(bookLength, floor(startByte)))
@@ -865,9 +888,11 @@ local function renderPageToBuffer(startByte, targetImage)
 
         local chap = getChapterTitleAtByte(pageNum)
         return {
-            startByte = pageNum,
-            endByte   = pageNum,
-            snippet   = chap and (chap .. " (p." .. pageNum .. ")") or ("Page " .. pageNum)
+            startByte   = pageNum,
+            endByte     = pageNum,
+            snippet     = chap and (chap .. " (p." .. pageNum .. ")") or ("Page " .. pageNum),
+            contentEndY = CONTENT_H,
+            stitchH     = CONTENT_H
         }
     end
 
@@ -876,12 +901,13 @@ local function renderPageToBuffer(startByte, targetImage)
     gfx.setFont(readerFont)
     gfx.setColor(gfx.kColorBlack)
 
-    local meta = { startByte = startByte, endByte = startByte, snippet = "" }
+    local meta = { startByte = startByte, endByte = startByte, snippet = "", contentEndY = CONTENT_H, stitchH = CONTENT_H }
     if not bookFile or startByte > bookLength then
         gfx.popContext()
         return meta
     end
 
+    local isNewParagraph = isStartOfParagraph(startByte)
     local rawChunk = readSafeChunk(startByte, 3600)
     local maxH = getReflowMaxH()
 
@@ -890,7 +916,6 @@ local function renderPageToBuffer(startByte, targetImage)
     local spaceW = readerFont:getTextWidth(" ")
     local bytePos = 1
     local chunkLen = #rawChunk
-    local isNewParagraph = true
 
     while bytePos <= chunkLen and (cursorY + lineHeight <= maxH) do
         local nlStart, nlEnd = find(rawChunk, "^\r?\n", bytePos)
@@ -899,7 +924,7 @@ local function renderPageToBuffer(startByte, targetImage)
             if cursorX > config.marginX then
                 cursorY = cursorY + lineHeight
                 cursorX = config.marginX
-            else
+            elseif cursorY > config.marginY then
                 cursorY = cursorY + floor(lineHeight * 0.35)
             end
             isNewParagraph = true
@@ -911,7 +936,9 @@ local function renderPageToBuffer(startByte, targetImage)
             if not wStart then break end
 
             if isNewParagraph then
-                cursorX = config.marginX + config.paraIndent
+                if sub(rawWord, 1, 1) ~= "*" then
+                    cursorX = config.marginX + config.paraIndent
+                end
                 isNewParagraph = false
             end
 
@@ -958,6 +985,16 @@ local function renderPageToBuffer(startByte, targetImage)
         end
     end
 
+    local contentEndY = (cursorX > config.marginX) and (cursorY + lineHeight) or cursorY
+    if contentEndY <= config.marginY then
+        contentEndY = config.marginY + lineHeight
+    elseif cursorX == config.marginX and bytePos <= chunkLen and find(rawChunk, "^\r?\n", bytePos) then
+        -- Preserve paragraph break spacing when a blank line sits right on the page cut
+        contentEndY = contentEndY + floor(lineHeight * 0.35)
+    end
+    contentEndY = min(CONTENT_H, contentEndY)
+    meta.contentEndY = contentEndY
+    meta.stitchH = max(lineHeight, contentEndY - config.marginY)
     meta.endByte = min(bookLength, startByte + max(1, bytePos - 2))
 
     if state.guideDots then
@@ -1047,10 +1084,11 @@ local function nextPage(keepScrollRemainder)
     pageBuffers.curr = pageBuffers.next
     pageBuffers.next = oldPrev
 
+    local stepH = currPageMeta.stitchH or CONTENT_H
     prevPageMeta = currPageMeta
     currPageMeta = nextPageMeta
 
-    scrollY = keepScrollRemainder and (scrollY + CONTENT_H) or 0
+    scrollY = keepScrollRemainder and (scrollY + stepH) or 0
     snapTween(anim.bookmarkH, isByteBookmarked(currPageMeta.startByte, currPageMeta.endByte) and 24 or 0)
     pendingPreRender = "next"
 
@@ -1092,10 +1130,11 @@ local function prevPage(keepScrollRemainder)
     pageBuffers.curr = pageBuffers.prev
     pageBuffers.prev = oldNext
 
+    local stepH = prevPageMeta.stitchH or CONTENT_H
     nextPageMeta = currPageMeta
     currPageMeta = prevPageMeta
 
-    scrollY = keepScrollRemainder and (scrollY - CONTENT_H) or 0
+    scrollY = keepScrollRemainder and (scrollY - stepH) or 0
     snapTween(anim.bookmarkH, isByteBookmarked(currPageMeta.startByte, currPageMeta.endByte) and 24 or 0)
     pendingPreRender = "prev"
 
@@ -1384,7 +1423,11 @@ end
 local function openBook(book)
     wakeDisplay()
     if lower(sub(book.path, -5)) == ".epub" then
-        local cachePath = "cache/" .. book.title .. ".pdb"
+        if not pd.file.isdir("cache") then pd.file.mkdir("cache") end
+        local safeName = book.title:gsub("[^%w%-%_%. ]", "_")
+        if #safeName > 48 then safeName = sub(safeName, 1, 48) end
+        if #safeName == 0 then safeName = "epub_book" end
+        local cachePath = "cache/" .. safeName .. ".pdb"
         if pd.file.exists(cachePath) then
             openBookStream(book, cachePath)
             return
@@ -1501,6 +1544,195 @@ local function drawAlertModal(now)
     gfx.drawTextInRect(alertMessage, 38, 90 + my, 324, 62, nil, nil, kTextAlignment.center)
     setUiMetaFont()
     gfx.drawTextAligned("Press [A] or [B] to dismiss", SCREEN_W / 2, 164 + my, kTextAlignment.center)
+    setUiFont()
+end
+
+local TUTORIAL_CARDS <const> = {
+    {
+        title = "Welcome to Folio",
+        body  = "Read DRM-free EPUB and TXT books natively on Playdate's 1-bit screen. Static pages step down to 4Hz idle for multi-day battery life.",
+        note  = "Native EPUB · 4Hz Idle",
+    },
+    {
+        title = "Turning Pages",
+        body  = "Press [A] or [Down] for the next page, and [B] or [Up] to go back. Rotate the Crank for smooth, gapless scrolling between pages.",
+        note  = "[A]/[Down] Next · Crank Scroll",
+    },
+    {
+        title = "Bookmarks & Skim",
+        body  = "Hold [B] for half a second to drop or remove a bookmark ribbon. Tap [Left] for Chapters & Bookmarks, or hold [Left] + Crank to Fast Skim.",
+        note  = "Hold [B] Mark · Hold [Left]+Crank",
+    },
+    {
+        title = "Library & Shelves",
+        body  = "Press [L/R] in the Library to switch between Reading, All Books, and custom folders. Hold [A] on a title to file it, or pick + Folder.",
+        note  = "[L/R] Tabs · Hold [A] Shelf",
+    },
+    {
+        title = "Fonts & Display",
+        body  = "Press Menu and choose Typography for 5 built-in fonts (24-46 px), margins, line spacing, hyphenation, Large HUD, and Dark Mode.",
+        note  = "Menu -> Typography",
+    },
+    {
+        title = "Adding Your Books",
+        body  = "Connect via USB, reboot to Data Disk (Settings -> System), and copy DRM-free .epub, .txt, .pdb, or .xtc files into Data/<folio>/books/.",
+        note  = "Data/<folio>/books/",
+    },
+}
+
+local function finishTutorial()
+    state.tutorialSeen = true
+    flushStateToDisk()
+    closeModal()
+end
+
+local function drawTutorialArt(stepIdx, x, y, w, h)
+    gfx.setColor(gfx.kColorWhite)
+    gfx.fillRoundRect(x, y, w, h, 4)
+    gfx.setColor(gfx.kColorBlack)
+    gfx.setLineWidth(1)
+    gfx.drawRoundRect(x, y, w, h, 4)
+
+    if stepIdx == 1 then
+        -- Open editorial book + 4Hz idle tag
+        local bx, by = x + 10, y + 18
+        gfx.setLineWidth(2)
+        gfx.drawRoundRect(bx, by, 62, 44, 3)
+        gfx.drawLine(bx + 31, by, bx + 31, by + 44)
+        gfx.setLineWidth(1)
+        for row = 0, 3 do
+            local ly = by + 9 + row * 8
+            gfx.drawLine(bx + 6, ly, bx + 25, ly)
+            gfx.drawLine(bx + 37, ly, bx + 56, ly)
+        end
+        gfx.fillRect(bx + 47, by - 4, 7, 13)
+        setUiMetaFont()
+        gfx.drawTextAligned("4Hz", x + w / 2, y + 67, kTextAlignment.center)
+    elseif stepIdx == 2 then
+        -- [A] button + Crank dial with scroll arrows
+        gfx.setLineWidth(2)
+        gfx.drawCircleAtPoint(x + 25, y + 34, 13)
+        setUiFont()
+        gfx.drawTextAligned("*A*", x + 25, y + 24, kTextAlignment.center)
+        -- Crank wheel + handle
+        gfx.drawCircleAtPoint(x + 58, y + 34, 11)
+        gfx.fillCircleAtPoint(x + 58, y + 34, 3)
+        gfx.drawLine(x + 58, y + 34, x + 70, y + 22)
+        gfx.fillRoundRect(x + 67, y + 17, 7, 10, 2)
+        -- Up/Down scroll ticks underneath
+        gfx.setLineWidth(1)
+        gfx.drawLine(x + 22, y + 64, x + 60, y + 64)
+        gfx.fillTriangle(x + 18, y + 64, x + 25, y + 59, x + 25, y + 69)
+        gfx.fillTriangle(x + 64, y + 64, x + 57, y + 59, x + 57, y + 69)
+        setUiMetaFont()
+        gfx.drawTextAligned("SCROLL", x + w / 2, y + 70, kTextAlignment.center)
+    elseif stepIdx == 3 then
+        -- Bookmarked page + Fast Skim bar
+        gfx.setLineWidth(2)
+        gfx.drawRoundRect(x + 16, y + 10, 50, 44, 3)
+        gfx.fillRect(x + 48, y + 10, 10, 22)
+        gfx.setColor(gfx.kColorWhite)
+        gfx.fillTriangle(x + 48, y + 32, x + 58, y + 32, x + 53, y + 26)
+        gfx.setColor(gfx.kColorBlack)
+        gfx.setLineWidth(1)
+        gfx.drawLine(x + 22, y + 22, x + 43, y + 22)
+        gfx.drawLine(x + 22, y + 30, x + 43, y + 30)
+        gfx.drawLine(x + 22, y + 38, x + 56, y + 38)
+        -- Skim bar below
+        gfx.drawRoundRect(x + 10, y + 62, 62, 10, 3)
+        gfx.fillRoundRect(x + 12, y + 64, 38, 6, 2)
+        setUiMetaFont()
+        gfx.drawTextAligned("SKIM", x + w / 2, y + 72, kTextAlignment.center)
+    elseif stepIdx == 4 then
+        -- Shelf tabs + highlighted book row
+        gfx.fillRoundRect(x + 8, y + 10, 26, 13, 3)
+        gfx.drawRoundRect(x + 38, y + 10, 36, 13, 3)
+        gfx.drawLine(x + 6, y + 28, x + w - 6, y + 28)
+        gfx.fillRoundRect(x + 8, y + 33, 66, 15, 3)
+        gfx.setColor(gfx.kColorWhite)
+        gfx.drawLine(x + 13, y + 40, x + 54, y + 40)
+        gfx.setColor(gfx.kColorBlack)
+        gfx.drawLine(x + 13, y + 57, x + 64, y + 57)
+        gfx.fillRect(x + 13, y + 61, 34, 3)
+        gfx.drawLine(x + 13, y + 73, x + 58, y + 73)
+    elseif stepIdx == 5 then
+        -- Split Light / Inverted Dark typography tile ("Aa")
+        gfx.fillRect(x + w / 2, y + 2, w / 2 - 2, h - 4)
+        setUiFont()
+        gfx.drawTextAligned("*A*", x + 22, y + 24, kTextAlignment.center)
+        gfx.setImageDrawMode(gfx.kDrawModeFillWhite)
+        gfx.drawTextAligned("*a*", x + 60, y + 24, kTextAlignment.center)
+        gfx.setImageDrawMode(gfx.kDrawModeCopy)
+        gfx.drawLine(x + 10, y + 56, x + 34, y + 56)
+        gfx.drawLine(x + 10, y + 64, x + 30, y + 64)
+        gfx.setColor(gfx.kColorWhite)
+        gfx.drawLine(x + 48, y + 56, x + 72, y + 56)
+        gfx.drawLine(x + 48, y + 64, x + 68, y + 64)
+        gfx.setColor(gfx.kColorBlack)
+    else
+        -- USB plug -> books/ folder
+        gfx.setLineWidth(2)
+        gfx.drawRoundRect(x + 12, y + 24, 58, 40, 3)
+        gfx.drawRoundRect(x + 12, y + 17, 26, 9, 2)
+        gfx.setColor(gfx.kColorWhite)
+        gfx.fillRect(x + 14, y + 24, 22, 4)
+        gfx.setColor(gfx.kColorBlack)
+        gfx.setLineWidth(1)
+        setUiMetaFont()
+        gfx.drawTextAligned(".epub", x + w / 2, y + 36, kTextAlignment.center)
+        gfx.drawTextAligned("books/", x + w / 2, y + 67, kTextAlignment.center)
+    end
+    gfx.setLineWidth(1)
+    setUiFont()
+end
+
+local function drawTutorialModal(now)
+    local my = floor(evalTween(anim.modalY, now))
+    local stepIdx = max(1, min(TUTORIAL_STEP_COUNT, tutorialStep))
+    local card = TUTORIAL_CARDS[stepIdx]
+
+    drawCard(14, 8 + my, 372, 224)
+
+    -- Header row: bold title + right-aligned step counter
+    setUiFont()
+    gfx.drawText("*" .. card.title .. "*", 24, 14 + my)
+    setUiMetaFont()
+    gfx.drawTextAligned(stepIdx .. " / " .. TUTORIAL_STEP_COUNT, 374, 16 + my, kTextAlignment.right)
+    gfx.drawLine(24, 37 + my, 376, 37 + my)
+
+    -- Left 1-bit illustration + right body copy
+    drawTutorialArt(stepIdx, 24, 45 + my, 82, 88)
+    setUiMetaFont()
+    gfx.drawTextInRect(card.body, 116, 45 + my, 258, 94, 1, nil, kTextAlignment.left)
+
+    -- Control highlight bar
+    gfx.drawRoundRect(24, 144 + my, 352, 22, 3)
+    gfx.drawTextAligned(card.note, SCREEN_W / 2, 147 + my, kTextAlignment.center)
+
+    -- 6 step indicator dots
+    local dotSpacing = 14
+    local dotsStartX = SCREEN_W / 2 - ((TUTORIAL_STEP_COUNT - 1) * dotSpacing) / 2
+    local dotsY = 179 + my
+    for i = 1, TUTORIAL_STEP_COUNT do
+        local cx = dotsStartX + (i - 1) * dotSpacing
+        if i == stepIdx then
+            gfx.fillCircleAtPoint(cx, dotsY, 3.5)
+        else
+            gfx.drawCircleAtPoint(cx, dotsY, 3)
+        end
+    end
+
+    -- Footer navigation hint
+    gfx.drawLine(24, 192 + my, 376, 192 + my)
+    local footerHint
+    if stepIdx == 1 then
+        footerHint = "[A/Right] Next · [B] Skip"
+    elseif stepIdx == TUTORIAL_STEP_COUNT then
+        footerHint = "[Left] Back · [A] Start Reading"
+    else
+        footerHint = "[Left] Back · [A/Right] Next · [B] Skip"
+    end
+    gfx.drawTextAligned(footerHint, SCREEN_W / 2, 198 + my, kTextAlignment.center)
     setUiFont()
 end
 
@@ -1812,6 +2044,8 @@ local function drawLibrary(now)
         drawSettingsModal(now)
     elseif activeModal == MODAL_ALERT then
         drawAlertModal(now)
+    elseif activeModal == MODAL_TUTORIAL then
+        drawTutorialModal(now)
     end
 
     drawKeyboardOverlay()
@@ -1883,14 +2117,39 @@ local function drawReader(now)
             executePendingPreRender()
         end
         gfx.clear(gfx.kColorWhite)
-        pageBuffers.curr:draw(0, scrollY)
+        local clipMarginY = isXTC and 0 or config.marginY
+        if scrollY < 0 then
+            local currEndY = currPageMeta.contentEndY or CONTENT_H
+            local currStitchH = currPageMeta.stitchH or CONTENT_H
+            local seamY = currEndY + scrollY
+            if seamY > 0 then
+                gfx.setClipRect(0, 0, SCREEN_W, min(SCREEN_H, seamY))
+                pageBuffers.curr:draw(0, scrollY)
+            end
+            local nextTop = max(0, seamY)
+            if nextTop < SCREEN_H then
+                gfx.setClipRect(0, nextTop, SCREEN_W, SCREEN_H - nextTop)
+                pageBuffers.next:draw(0, currStitchH + scrollY)
+            end
+            gfx.clearClipRect()
+        elseif scrollY > 0 then
+            local prevStitchH = prevPageMeta.stitchH or CONTENT_H
+            local seamY = clipMarginY + scrollY
+            if seamY > 0 then
+                gfx.setClipRect(0, 0, SCREEN_W, min(SCREEN_H, seamY))
+                pageBuffers.prev:draw(0, -prevStitchH + scrollY)
+            end
+            local currTop = max(0, seamY)
+            if currTop < SCREEN_H then
+                gfx.setClipRect(0, currTop, SCREEN_W, SCREEN_H - currTop)
+                pageBuffers.curr:draw(0, scrollY)
+            end
+            gfx.clearClipRect()
+        else
+            pageBuffers.curr:draw(0, 0)
+        end
         local ribbonH = floor(evalTween(anim.bookmarkH, now))
         drawBookmarkRibbon(scrollY, ribbonH)
-        if scrollY < 0 then
-            pageBuffers.next:draw(0, CONTENT_H + scrollY)
-        elseif scrollY > 0 then
-            pageBuffers.prev:draw(0, -CONTENT_H + scrollY)
-        end
         drawDynamicFooterHud()
     end
 
@@ -1928,6 +2187,8 @@ local function drawReader(now)
         drawSettingsModal(now)
     elseif activeModal == MODAL_ALERT then
         drawAlertModal(now)
+    elseif activeModal == MODAL_TUTORIAL then
+        drawTutorialModal(now)
     end
 end
 
@@ -2044,6 +2305,7 @@ function pd.update()
     end
 
     if scene == SCENE_INDEXING then
+        lastActivityMs = now
         local done, curr, total = folio_c.stepEpubIndex()
         indexProgress.curr = curr
         indexProgress.total = max(1, total)
@@ -2060,7 +2322,14 @@ function pd.update()
         if fillW > 0 then gfx.fillRoundRect(barX + 2, 146, fillW, 12, 3) end
 
         if done then
-            openBookStream(indexingBook.book, indexingBook.cachePath)
+            if pd.file.exists(indexingBook.cachePath) then
+                openBookStream(indexingBook.book, indexingBook.cachePath)
+            else
+                scene = SCENE_LIBRARY
+                alertMessage = "Could not create EPUB cache file."
+                openModal(MODAL_ALERT)
+                isDirty = true
+            end
         end
         return
     end
@@ -2087,6 +2356,14 @@ function pd.AButtonDown()
     wakeDisplay()
     if activeModal == MODAL_ALERT then
         closeModal()
+        return
+    end
+    if activeModal == MODAL_TUTORIAL then
+        if tutorialStep < TUTORIAL_STEP_COUNT then
+            tutorialStep = tutorialStep + 1
+        else
+            finishTutorial()
+        end
         return
     end
     if activeModal == MODAL_SETTINGS then
@@ -2141,6 +2418,10 @@ function pd.BButtonDown()
     if pd.keyboard.isVisible() then return end
     resetCrankAccum()
     wakeDisplay()
+    if activeModal == MODAL_TUTORIAL then
+        finishTutorial()
+        return
+    end
     if activeModal ~= MODAL_NONE then
         closeModal()
         return
@@ -2216,6 +2497,10 @@ function pd.leftButtonDown()
     if pd.keyboard.isVisible() then return end
     resetCrankAccum()
     wakeDisplay()
+    if activeModal == MODAL_TUTORIAL then
+        tutorialStep = max(1, tutorialStep - 1)
+        return
+    end
     if activeModal == MODAL_SETTINGS then
         adjustSettingOption(-1)
         return
@@ -2260,6 +2545,10 @@ function pd.rightButtonDown()
     if pd.keyboard.isVisible() then return end
     resetCrankAccum()
     wakeDisplay()
+    if activeModal == MODAL_TUTORIAL then
+        tutorialStep = min(TUTORIAL_STEP_COUNT, tutorialStep + 1)
+        return
+    end
     if activeModal == MODAL_SETTINGS then
         adjustSettingOption(1)
         return
@@ -2286,6 +2575,14 @@ end
 function pd.cranked(change, _)
     if pd.keyboard.isVisible() or pd.isCrankDocked() then
         resetCrankAccum()
+        return
+    end
+    if activeModal == MODAL_TUTORIAL then
+        local ticks = consumeMenuCrankTicks(change)
+        if ticks ~= 0 then
+            wakeDisplay()
+            tutorialStep = max(1, min(TUTORIAL_STEP_COUNT, tutorialStep + ticks))
+        end
         return
     end
     if activeModal == MODAL_SETTINGS then
@@ -2329,6 +2626,9 @@ function pd.cranked(change, _)
         elseif activeModal == MODAL_NONE then
             if abs(change) < CRANK_READ_DEADZONE then return end
             wakeDisplay()
+            if pendingPreRender then
+                executePendingPreRender()
+            end
             scrollY = scrollY - floor(change * 1.3)
 
             if currPageMeta.startByte <= 1 and scrollY > 0 then
@@ -2337,10 +2637,21 @@ function pd.cranked(change, _)
                 scrollY = 0
             end
 
-            if scrollY <= -CONTENT_H then
+            local stepGuard = 0
+            while scrollY <= -(currPageMeta.stitchH or CONTENT_H) and currPageMeta.endByte < bookLength and stepGuard < 4 do
                 nextPage(true)
-            elseif scrollY >= CONTENT_H then
+                stepGuard = stepGuard + 1
+            end
+            stepGuard = 0
+            while scrollY >= (prevPageMeta.stitchH or CONTENT_H) and currPageMeta.startByte > 1 and stepGuard < 4 do
                 prevPage(true)
+                stepGuard = stepGuard + 1
+            end
+
+            if currPageMeta.startByte <= 1 and scrollY > 0 then
+                scrollY = 0
+            elseif currPageMeta.endByte >= bookLength and scrollY < 0 then
+                scrollY = 0
             end
         end
     end
@@ -2433,6 +2744,10 @@ setupMenus = function()
                 refreshVisibleBooks()
             end)
         end
+        sysMenu:addMenuItem("Tutorial", function()
+            tutorialStep = 1
+            openModal(MODAL_TUTORIAL)
+        end)
     end
 
     sysMenu:addMenuItem("Typography", function()
@@ -2457,6 +2772,9 @@ if state.lastBookPath then
             break
         end
     end
+elseif not state.tutorialSeen then
+    tutorialStep = 1
+    openModal(MODAL_TUTORIAL)
 end
 
 wakeDisplay()

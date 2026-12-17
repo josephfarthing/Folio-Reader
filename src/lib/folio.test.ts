@@ -51,6 +51,7 @@ import {
   XTC_PAGE_H,
   XTC_SCREEN_W,
 } from './xtcAndEpub';
+import { stepTutorial, TUTORIAL_STEPS } from './tutorialSteps';
 
 const fixedMeasure = (text: string) => text.length * 8;
 
@@ -301,4 +302,23 @@ test('5 reading font families x 6 sizes (24-46px) match Playdate .fnt assets and
   assert.equal(getReflowContentHeight('pct-time', false), 222);
   assert.equal(getReflowContentHeight('pct-time', true), 216);
   assert.equal(getReflowContentHeight('hidden', true), CONTENT_HEIGHT);
+});
+
+test('interactive Folio tutorial has 6 steps and steps forward, backward, and completes cleanly', () => {
+  assert.equal(TUTORIAL_STEPS.length, 6);
+  assert.equal(TUTORIAL_STEPS[0].id, 'welcome');
+  assert.equal(TUTORIAL_STEPS[5].id, 'books');
+  for (const step of TUTORIAL_STEPS) {
+    assert.ok(step.title.length > 0);
+    assert.ok(step.body.length > 30);
+    assert.ok(step.controlNote.length > 0);
+  }
+
+  // Clamps backward on first step
+  assert.deepEqual(stepTutorial(0, -1), { nextStep: 0, completed: false });
+  // Advances through middle steps
+  assert.deepEqual(stepTutorial(0, 1), { nextStep: 1, completed: false });
+  assert.deepEqual(stepTutorial(3, -1), { nextStep: 2, completed: false });
+  // Advancing past the final step completes the tutorial
+  assert.deepEqual(stepTutorial(5, 1), { nextStep: 5, completed: true });
 });

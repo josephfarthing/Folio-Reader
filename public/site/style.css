@@ -813,6 +813,15 @@ a {
   margin: 0;
 }
 
+.footer-colophon {
+  margin: 20px 0 0;
+  padding-top: 18px;
+  border-top: 1px solid var(--border);
+  font-size: 0.82rem;
+  line-height: 1.55;
+  color: var(--muted);
+}
+
 .hidden {
   display: none !important;
 }

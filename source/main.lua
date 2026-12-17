@@ -699,16 +699,11 @@ local function getChapterTitleAtByte(targetByte)
 end
 
 local function sanitizeDisplayText(w)
-    w = gsub(w, "\194\173", "") -- Strip soft hyphens for display
-    w = gsub(w, "\194\160", " ")
-    w = gsub(w, "\226\128\153", "'")
-    w = gsub(w, "\226\128\152", "'")
-    w = gsub(w, "\226\128\156", "\"")
-    w = gsub(w, "\226\128\157", "\"")
-    w = gsub(w, "\226\128\148", "--")
-    w = gsub(w, "\226\128\147", "-")
-    w = gsub(w, "\226\128\166", "...")
-    w = gsub(w, "\226\128\162", "*")
+    w = gsub(w, "\194\173", "")     -- Strip soft hyphens for display
+    w = gsub(w, "\226\128\139", "") -- Strip zero-width spaces
+    w = gsub(w, "\194\160", " ")    -- Non-breaking space -> space
+    w = gsub(w, "\226\128\137", " ") -- Thin space -> space
+    w = gsub(w, "\226\128\175", " ") -- Narrow NBSP -> space
     return w
 end
 
@@ -741,12 +736,16 @@ local function drawBookmarkRibbon(topY, ribbonH)
     )
 end
 
-local COMMON_SUFFIXES <const> = { "tion", "sion", "ment", "ness", "able", "ible", "ing", "ed", "ly", "er", "est", "ful", "less" }
+local COMMON_SUFFIXES <const> = {
+    "tion", "sion", "ment", "ness", "able", "ible",
+    "ical", "ious", "eous", "less", "ance", "ence", "ship", "ward",
+    "ing", "ful", "ity", "ive", "ous", "est"
+}
 
 local function tryHyphenateWord(rawWord, maxPixelWidth)
     if not state.hyphenate then return nil, nil end
 
-    -- 1. Pre-baked soft hyphen breakpoints (Folio .pdb style)
+    -- 1. Pre-baked soft hyphen breakpoints (Folio .pdb & soft-hyphenated EPUBs — works for all languages)
     if find(rawWord, "\194\173", 1, true) then
         local bestLeft, bestRight = nil, nil
         local searchPos = 1
@@ -767,24 +766,41 @@ local function tryHyphenateWord(rawWord, maxPixelWidth)
         end
     end
 
-    -- 2. Fallback heuristic hyphenator for plain .txt / on-device .epub
+    -- 2. Clean fallback heuristic for plain .txt / on-device .epub (never chops short words like "perused,")
     local clean = sanitizeDisplayText(rawWord)
-    if #clean < 6 then return nil, nil end
-    local lw = lower(clean)
+    local leadPunct, core, trailPunct = match(clean, "^([^a-zA-Z]*)([a-zA-Z]+)([^a-zA-Z]*)$")
+    if not core or #core < 8 then return nil, nil end
+
+    local lw = lower(core)
     for i = 1, #COMMON_SUFFIXES do
         local suf = COMMON_SUFFIXES[i]
-        if sub(lw, -#suf) == suf and (#clean - #suf) >= 3 then
-            local leftPart = sub(clean, 1, #clean - #suf) .. "-"
+        local stemLen = #core - #suf
+        if sub(lw, -#suf) == suf and stemLen >= 4 then
+            local breakAt = stemLen
+            if breakAt >= 5 and find("aeiou", sub(suf, 1, 1), 1, true) then
+                local c1 = sub(lw, breakAt - 1, breakAt - 1)
+                local c2 = sub(lw, breakAt, breakAt)
+                if c1 == c2 and not find("aeiouy", c1, 1, true) then
+                    breakAt = breakAt - 1
+                end
+            end
+            local leftPart = leadPunct .. sub(core, 1, breakAt) .. "-"
             if readerFont:getTextWidth(leftPart) <= maxPixelWidth then
-                return leftPart, sub(clean, #clean - #suf + 1)
+                return leftPart, sub(core, breakAt + 1) .. trailPunct
             end
         end
     end
-    for splitPos = min(#clean - 3, 9), 3, -1 do
-        local leftPart = sub(clean, 1, splitPos) .. "-"
-        if readerFont:getTextWidth(leftPart) <= maxPixelWidth then
-            if match(sub(clean, splitPos, splitPos + 1), "^[a-zA-Z][a-zA-Z]$") then
-                return leftPart, sub(clean, splitPos + 1)
+
+    -- Double-consonant syllable break for long words (e.g. "uncom-fortable", "com-municate", "impres-sion")
+    if #core >= 9 then
+        for splitPos = min(#core - 4, 10), 4, -1 do
+            local c1 = sub(lw, splitPos, splitPos)
+            local c2 = sub(lw, splitPos + 1, splitPos + 1)
+            if c1 == c2 and not find("aeiouy", c1, 1, true) then
+                local leftPart = leadPunct .. sub(core, 1, splitPos) .. "-"
+                if readerFont:getTextWidth(leftPart) <= maxPixelWidth then
+                    return leftPart, sub(core, splitPos + 1) .. trailPunct
+                end
             end
         end
     end

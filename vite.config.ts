@@ -9,6 +9,9 @@ export default defineConfig({
     port: 3000,
     allowedHosts: true,
     hmr: false,
+    watch: {
+      ignored: ['**/source/**', '**/c_src/**', '**/scripts/**', '**/.playwright-cli/**'],
+    },
   },
   preview: {
     host: '0.0.0.0',

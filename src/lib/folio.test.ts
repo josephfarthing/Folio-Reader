@@ -322,3 +322,72 @@ test('interactive Folio tutorial has 6 steps and steps forward, backward, and co
   // Advancing past the final step completes the tutorial
   assert.deepEqual(stepTutorial(5, 1), { nextStep: 5, completed: true });
 });
+
+test('all 34 Playdate .fnt files include 272 multilingual glyphs, tracking=0, valid PNG tables, and kerning pairs', () => {
+  const fontDir = path.resolve(process.cwd(), 'source/fonts/folio');
+  const fntFiles = fs.readdirSync(fontDir).filter((f) => f.endsWith('.fnt')).sort();
+  assert.equal(fntFiles.length, 34);
+
+  const requiredChars = ['space', 'f', 'u', 'é', 'ü', 'ñ', 'ß', 'œ', 'ł', 'ž', 'ș', 'ğ', 'Æ', '«', '—', '’', '€'];
+
+  for (const fntName of fntFiles) {
+    const base = fntName.slice(0, -4);
+    const pngName = fs.readdirSync(fontDir).find((f) => f.startsWith(`${base}-table-`) && f.endsWith('.png'));
+    assert.ok(pngName, `Missing PNG sheet for ${fntName}`);
+
+    const dimMatch = pngName.match(/-table-(\d+)-(\d+)\.png$/);
+    assert.ok(dimMatch, `Invalid table filename: ${pngName}`);
+    const cellW = Number(dimMatch[1]);
+    const cellH = Number(dimMatch[2]);
+
+    const pngBuf = fs.readFileSync(path.join(fontDir, pngName));
+    const pngW = pngBuf.readUInt32BE(16);
+    const pngH = pngBuf.readUInt32BE(20);
+    assert.equal(pngW, cellW * 16, `${pngName} width mismatch`);
+    assert.equal(pngH, cellH * 17, `${pngName} height mismatch`);
+
+    const lines = fs.readFileSync(path.join(fontDir, fntName), 'utf-8').split('\n');
+    assert.equal(lines[0], 'tracking=0', `${fntName} should use tracking=0`);
+
+    let sawKerning = false;
+    let glyphCount = 0;
+    let kernCount = 0;
+    const glyphWidths = new Map<string, number>();
+
+    for (let i = 1; i < lines.length; i++) {
+      const line = lines[i].trimEnd();
+      if (!line) continue;
+      assert.ok(!line.startsWith('--'), `${fntName} must not emit -- kerning comment collision`);
+      const tab = line.lastIndexOf('\t');
+      assert.ok(tab > 0, `Malformed line in ${fntName}: ${line}`);
+      const key = line.slice(0, tab);
+      const val = Number(line.slice(tab + 1));
+      assert.ok(Number.isInteger(val), `Non-integer value in ${fntName}: ${line}`);
+
+      if (key === 'space' || Array.from(key).length === 1) {
+        assert.equal(sawKerning, false, `Glyph width after kerning in ${fntName}: ${line}`);
+        assert.ok(val >= 1 && val <= cellW, `Glyph width out of range in ${fntName}: ${line}`);
+        glyphWidths.set(key, val);
+        glyphCount++;
+      } else {
+        assert.equal(Array.from(key).length, 2, `Invalid kerning key in ${fntName}: ${line}`);
+        assert.ok(val >= -5 && val <= 3 && val !== 0, `Kerning offset out of bounds in ${fntName}: ${line}`);
+        sawKerning = true;
+        kernCount++;
+      }
+    }
+
+    assert.equal(glyphCount, 272, `${fntName} should define 272 glyphs`);
+    assert.ok(kernCount >= 500, `${fntName} should contain rich OpenType kerning pairs (got ${kernCount})`);
+    for (const req of requiredChars) {
+      assert.ok(glyphWidths.has(req), `${fntName} missing required glyph: ${req}`);
+    }
+    if (!base.startsWith('Folio-UI') && !base.startsWith('Folio-HUD')) {
+      assert.ok((glyphWidths.get('space') ?? 0) >= 5, `${fntName} word space too narrow`);
+    }
+  }
+
+  // Clean hyphenation guard: never awkwardly split short words like "perused,"
+  assert.equal(findSuffixHyphenBreak('perused,', 56, fixedMeasure), -1);
+  assert.equal(findSuffixHyphenBreak('unforgettable', 80, fixedMeasure), 8);
+});

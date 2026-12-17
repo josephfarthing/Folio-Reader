@@ -8,13 +8,20 @@ const COMMON_SUFFIXES = [
   'ness',
   'able',
   'ible',
-  'ing',
-  'ed',
-  'ly',
-  'er',
-  'est',
-  'ful',
+  'ical',
+  'ious',
+  'eous',
   'less',
+  'ance',
+  'ence',
+  'ship',
+  'ward',
+  'ing',
+  'ful',
+  'ity',
+  'ive',
+  'ous',
+  'est',
 ];
 
 export type MeasureTextFn = (text: string) => number;
@@ -46,21 +53,50 @@ export function findParagraphStart(body: string, charIndex: number): number {
 }
 
 /**
- * Lightweight suffix hyphenation fallback for plain `.txt` / `.epub` words without soft hyphens,
- * matching `tryHyphenateWord` in `source/main.lua`.
+ * Clean suffix + double-consonant hyphenation fallback for plain `.txt` / `.epub` words
+ * without soft hyphens, matching `tryHyphenateWord` in `source/main.lua`.
  */
 export function findSuffixHyphenBreak(
   word: string,
   maxPixelWidth: number,
   measureText: MeasureTextFn
 ): number {
-  if (word.length < 6) return -1;
-  const lower = word.toLowerCase();
+  const m = word.match(/^([^a-zA-Z]*)([a-zA-Z]+)([^a-zA-Z]*)$/);
+  if (!m) return -1;
+  const [, leadPunct, core] = m;
+  if (core.length < 8) return -1;
+
+  const lower = core.toLowerCase();
   for (const suf of COMMON_SUFFIXES) {
-    if (lower.endsWith(suf) && word.length - suf.length >= 3) {
-      const splitIdx = word.length - suf.length;
+    const stemLen = core.length - suf.length;
+    if (lower.endsWith(suf) && stemLen >= 4) {
+      let breakAt = stemLen;
+      if (
+        breakAt >= 5 &&
+        'aeiou'.includes(suf[0]) &&
+        lower[breakAt - 1] === lower[breakAt - 2] &&
+        !'aeiouy'.includes(lower[breakAt - 1])
+      ) {
+        breakAt -= 1;
+      }
+      const splitIdx = leadPunct.length + breakAt;
       if (measureText(word.slice(0, splitIdx) + '-') <= maxPixelWidth) {
         return splitIdx;
+      }
+    }
+  }
+
+  // Double-consonant break on long words (e.g. "effusions", "communicate")
+  if (core.length >= 9) {
+    const maxPos = Math.min(core.length - 4, 10);
+    for (let pos = maxPos; pos >= 4; pos--) {
+      const c1 = lower[pos - 1];
+      const c2 = lower[pos];
+      if (c1 === c2 && !'aeiouy'.includes(c1)) {
+        const splitIdx = leadPunct.length + pos;
+        if (measureText(word.slice(0, splitIdx) + '-') <= maxPixelWidth) {
+          return splitIdx;
+        }
       }
     }
   }

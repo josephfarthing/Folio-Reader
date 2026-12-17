@@ -770,21 +770,50 @@ static int decode_html_entity(const char* src, size_t max_avail, char* out_utf8,
         if (cp > 0) return encode_utf8(cp, out_utf8);
     }
 
-    if (nlen == 3 && strncmp(name, "amp", 3) == 0)   { out_utf8[0] = '&'; return 1; }
-    if (nlen == 2 && strncmp(name, "lt", 2) == 0)    { out_utf8[0] = '<'; return 1; }
-    if (nlen == 2 && strncmp(name, "gt", 2) == 0)    { out_utf8[0] = '>'; return 1; }
-    if (nlen == 4 && strncmp(name, "quot", 4) == 0)  { out_utf8[0] = '"'; return 1; }
-    if (nlen == 4 && strncmp(name, "apos", 4) == 0)  { out_utf8[0] = '\''; return 1; }
-    if (nlen == 4 && strncmp(name, "nbsp", 4) == 0)  { out_utf8[0] = ' '; return 1; }
-    if (nlen == 3 && strncmp(name, "shy", 3) == 0)   { return encode_utf8(0x00AD, out_utf8); }
-    if (nlen == 5 && (strncmp(name, "rsquo", 5) == 0 || strncmp(name, "lsquo", 5) == 0)) { out_utf8[0] = '\''; return 1; }
-    if (nlen == 5 && (strncmp(name, "ldquo", 5) == 0 || strncmp(name, "rdquo", 5) == 0)) { out_utf8[0] = '"'; return 1; }
-    if (nlen == 5 && strncmp(name, "mdash", 5) == 0)  { return encode_utf8(0x2014, out_utf8); }
-    if (nlen == 5 && strncmp(name, "ndash", 5) == 0)  { return encode_utf8(0x2013, out_utf8); }
-    if (nlen == 6 && strncmp(name, "hellip", 6) == 0) { out_utf8[0] = '.'; out_utf8[1] = '.'; out_utf8[2] = '.'; return 3; }
-    if (nlen == 4 && strncmp(name, "copy", 4) == 0)   { return encode_utf8(0x00A9, out_utf8); }
-    if (nlen == 6 && strncmp(name, "eacute", 6) == 0) { return encode_utf8(0x00E9, out_utf8); }
-    if (nlen == 6 && strncmp(name, "egrave", 6) == 0) { return encode_utf8(0x00E8, out_utf8); }
+    typedef struct { const char* name; uint32_t cp; } HtmlEntity;
+    static const HtmlEntity ENTITIES[] = {
+        { "amp", 0x0026 }, { "lt", 0x003C }, { "gt", 0x003E },
+        { "quot", 0x0022 }, { "apos", 0x0027 }, { "nbsp", 0x0020 },
+        { "ensp", 0x0020 }, { "emsp", 0x0020 }, { "thinsp", 0x0020 },
+        { "shy", 0x00AD },
+        /* Typographic punctuation */
+        { "lsquo", 0x2018 }, { "rsquo", 0x2019 }, { "sbquo", 0x201A },
+        { "ldquo", 0x201C }, { "rdquo", 0x201D }, { "bdquo", 0x201E },
+        { "lsaquo", 0x2039 }, { "rsaquo", 0x203A },
+        { "laquo", 0x00AB }, { "raquo", 0x00BB },
+        { "mdash", 0x2014 }, { "ndash", 0x2013 }, { "minus", 0x2212 },
+        { "hellip", 0x2026 }, { "bull", 0x2022 }, { "middot", 0x00B7 },
+        { "iexcl", 0x00A1 }, { "iquest", 0x00BF },
+        { "sect", 0x00A7 }, { "para", 0x00B6 }, { "dagger", 0x2020 }, { "Dagger", 0x2021 },
+        { "deg", 0x00B0 }, { "plusmn", 0x00B1 }, { "times", 0x00D7 }, { "divide", 0x00F7 },
+        { "copy", 0x00A9 }, { "reg", 0x00AE }, { "trade", 0x2122 },
+        { "pound", 0x00A3 }, { "euro", 0x20AC }, { "yen", 0x00A5 }, { "cent", 0x00A2 },
+        { "ordf", 0x00AA }, { "ordm", 0x00BA },
+        { "frac14", 0x00BC }, { "frac12", 0x00BD }, { "frac34", 0x00BE },
+        /* Latin-1 & French/German/Spanish/Nordic letters */
+        { "agrave", 0x00E0 }, { "aacute", 0x00E1 }, { "acirc", 0x00E2 }, { "atilde", 0x00E3 }, { "auml", 0x00E4 }, { "aring", 0x00E5 }, { "aelig", 0x00E6 },
+        { "ccedil", 0x00E7 }, { "egrave", 0x00E8 }, { "eacute", 0x00E9 }, { "ecirc", 0x00EA }, { "euml", 0x00EB },
+        { "igrave", 0x00EC }, { "iacute", 0x00ED }, { "icirc", 0x00EE }, { "iuml", 0x00EF },
+        { "eth", 0x00F0 }, { "ntilde", 0x00F1 },
+        { "ograve", 0x00F2 }, { "oacute", 0x00F3 }, { "ocirc", 0x00F4 }, { "otilde", 0x00F5 }, { "ouml", 0x00F6 }, { "oslash", 0x00F8 },
+        { "ugrave", 0x00F9 }, { "uacute", 0x00FA }, { "ucirc", 0x00FB }, { "uuml", 0x00FC },
+        { "yacute", 0x00FD }, { "thorn", 0x00FE }, { "yuml", 0x00FF }, { "szlig", 0x00DF },
+        { "Agrave", 0x00C0 }, { "Aacute", 0x00C1 }, { "Acirc", 0x00C2 }, { "Atilde", 0x00C3 }, { "Auml", 0x00C4 }, { "Aring", 0x00C5 }, { "AElig", 0x00C6 },
+        { "Ccedil", 0x00C7 }, { "Egrave", 0x00C8 }, { "Eacute", 0x00C9 }, { "Ecirc", 0x00CA }, { "Euml", 0x00CB },
+        { "Igrave", 0x00CC }, { "Iacute", 0x00CD }, { "Icirc", 0x00CE }, { "Iuml", 0x00CF },
+        { "ETH", 0x00D0 }, { "Ntilde", 0x00D1 },
+        { "Ograve", 0x00D2 }, { "Oacute", 0x00D3 }, { "Ocirc", 0x00D4 }, { "Otilde", 0x00D5 }, { "Ouml", 0x00D6 }, { "Oslash", 0x00D8 },
+        { "Ugrave", 0x00D9 }, { "Uacute", 0x00DA }, { "Ucirc", 0x00DB }, { "Uuml", 0x00DC },
+        { "Yacute", 0x00DD }, { "THORN", 0x00DE }, { "Yuml", 0x0178 },
+        { "oelig", 0x0153 }, { "OElig", 0x0152 }, { "scaron", 0x0161 }, { "Scaron", 0x0160 }
+    };
+
+    size_t count = sizeof(ENTITIES) / sizeof(ENTITIES[0]);
+    for (size_t i = 0; i < count; i++) {
+        if (strlen(ENTITIES[i].name) == nlen && strncmp(name, ENTITIES[i].name, nlen) == 0) {
+            return encode_utf8(ENTITIES[i].cp, out_utf8);
+        }
+    }
     return 0;
 }
 

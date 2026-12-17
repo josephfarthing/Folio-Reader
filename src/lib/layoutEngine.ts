@@ -2,27 +2,175 @@ import type { LayoutLine } from '../types';
 
 const SOFT_HYPHEN = '\u00AD';
 const COMMON_SUFFIXES = [
+  'tions',
+  'sions',
+  'ments',
+  'nesses',
+  'fuls',
+  'less',
+  'ship',
+  'ward',
+  'hood',
+  'some',
+  'like',
+  'wise',
   'tion',
   'sion',
   'ment',
   'ness',
+  'ful',
   'able',
   'ible',
-  'ical',
-  'ious',
-  'eous',
-  'less',
   'ance',
   'ence',
-  'ship',
-  'ward',
   'ing',
-  'ful',
-  'ity',
-  'ive',
-  'ous',
-  'est',
 ];
+
+const COMMON_PREFIXES = [
+  'counter',
+  'circum',
+  'contra',
+  'super',
+  'inter',
+  'intro',
+  'trans',
+  'under',
+  'after',
+  'extra',
+  'hyper',
+  'macro',
+  'micro',
+  'multi',
+  'photo',
+  'proto',
+  'pseudo',
+  'retro',
+  'ultra',
+  'anti',
+  'auto',
+  'fore',
+  'over',
+  'post',
+  'semi',
+  'dis',
+  'mis',
+  'non',
+  'out',
+  'pre',
+  'pro',
+  'sub',
+  'sur',
+];
+
+const ONSET_PAIRS = new Set([
+  'bl', 'br', 'ch', 'ck', 'cl', 'cr', 'dr', 'fl', 'fr', 'gh', 'gl', 'gr',
+  'ng', 'ph', 'pl', 'pr', 'qu', 'sc', 'sh', 'sk', 'sl', 'sm', 'sn', 'sp',
+  'st', 'sw', 'th', 'tr', 'tw', 'wh', 'wr',
+]);
+
+const DIGRAPHS = new Set(['ch', 'ck', 'gh', 'ng', 'ph', 'qu', 'sh', 'th', 'wh']);
+
+function isAsciiVowel(ch: string | undefined): boolean {
+  return Boolean(ch && 'aeiouy'.includes(ch));
+}
+
+function hasPronouncedVowel(s: string): boolean {
+  if (s.length >= 3 && s.endsWith('le') && !isAsciiVowel(s[s.length - 3])) return true;
+  if (s.length >= 3 && (s.endsWith('ted') || s.endsWith('ded'))) return true;
+  let core = s;
+  if (core.length > 2 && (core.endsWith('ed') || core.endsWith('es'))) {
+    core = core.slice(0, -2);
+  } else if (core.length > 1 && core.endsWith('e')) {
+    core = core.slice(0, -1);
+  }
+  for (let i = 0; i < core.length; i++) {
+    if (isAsciiVowel(core[i])) return true;
+  }
+  return false;
+}
+
+export function getSyllableBreaks(core: string): number[] {
+  const n = core.length;
+  if (n < 6) return [];
+
+  const lw = core.toLowerCase();
+  const seen = new Set<number>();
+
+  const addBreak = (pos: number, minL = 3) => {
+    if (pos < minL || n - pos < 3 || seen.has(pos)) return;
+    let leftHasV = false;
+    for (let k = 0; k < pos; k++) {
+      if (isAsciiVowel(lw[k])) {
+        leftHasV = true;
+        break;
+      }
+    }
+    if (!leftHasV || !hasPronouncedVowel(lw.slice(pos))) return;
+    seen.add(pos);
+  };
+
+  for (const pre of COMMON_PREFIXES) {
+    if (n - pre.length >= 3 && lw.startsWith(pre)) {
+      addBreak(pre.length, 3);
+      break;
+    }
+  }
+
+  let i = 0;
+  while (i < n) {
+    if (!isAsciiVowel(lw[i])) {
+      i++;
+      continue;
+    }
+    let vEnd = i;
+    while (vEnd < n && isAsciiVowel(lw[vEnd])) vEnd++;
+    const cStart = vEnd;
+    let cEnd = cStart;
+    while (cEnd < n && !isAsciiVowel(lw[cEnd])) cEnd++;
+    const cLen = cEnd - cStart;
+    if (cEnd < n) {
+      if (cLen === 1) {
+        addBreak(cStart, 3);
+      } else if (cLen === 2) {
+        const pair = lw.slice(cStart, cEnd);
+        if (ONSET_PAIRS.has(pair)) {
+          addBreak(cStart, 3);
+        } else {
+          addBreak(cStart + 1, n >= 7 ? 2 : 3);
+        }
+      } else if (cLen >= 3) {
+        if (lw.slice(cStart, cStart + 3) === 'tch') {
+          addBreak(cStart + 3, 3);
+        } else {
+          const firstTwo = lw.slice(cStart, cStart + 2);
+          const splitPos = DIGRAPHS.has(firstTwo) ? cStart + 2 : cStart + 1;
+          addBreak(splitPos, n >= 7 ? 2 : 3);
+        }
+      }
+    }
+    i = cEnd;
+  }
+
+  for (const suf of COMMON_SUFFIXES) {
+    if (n > suf.length && lw.endsWith(suf)) {
+      let pos = n - suf.length;
+      if (
+        pos >= 4 &&
+        'aeiou'.includes(suf[0]) &&
+        lw[pos - 1] === lw[pos - 2] &&
+        !isAsciiVowel(lw[pos - 1])
+      ) {
+        pos -= 1;
+      }
+      if (!seen.has(pos - 1) && !seen.has(pos + 1)) {
+        addBreak(pos, 3);
+      }
+      break;
+    }
+  }
+
+  return Array.from(seen).sort((a, b) => a - b);
+}
 
 export type MeasureTextFn = (text: string) => number;
 
@@ -53,7 +201,7 @@ export function findParagraphStart(body: string, charIndex: number): number {
 }
 
 /**
- * Clean suffix + double-consonant hyphenation fallback for plain `.txt` / `.epub` words
+ * Multi-point syllable hyphenation fallback for plain `.txt` / `.epub` words
  * without soft hyphens, matching `tryHyphenateWord` in `source/main.lua`.
  */
 export function findSuffixHyphenBreak(
@@ -64,40 +212,13 @@ export function findSuffixHyphenBreak(
   const m = word.match(/^([^a-zA-Z]*)([a-zA-Z]+)([^a-zA-Z]*)$/);
   if (!m) return -1;
   const [, leadPunct, core] = m;
-  if (core.length < 8) return -1;
+  const pts = getSyllableBreaks(core);
+  if (pts.length === 0) return -1;
 
-  const lower = core.toLowerCase();
-  for (const suf of COMMON_SUFFIXES) {
-    const stemLen = core.length - suf.length;
-    if (lower.endsWith(suf) && stemLen >= 4) {
-      let breakAt = stemLen;
-      if (
-        breakAt >= 5 &&
-        'aeiou'.includes(suf[0]) &&
-        lower[breakAt - 1] === lower[breakAt - 2] &&
-        !'aeiouy'.includes(lower[breakAt - 1])
-      ) {
-        breakAt -= 1;
-      }
-      const splitIdx = leadPunct.length + breakAt;
-      if (measureText(word.slice(0, splitIdx) + '-') <= maxPixelWidth) {
-        return splitIdx;
-      }
-    }
-  }
-
-  // Double-consonant break on long words (e.g. "effusions", "communicate")
-  if (core.length >= 9) {
-    const maxPos = Math.min(core.length - 4, 10);
-    for (let pos = maxPos; pos >= 4; pos--) {
-      const c1 = lower[pos - 1];
-      const c2 = lower[pos];
-      if (c1 === c2 && !'aeiouy'.includes(c1)) {
-        const splitIdx = leadPunct.length + pos;
-        if (measureText(word.slice(0, splitIdx) + '-') <= maxPixelWidth) {
-          return splitIdx;
-        }
-      }
+  for (let idx = pts.length - 1; idx >= 0; idx--) {
+    const splitIdx = leadPunct.length + pts[idx];
+    if (measureText(word.slice(0, splitIdx) + '-') <= maxPixelWidth) {
+      return splitIdx;
     }
   }
   return -1;
@@ -234,7 +355,7 @@ export function wrapParagraph(
     if (ch === ' ') {
       lastSpaceVisIdx = visibleLine.length;
       lastSpaceRawIdx = i;
-    } else if (ch === '-') {
+    } else if (ch === '-' || ch === '—') {
       lastHyphenVisIdx = visibleLine.length;
       lastHyphenRawIdx = i;
       lastHyphenIsSoft = false;

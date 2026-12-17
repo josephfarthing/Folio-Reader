@@ -737,10 +737,145 @@ local function drawBookmarkRibbon(topY, ribbonH)
 end
 
 local COMMON_SUFFIXES <const> = {
-    "tion", "sion", "ment", "ness", "able", "ible",
-    "ical", "ious", "eous", "less", "ance", "ence", "ship", "ward",
-    "ing", "ful", "ity", "ive", "ous", "est"
+    "tions", "sions", "ments", "nesses", "fuls", "less", "ship", "ward",
+    "hood", "some", "like", "wise", "tion", "sion", "ment", "ness",
+    "ful", "able", "ible", "ance", "ence", "ing"
 }
+
+local COMMON_PREFIXES <const> = {
+    "counter", "circum", "contra", "super", "inter", "intro", "trans",
+    "under", "after", "extra", "hyper", "macro", "micro", "multi",
+    "photo", "proto", "pseudo", "retro", "ultra", "anti", "auto",
+    "fore", "over", "post", "semi", "dis", "mis", "non", "out",
+    "pre", "pro", "sub", "sur"
+}
+
+local ONSET_PAIRS <const> = {
+    bl = true, br = true, ch = true, ck = true, cl = true, cr = true,
+    dr = true, fl = true, fr = true, gh = true, gl = true, gr = true,
+    ng = true, ph = true, pl = true, pr = true, qu = true, sc = true,
+    sh = true, sk = true, sl = true, sm = true, sn = true, sp = true,
+    st = true, sw = true, th = true, tr = true, tw = true, wh = true,
+    wr = true
+}
+
+local DIGRAPHS <const> = {
+    ch = true, ck = true, gh = true, ng = true, ph = true,
+    qu = true, sh = true, th = true, wh = true
+}
+
+local function isAsciiVowel(ch)
+    return ch ~= "" and find("aeiouy", ch, 1, true) ~= nil
+end
+
+local function hasPronouncedVowel(s)
+    local len = #s
+    if len >= 3 and sub(s, -2) == "le" and not isAsciiVowel(sub(s, len - 2, len - 2)) then
+        return true
+    end
+    if len >= 3 and (sub(s, -3) == "ted" or sub(s, -3) == "ded") then
+        return true
+    end
+    local core = s
+    if len > 2 and (sub(s, -2) == "ed" or sub(s, -2) == "es") then
+        core = sub(s, 1, len - 2)
+    elseif len > 1 and sub(s, -1) == "e" then
+        core = sub(s, 1, len - 1)
+    end
+    return find(core, "[aeiouy]") ~= nil
+end
+
+local function getSyllableBreaks(core)
+    local n = #core
+    if n < 6 then return nil end
+
+    local lw = lower(core)
+    local seen = {}
+    local pts = {}
+
+    local function addBreak(pos, minL)
+        minL = minL or 3
+        if pos < minL or (n - pos) < 3 or seen[pos] then return end
+        if not find(sub(lw, 1, pos), "[aeiouy]") then return end
+        if not hasPronouncedVowel(sub(lw, pos + 1)) then return end
+        seen[pos] = true
+        pts[#pts + 1] = pos
+    end
+
+    -- 1. Common prefixes
+    for i = 1, #COMMON_PREFIXES do
+        local pre = COMMON_PREFIXES[i]
+        local pLen = #pre
+        if n - pLen >= 3 and sub(lw, 1, pLen) == pre then
+            addBreak(pLen, 3)
+            break
+        end
+    end
+
+    -- 2. Vowel-Consonant syllable boundaries (V-CV, VC-CV, VC-CCV)
+    local i = 1
+    while i <= n do
+        if not isAsciiVowel(sub(lw, i, i)) then
+            i = i + 1
+        else
+            local vEnd = i
+            while vEnd <= n and isAsciiVowel(sub(lw, vEnd, vEnd)) do
+                vEnd = vEnd + 1
+            end
+            local cStart = vEnd
+            local cEnd = cStart
+            while cEnd <= n and not isAsciiVowel(sub(lw, cEnd, cEnd)) do
+                cEnd = cEnd + 1
+            end
+            local cLen = cEnd - cStart
+            if cEnd <= n then
+                if cLen == 1 then
+                    addBreak(cStart - 1, 3)
+                elseif cLen == 2 then
+                    local pair = sub(lw, cStart, cEnd - 1)
+                    if ONSET_PAIRS[pair] then
+                        addBreak(cStart - 1, 3)
+                    else
+                        addBreak(cStart, (n >= 7) and 2 or 3)
+                    end
+                elseif cLen >= 3 then
+                    if sub(lw, cStart, cStart + 2) == "tch" then
+                        addBreak(cStart + 2, 3)
+                    else
+                        local firstTwo = sub(lw, cStart, cStart + 1)
+                        local splitPos = DIGRAPHS[firstTwo] and (cStart + 1) or cStart
+                        addBreak(splitPos, (n >= 7) and 2 or 3)
+                    end
+                end
+            end
+            i = cEnd
+        end
+    end
+
+    -- 3. Clean suffixes (skip if directly adjacent to a syllable boundary)
+    for idx = 1, #COMMON_SUFFIXES do
+        local suf = COMMON_SUFFIXES[idx]
+        local sLen = #suf
+        if n > sLen and sub(lw, -sLen) == suf then
+            local pos = n - sLen
+            if pos >= 4 and find("aeiou", sub(suf, 1, 1), 1, true) then
+                local c1 = sub(lw, pos - 1, pos - 1)
+                local c2 = sub(lw, pos, pos)
+                if c1 == c2 and not isAsciiVowel(c1) then
+                    pos = pos - 1
+                end
+            end
+            if not seen[pos - 1] and not seen[pos + 1] then
+                addBreak(pos, 3)
+            end
+            break
+        end
+    end
+
+    if #pts == 0 then return nil end
+    table.sort(pts)
+    return pts
+end
 
 local function tryHyphenateWord(rawWord, maxPixelWidth)
     if not state.hyphenate then return nil, nil end
@@ -766,44 +901,52 @@ local function tryHyphenateWord(rawWord, maxPixelWidth)
         end
     end
 
-    -- 2. Clean fallback heuristic for plain .txt / on-device .epub (never chops short words like "perused,")
     local clean = sanitizeDisplayText(rawWord)
+
+    -- 2. Existing hyphen or em-dash inside compound words (e.g. "self-educated", "time—and")
+    local bestDashLeft, bestDashRight = nil, nil
+    local searchPos = 2
+    while searchPos < #clean do
+        local hPos = find(clean, "-", searchPos, true)
+        local emS, emE = find(clean, "\226\128\148", searchPos, true)
+        local dStart, dEnd = nil, nil
+        if hPos and (not emS or hPos < emS) then
+            dStart, dEnd = hPos, hPos
+        elseif emS then
+            dStart, dEnd = emS, emE
+        else
+            break
+        end
+        if dEnd < #clean then
+            local leftPart = sub(clean, 1, dEnd)
+            local rightPart = sub(clean, dEnd + 1)
+            if #rightPart > 0 and readerFont:getTextWidth(leftPart) <= maxPixelWidth then
+                bestDashLeft, bestDashRight = leftPart, rightPart
+            else
+                break
+            end
+        end
+        searchPos = dEnd + 1
+    end
+    if bestDashLeft and bestDashRight then
+        return bestDashLeft, bestDashRight
+    end
+
+    -- 3. Multi-point syllable hyphenation for plain .txt / on-device .epub
     local leadPunct, core, trailPunct = match(clean, "^([^a-zA-Z]*)([a-zA-Z]+)([^a-zA-Z]*)$")
-    if not core or #core < 8 then return nil, nil end
+    if not core or #core < 6 then return nil, nil end
 
-    local lw = lower(core)
-    for i = 1, #COMMON_SUFFIXES do
-        local suf = COMMON_SUFFIXES[i]
-        local stemLen = #core - #suf
-        if sub(lw, -#suf) == suf and stemLen >= 4 then
-            local breakAt = stemLen
-            if breakAt >= 5 and find("aeiou", sub(suf, 1, 1), 1, true) then
-                local c1 = sub(lw, breakAt - 1, breakAt - 1)
-                local c2 = sub(lw, breakAt, breakAt)
-                if c1 == c2 and not find("aeiouy", c1, 1, true) then
-                    breakAt = breakAt - 1
-                end
-            end
-            local leftPart = leadPunct .. sub(core, 1, breakAt) .. "-"
-            if readerFont:getTextWidth(leftPart) <= maxPixelWidth then
-                return leftPart, sub(core, breakAt + 1) .. trailPunct
-            end
+    local pts = getSyllableBreaks(core)
+    if not pts then return nil, nil end
+
+    for idx = #pts, 1, -1 do
+        local pos = pts[idx]
+        local leftPart = leadPunct .. sub(core, 1, pos) .. "-"
+        if readerFont:getTextWidth(leftPart) <= maxPixelWidth then
+            return leftPart, sub(core, pos + 1) .. trailPunct
         end
     end
 
-    -- Double-consonant syllable break for long words (e.g. "uncom-fortable", "com-municate", "impres-sion")
-    if #core >= 9 then
-        for splitPos = min(#core - 4, 10), 4, -1 do
-            local c1 = sub(lw, splitPos, splitPos)
-            local c2 = sub(lw, splitPos + 1, splitPos + 1)
-            if c1 == c2 and not find("aeiouy", c1, 1, true) then
-                local leftPart = leadPunct .. sub(core, 1, splitPos) .. "-"
-                if readerFont:getTextWidth(leftPart) <= maxPixelWidth then
-                    return leftPart, sub(core, splitPos + 1) .. trailPunct
-                end
-            end
-        end
-    end
     return nil, nil
 end
 

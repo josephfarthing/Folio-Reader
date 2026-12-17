@@ -1,22 +1,30 @@
 cmake_minimum_required(VERSION 3.14)
 set(CMAKE_C_STANDARD 11)
 
-set(ENVSDK $ENV{PLAYDATE_SDK_PATH})
-if (NOT ${ENVSDK} STREQUAL "")
-    file(TO_CMAKE_PATH ${ENVSDK} SDK)
+set(ENVSDK "$ENV{PLAYDATE_SDK_PATH}")
+if (NOT "${ENVSDK}" STREQUAL "")
+    file(TO_CMAKE_PATH "${ENVSDK}" SDK)
 else()
-    execute_process(
-        COMMAND bash -c "egrep '^\\s*SDKRoot' ~/.Playdate/config"
-        COMMAND head -n 1
-        COMMAND cut -c9-
-        OUTPUT_VARIABLE SDK
-        OUTPUT_STRIP_TRAILING_WHITESPACE
-    )
+    if (EXISTS "$ENV{HOME}/.Playdate/config")
+        execute_process(
+            COMMAND awk "/^[[:space:]]*SDKRoot[[:space:]]+/{sub(/^[[:space:]]*SDKRoot[[:space:]]+/, \"\"); print; exit}" "$ENV{HOME}/.Playdate/config"
+            OUTPUT_VARIABLE SDK
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+        )
+    endif()
+    if (("${SDK}" STREQUAL "" OR NOT EXISTS "${SDK}") AND EXISTS "$ENV{HOME}/Developer/PlaydateSDK")
+        set(SDK "$ENV{HOME}/Developer/PlaydateSDK")
+    endif()
 endif()
 
-if (NOT EXISTS ${SDK})
-    message(FATAL_ERROR "PLAYDATE_SDK_PATH not found. Set PLAYDATE_SDK_PATH before building Folio.pdx.")
+if ("${SDK}" STREQUAL "" OR NOT EXISTS "${SDK}")
+    message(FATAL_ERROR "Playdate SDK not found. Run: export PLAYDATE_SDK_PATH=\"$HOME/Developer/PlaydateSDK\" (or your SDK path) before running cmake.")
     return()
+endif()
+
+# Allow -DFOLIO_DEVICE=ON or recover automatically if $PLAYDATE_SDK_PATH was unset in the shell
+if (FOLIO_DEVICE OR (DEFINED CMAKE_TOOLCHAIN_FILE AND NOT EXISTS "${CMAKE_TOOLCHAIN_FILE}" AND "${CMAKE_TOOLCHAIN_FILE}" MATCHES "arm\\.cmake$"))
+    set(CMAKE_TOOLCHAIN_FILE "${SDK}/C_API/buildsupport/arm.cmake" CACHE FILEPATH "Playdate ARM toolchain file" FORCE)
 endif()
 
 set(CMAKE_CONFIGURATION_TYPES "Debug;Release")

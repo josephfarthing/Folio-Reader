@@ -21,10 +21,12 @@ pdc source Folio.pdx
 ### Option B — Full Lua + C build (adds on-device `.epub` & Zlib `.xtc2`)
 
 1. Download single-file `miniz.c` and `miniz.h` from [richgel999/miniz](https://github.com/richgel999/miniz) and place them in `c_src/`.
-2. Ensure `PLAYDATE_SDK_PATH` is set and the GNU ARM toolchain (`arm-none-eabi-gcc`) is installed.
+2. Ensure `PLAYDATE_SDK_PATH` is exported (defaults to `~/Developer/PlaydateSDK` on macOS) and the GNU ARM toolchain (`arm-none-eabi-gcc`) is installed.
 3. Build for Playdate Hardware (ARM Cortex-M7 — **required** to produce `pdex.bin` for the physical device):
 
 ```bash
+export PLAYDATE_SDK_PATH="${PLAYDATE_SDK_PATH:-$HOME/Developer/PlaydateSDK}"
+rm -rf build-device
 cmake -B build-device -DCMAKE_TOOLCHAIN_FILE="$PLAYDATE_SDK_PATH/C_API/buildsupport/arm.cmake"
 cmake --build build-device
 ```

@@ -387,7 +387,12 @@ test('all 34 Playdate .fnt files include 272 multilingual glyphs, tracking=0, va
     }
   }
 
-  // Clean hyphenation guard: never awkwardly split short words like "perused,"
+  // Multi-point syllable hyphenation: natural breaks on real prose words, never "peru-sed,"
   assert.equal(findSuffixHyphenBreak('perused,', 56, fixedMeasure), -1);
-  assert.equal(findSuffixHyphenBreak('unforgettable', 80, fixedMeasure), 8);
+  assert.equal(findSuffixHyphenBreak('unforgettable', 80, fixedMeasure), 8); // unforget-table
+  assert.equal(findSuffixHyphenBreak('effusions', 48, fixedMeasure), 4);     // effu-sions
+  assert.equal(findSuffixHyphenBreak('effusions', 32, fixedMeasure), 2);     // ef-fusions
+  assert.equal(findSuffixHyphenBreak('enterprise', 56, fixedMeasure), 5);    // enter-prise
+  assert.equal(findSuffixHyphenBreak('philosophers', 64, fixedMeasure), 7);  // philoso-phers
+  assert.equal(findSuffixHyphenBreak('expedition', 48, fixedMeasure), 4);    // expe-dition
 });

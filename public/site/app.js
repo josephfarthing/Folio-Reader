@@ -441,6 +441,79 @@
     });
   }
 
+  // Interactive Reading Controls <-> Playdate hardware schematic sync
+  const controlRows = Array.from(document.querySelectorAll('.control-row'));
+  const schematicParts = Array.from(document.querySelectorAll('.playdate-schematic [data-part]'));
+  let pinnedControl = 'next';
+
+  function applyControlHighlight(controlId) {
+    const activeRow = controlRows.find(function (row) {
+      return row.dataset.control === controlId;
+    });
+    const targetParts = activeRow
+      ? (activeRow.dataset.targets || '').split(/\s+/).filter(Boolean)
+      : [];
+
+    controlRows.forEach(function (row) {
+      row.setAttribute('aria-pressed', String(row.dataset.control === controlId));
+    });
+
+    schematicParts.forEach(function (part) {
+      const partName = part.dataset.part;
+      const isMatch = targetParts.indexOf(partName) !== -1;
+      part.classList.toggle('is-active', isMatch);
+      part.classList.toggle('is-hold', isMatch && controlId === 'bookmark' && partName === 'btn-b');
+    });
+  }
+
+  if (controlRows.length && schematicParts.length) {
+    controlRows.forEach(function (row) {
+      const id = row.dataset.control;
+      row.addEventListener('mouseenter', function () {
+        applyControlHighlight(id);
+      });
+      row.addEventListener('focus', function () {
+        applyControlHighlight(id);
+      });
+      row.addEventListener('click', function () {
+        pinnedControl = id;
+        applyControlHighlight(id);
+      });
+      row.addEventListener('mouseleave', function () {
+        applyControlHighlight(pinnedControl);
+      });
+    });
+
+    schematicParts.forEach(function (part) {
+      const activates = part.dataset.activates;
+      if (!activates) return;
+      part.addEventListener('mouseenter', function () {
+        applyControlHighlight(activates);
+      });
+      part.addEventListener('mouseleave', function () {
+        applyControlHighlight(pinnedControl);
+      });
+      part.addEventListener('click', function () {
+        // Clicking B toggles between prev page and hold-to-bookmark
+        if (part.dataset.part === 'btn-b' && pinnedControl === 'prev') {
+          pinnedControl = 'bookmark';
+        } else {
+          pinnedControl = activates;
+        }
+        applyControlHighlight(pinnedControl);
+      });
+      part.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          pinnedControl = activates;
+          applyControlHighlight(pinnedControl);
+        }
+      });
+    });
+
+    applyControlHighlight(pinnedControl);
+  }
+
   // Initial render with sample book so preview is immediately alive
   loadSampleBook();
 })();

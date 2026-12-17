@@ -50,8 +50,8 @@
 
               <p class="hero-lead">
                 Drop DRM-free EPUB books straight onto your Playdate and read natively on
-                its 1-bit screen. Turn pages with the crank or D-pad, switch between five
-                built-in fonts, and pick up right where you left off.
+                its 1-bit screen. Turn pages with the crank, buttons, or D-pad, switch
+                between five built-in fonts, and pick up right where you left off.
               </p>
 
               <div class="hero-actions">
@@ -353,50 +353,315 @@
             </aside>
           </div>
 
-          <div class="reference-grid">
-            <div class="reference-block">
-              <h3 class="reference-title">Formats</h3>
-              <dl class="reference-list">
-                <div class="reference-row">
-                  <dt class="tabular">.epub</dt>
-                  <dd>Standard DRM-free e-books — copy straight onto Playdate and read natively.</dd>
-                </div>
-                <div class="reference-row">
-                  <dt class="tabular">.txt</dt>
-                  <dd>Plain UTF-8 text files, read directly without conversion.</dd>
-                </div>
-                <div class="reference-row">
-                  <dt class="tabular">.pdb</dt>
-                  <dd>Folio’s custom text format (Playdate Book). Pre-indexed with chapters and soft hyphens so large books open instantly using device fonts.</dd>
-                </div>
-                <div class="reference-row">
-                  <dt class="tabular">.xtc</dt>
-                  <dd>Folio’s custom 1-bit bitmap format. Pre-rendered 400×224 page images made by the converter when you want desktop fonts or fixed layouts.</dd>
-                </div>
-              </dl>
+          <div class="controls-showcase" id="controls">
+            <div class="controls-header">
+              <h3 class="reference-title">Reading Controls</h3>
+              <p class="controls-sub">
+                Hover or click any control to see it on the Playdate.
+              </p>
             </div>
 
-            <div class="reference-block">
-              <h3 class="reference-title">Controls</h3>
-              <dl class="reference-list">
-                <div class="reference-row">
-                  <dt>Crank / D-Pad</dt>
-                  <dd>Turn pages</dd>
-                </div>
-                <div class="reference-row">
-                  <dt>A</dt>
-                  <dd>Chapters and bookmarks</dd>
-                </div>
-                <div class="reference-row">
-                  <dt>Hold B</dt>
-                  <dd>Toggle bookmark</dd>
-                </div>
-                <div class="reference-row">
-                  <dt>Menu</dt>
-                  <dd>Font, size, and display</dd>
-                </div>
-              </dl>
+            <div class="controls-grid">
+              <figure class="playdate-diagram-card" aria-label="Playdate hardware controls diagram">
+                <svg
+                  class="playdate-schematic"
+                  viewBox="0 0 324 252"
+                  role="img"
+                  aria-label="Playdate diagram highlighting D-Pad, Menu button, B and A buttons, and Crank"
+                >
+                  <!-- Crank assembly (right edge) -->
+                  <g
+                    class="pd-part"
+                    data-part="crank"
+                    data-activates="crank"
+                    tabindex="0"
+                    role="button"
+                    aria-label="Crank: smoothly scroll pages"
+                  >
+                    <rect class="pd-crank-dock" x="258" y="138" width="12" height="58" rx="4" />
+                    <path
+                      class="pd-crank-arm"
+                      d="M270 156 H296 C302 156 306 160 306 166 V218"
+                      fill="none"
+                    />
+                    <rect class="pd-crank-handle" x="296" y="196" width="20" height="44" rx="9" />
+                    <line class="pd-crank-grip" x1="302" y1="210" x2="310" y2="210" />
+                    <line class="pd-crank-grip" x1="302" y1="218" x2="310" y2="218" />
+                    <line class="pd-crank-grip" x1="302" y1="226" x2="310" y2="226" />
+                  </g>
+
+                  <!-- Playdate body -->
+                  <rect class="pd-body" x="12" y="10" width="248" height="232" rx="18" />
+                  <!-- Corner screw details -->
+                  <circle class="pd-screw" cx="24" cy="22" r="3" />
+                  <circle class="pd-screw" cx="248" cy="22" r="3" />
+                  <circle class="pd-screw" cx="24" cy="230" r="3" />
+                  <circle class="pd-screw" cx="248" cy="230" r="3" />
+
+                  <!-- 400x240 LCD Screen -->
+                  <rect class="pd-bezel" x="26" y="24" width="184" height="114" rx="5" />
+                  <rect class="pd-screen" x="32" y="30" width="172" height="102" rx="2" />
+                  <!-- Subtle book page lines on screen -->
+                  <line class="pd-page-line" x1="48" y1="48" x2="178" y2="48" />
+                  <line class="pd-page-line" x1="44" y1="60" x2="184" y2="60" />
+                  <line class="pd-page-line" x1="44" y1="72" x2="180" y2="72" />
+                  <line class="pd-page-line" x1="44" y1="84" x2="174" y2="84" />
+                  <line class="pd-page-line" x1="44" y1="96" x2="156" y2="96" />
+                  <!-- Mini bookmark ribbon (lights up when bookmark is highlighted) -->
+                  <path
+                    class="pd-bookmark-ribbon"
+                    data-part="bookmark"
+                    d="M188 30 H198 V47 L193 43 L188 47 Z"
+                  />
+                  <!-- Mini footer HUD -->
+                  <line class="pd-hud-rule" x1="40" y1="117" x2="196" y2="117" />
+                  <text class="pd-hud-text" x="42" y="127">Chapter 3</text>
+                  <text class="pd-hud-text" x="194" y="127" text-anchor="end">24%</text>
+
+                  <!-- Speaker grille (top right beside screen) -->
+                  <g class="pd-speaker" aria-hidden="true">
+                    <line x1="224" y1="36" x2="244" y2="36" />
+                    <line x1="224" y1="43" x2="244" y2="43" />
+                    <line x1="224" y1="50" x2="244" y2="50" />
+                    <line x1="224" y1="57" x2="244" y2="57" />
+                  </g>
+
+                  <!-- Menu Button -->
+                  <g
+                    class="pd-part"
+                    data-part="menu"
+                    data-activates="menu"
+                    tabindex="0"
+                    role="button"
+                    aria-label="Menu button: font, size, margins, dark mode, and Library"
+                  >
+                    <circle class="pd-btn-circle" cx="234" cy="108" r="12" />
+                    <circle class="pd-menu-dot" cx="234" cy="108" r="2.2" />
+                    <text class="pd-btn-caption" x="234" y="132" text-anchor="middle">MENU</text>
+                  </g>
+
+                  <!-- D-Pad Base & Directional Arms -->
+                  <g class="pd-dpad-group">
+                    <path
+                      class="pd-dpad-outline"
+                      d="M64 152 H88 V176 H112 V200 H88 V224 H64 V200 H40 V176 H64 Z"
+                    />
+                    <!-- D-Pad Up (Previous page) -->
+                    <g
+                      class="pd-part"
+                      data-part="dpad-up"
+                      data-activates="prev"
+                      tabindex="0"
+                      role="button"
+                      aria-label="D-Pad Up: previous page"
+                    >
+                      <rect class="pd-dpad-arm" x="65" y="153" width="22" height="24" rx="2" />
+                      <path class="pd-arrow" d="M76 160 L71.5 167 H80.5 Z" />
+                    </g>
+                    <!-- D-Pad Down (Next page) -->
+                    <g
+                      class="pd-part"
+                      data-part="dpad-down"
+                      data-activates="next"
+                      tabindex="0"
+                      role="button"
+                      aria-label="D-Pad Down: next page"
+                    >
+                      <rect class="pd-dpad-arm" x="65" y="199" width="22" height="24" rx="2" />
+                      <path class="pd-arrow" d="M76 216 L71.5 209 H80.5 Z" />
+                    </g>
+                    <!-- D-Pad Left (Chapters, Bookmarks & Hold+Crank skim) -->
+                    <g
+                      class="pd-part"
+                      data-part="dpad-left"
+                      data-activates="nav"
+                      tabindex="0"
+                      role="button"
+                      aria-label="D-Pad Left: chapters, bookmarks, and fast skim"
+                    >
+                      <rect class="pd-dpad-arm" x="41" y="177" width="24" height="22" rx="2" />
+                      <path class="pd-arrow" d="M48 188 L55 183.5 V192.5 Z" />
+                    </g>
+                    <!-- D-Pad Right (Library shelf tabs) -->
+                    <g class="pd-dpad-passive" aria-hidden="true">
+                      <rect class="pd-dpad-arm" x="87" y="177" width="24" height="22" rx="2" />
+                      <path class="pd-arrow pd-arrow-muted" d="M104 188 L97 183.5 V192.5 Z" />
+                    </g>
+                    <circle class="pd-dpad-center" cx="76" cy="188" r="6" />
+                  </g>
+
+                  <!-- B Button (Previous page / Hold to bookmark) -->
+                  <g
+                    class="pd-part"
+                    data-part="btn-b"
+                    data-activates="prev"
+                    tabindex="0"
+                    role="button"
+                    aria-label="B button: previous page, hold to bookmark"
+                  >
+                    <circle class="pd-hold-ring" cx="164" cy="196" r="24" />
+                    <circle class="pd-btn-circle" cx="164" cy="196" r="19" />
+                    <text class="pd-btn-letter" x="164" y="202" text-anchor="middle">B</text>
+                  </g>
+
+                  <!-- A Button (Next page) -->
+                  <g
+                    class="pd-part"
+                    data-part="btn-a"
+                    data-activates="next"
+                    tabindex="0"
+                    role="button"
+                    aria-label="A button: next page"
+                  >
+                    <circle class="pd-btn-circle" cx="216" cy="196" r="19" />
+                    <text class="pd-btn-letter" x="216" y="202" text-anchor="middle">A</text>
+                  </g>
+                </svg>
+              </figure>
+
+              <div class="controls-legend">
+                <ul class="controls-list" role="list">
+                  <li>
+                    <button
+                      type="button"
+                      class="control-row"
+                      data-control="next"
+                      data-targets="btn-a dpad-down"
+                      aria-pressed="false"
+                    >
+                      <span class="control-keys">
+                        <span class="key-glyph key-circle">A</span>
+                        <span class="key-sep" aria-hidden="true">/</span>
+                        <span class="key-glyph">D-Pad ▼</span>
+                      </span>
+                      <span class="control-copy">
+                        <strong class="control-action">Next page</strong>
+                        <span class="control-detail">Advance one full screen forward.</span>
+                      </span>
+                    </button>
+                  </li>
+
+                  <li>
+                    <button
+                      type="button"
+                      class="control-row"
+                      data-control="prev"
+                      data-targets="btn-b dpad-up"
+                      aria-pressed="false"
+                    >
+                      <span class="control-keys">
+                        <span class="key-glyph key-circle">B</span>
+                        <span class="key-sep" aria-hidden="true">/</span>
+                        <span class="key-glyph">D-Pad ▲</span>
+                      </span>
+                      <span class="control-copy">
+                        <strong class="control-action">Previous page</strong>
+                        <span class="control-detail">Step back one screen.</span>
+                      </span>
+                    </button>
+                  </li>
+
+                  <li>
+                    <button
+                      type="button"
+                      class="control-row"
+                      data-control="crank"
+                      data-targets="crank"
+                      aria-pressed="false"
+                    >
+                      <span class="control-keys">
+                        <span class="key-glyph">Crank</span>
+                      </span>
+                      <span class="control-copy">
+                        <strong class="control-action">Smooth scroll</strong>
+                        <span class="control-detail">Roll continuously forward or back between pages.</span>
+                      </span>
+                    </button>
+                  </li>
+
+                  <li>
+                    <button
+                      type="button"
+                      class="control-row"
+                      data-control="bookmark"
+                      data-targets="btn-b bookmark"
+                      aria-pressed="false"
+                    >
+                      <span class="control-keys">
+                        <span class="key-glyph">Hold</span>
+                        <span class="key-glyph key-circle">B</span>
+                      </span>
+                      <span class="control-copy">
+                        <strong class="control-action">Bookmark page</strong>
+                        <span class="control-detail">Drop or remove a ribbon on the current page.</span>
+                      </span>
+                    </button>
+                  </li>
+
+                  <li>
+                    <button
+                      type="button"
+                      class="control-row"
+                      data-control="nav"
+                      data-targets="dpad-left crank"
+                      aria-pressed="false"
+                    >
+                      <span class="control-keys">
+                        <span class="key-glyph">D-Pad ◀</span>
+                      </span>
+                      <span class="control-copy">
+                        <strong class="control-action">Chapters, bookmarks &amp; fast skim</strong>
+                        <span class="control-detail">Tap to jump to a chapter or bookmark; hold with Crank to scrub the book.</span>
+                      </span>
+                    </button>
+                  </li>
+
+                  <li>
+                    <button
+                      type="button"
+                      class="control-row"
+                      data-control="menu"
+                      data-targets="menu"
+                      aria-pressed="false"
+                    >
+                      <span class="control-keys">
+                        <span class="key-glyph">Menu</span>
+                      </span>
+                      <span class="control-copy">
+                        <strong class="control-action">Display &amp; Library</strong>
+                        <span class="control-detail">Change font, size, margins, dark mode, or return to your shelves.</span>
+                      </span>
+                    </button>
+                  </li>
+                </ul>
+
+                <p class="controls-library-note">
+                  <strong>In the Library:</strong> D-Pad Left/Right switches shelves, Up/Down or Crank browses, tap A to open, hold A to assign a folder.
+                </p>
+              </div>
             </div>
+          </div>
+
+          <div class="formats-strip">
+            <h3 class="reference-title">Formats</h3>
+            <dl class="formats-grid">
+              <div class="format-item">
+                <dt class="tabular">.epub</dt>
+                <dd>Standard DRM-free e-books — copy straight onto Playdate and read natively.</dd>
+              </div>
+              <div class="format-item">
+                <dt class="tabular">.txt</dt>
+                <dd>Plain UTF-8 text files, read directly without conversion.</dd>
+              </div>
+              <div class="format-item">
+                <dt class="tabular">.pdb</dt>
+                <dd>Folio’s custom text format (Playdate Book). Pre-indexed with chapters and soft hyphens so large books open instantly using device fonts.</dd>
+              </div>
+              <div class="format-item">
+                <dt class="tabular">.xtc</dt>
+                <dd>Folio’s custom 1-bit bitmap format. Pre-rendered 400×224 page images made by the converter when you want desktop fonts or fixed layouts.</dd>
+              </div>
+            </dl>
           </div>
         </div>
       </section>

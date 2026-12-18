@@ -211,12 +211,18 @@
     el.xtcOptions.classList.toggle('hidden', isPdb);
     el.formatCaption.textContent = isPdb
       ? 'Recommended for most books — opens instantly while letting you change fonts, sizes, and margins on Playdate.'
-      : 'Intended for non-Latin scripts (Japanese, Chinese, Korean, Arabic, Hebrew, Cyrillic, Greek, Indic) or complex custom-font books — bakes fixed 400×224 1-bit pages.';
+      : 'Intended for non-Latin scripts (Japanese, Chinese, Korean, Arabic, Hebrew, Ukrainian, Greek, Indic, Thai) or complex custom-font books — bakes fixed 400×224 1-bit pages.';
 
     if (!skipReparse) {
-      reparseCurrentSource().catch(function (err) {
-        setStatus('Error: ' + err.message, 'error');
-      });
+      if (state.sourceType === 'sample') {
+        loadSampleBook(isPdb ? 'serif-bold' : state.xtcStyle.fontPreset).catch(function (err) {
+          setStatus('Error: ' + err.message, 'error');
+        });
+      } else {
+        reparseCurrentSource().catch(function (err) {
+          setStatus('Error: ' + err.message, 'error');
+        });
+      }
     }
   }
 
@@ -293,17 +299,29 @@
     }
   }
 
-  async function loadSampleBook() {
+  async function loadSampleBook(presetOverride) {
+    const activePreset =
+      presetOverride !== undefined
+        ? presetOverride
+        : state.format === 'xtc'
+          ? state.xtcStyle.fontPreset
+          : 'serif-bold';
+    const sample = FC.getSampleBookForPreset
+      ? FC.getSampleBookForPreset(activePreset)
+      : FC.SAMPLE_BOOK;
+
     state.sourceType = 'sample';
-    state.sourceFileName = FC.SAMPLE_BOOK.fileName;
+    state.sourceFileName = sample.fileName;
     state.sourceArrayBuffer = null;
-    state.sourceRawText = FC.SAMPLE_BOOK.text;
+    state.sourceRawText = sample.text;
     await reparseCurrentSource();
 
-    el.titleInput.value = FC.SAMPLE_BOOK.title;
+    el.titleInput.value = sample.title;
     el.dropzoneTitle.textContent = 'Drop a book here';
     el.dropzoneSub.textContent = '.epub, .txt, .md, or .html';
-    el.sourceFormatLabel.textContent = 'Sample';
+    el.sourceFormatLabel.textContent = sample.scriptLabel
+      ? 'Sample · ' + sample.scriptLabel
+      : 'Sample';
     setStatus('Ready.', 'idle');
   }
 
@@ -411,7 +429,11 @@
 
   el.xtcFontSelect.addEventListener('change', function () {
     state.xtcStyle.fontPreset = el.xtcFontSelect.value;
-    repaginateAndRender(false);
+    if (state.sourceType === 'sample' && state.format === 'xtc') {
+      loadSampleBook(state.xtcStyle.fontPreset);
+    } else {
+      repaginateAndRender(false);
+    }
   });
 
   if (el.xtcCustomFontBtn && el.xtcCustomFontInput) {

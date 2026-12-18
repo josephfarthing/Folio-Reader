@@ -88,23 +88,40 @@
       family: '"New Peninim MT", "Arial Hebrew", "David", "Frank Ruhl Libre", "Noto Serif Hebrew", serif',
       dir: 'rtl',
     },
-    'cyrillic-greek': {
-      label: 'Cyrillic & Greek Serif',
+    'ukrainian-serif': {
+      label: 'Ukrainian (Cyrillic)',
       weight: '500',
       family: '"PT Serif", Georgia, "Times New Roman", "Noto Serif", "Liberation Serif", serif',
       dir: 'ltr',
+      sampleKey: 'uk',
+    },
+    'greek-serif': {
+      label: 'Greek',
+      weight: '500',
+      family: '"PT Serif", Georgia, "Times New Roman", "Noto Serif", "Liberation Serif", serif',
+      dir: 'ltr',
+      sampleKey: 'el',
+    },
+    'cyrillic-greek': {
+      label: 'Ukrainian & Greek Serif',
+      weight: '500',
+      family: '"PT Serif", Georgia, "Times New Roman", "Noto Serif", "Liberation Serif", serif',
+      dir: 'ltr',
+      sampleKey: 'uk',
     },
     'devanagari-sans': {
       label: 'Devanagari / Indic',
       weight: '500',
       family: '"Kohinoor Devanagari", "Devanagari Sangam MN", "Nirmala UI", "Noto Sans Devanagari", sans-serif',
       dir: 'ltr',
+      sampleKey: 'hi',
     },
     'thai-sans': {
       label: 'Thai',
       weight: '500',
       family: '"Thonburi", "Leelawadee UI", "Tahoma", "Noto Sans Thai", sans-serif',
       dir: 'ltr',
+      sampleKey: 'th',
     },
   };
 
@@ -114,8 +131,8 @@
     ko: 'ko-serif',
     ar: 'arabic-naskh',
     he: 'hebrew-serif',
-    cyrl: 'cyrillic-greek',
-    grek: 'cyrillic-greek',
+    cyrl: 'ukrainian-serif',
+    grek: 'greek-serif',
     deva: 'devanagari-sans',
     thai: 'thai-sans',
     latin: 'serif-bold',
@@ -127,7 +144,7 @@
     ko: 'Korean',
     ar: 'Arabic / Persian',
     he: 'Hebrew',
-    cyrl: 'Cyrillic',
+    cyrl: 'Ukrainian / Cyrillic',
     grek: 'Greek',
     deva: 'Devanagari',
     thai: 'Thai',
@@ -268,6 +285,168 @@
       'Nothing leaves your computer when you use this converter. Every archive is unpacked, cleaned, hyphenated, and packed right inside your browser.',
     ].join('\n'),
   };
+
+  const SCRIPT_SAMPLE_BOOKS = {
+    ja: {
+      scriptLabel: 'Japanese',
+      title: 'ポケット読書ノート',
+      fileName: 'Pocket_Reading_JA.txt',
+      text: [
+        '# 第一章：紙と日光',
+        '',
+        '反射型のモノクロ画面は、バックライト付きのガラス板よりも、紙に刷られたインクに近い佇まいをしています。午後の陽射しの下でも眩しさがなく、文字が静かに手元へ落ち着きます。',
+        '',
+        '小さな画面ほど、余白と行間のバランスが読み心地を左右します。クランクをそっと回せば、握りを変えることなく次の頁へ滑らかに進めます。',
+        '',
+        '# 第二章：一ビットの頁',
+        '',
+        '日本語や中国語のように文字数の多い言語でも、あらかじめブラウザで一ビット画像へ組版しておけば、端末上では瞬時に頁をめくれます。',
+      ].join('\n'),
+    },
+    zh: {
+      scriptLabel: 'Chinese',
+      title: '掌中阅读随笔',
+      fileName: 'Pocket_Reading_ZH.txt',
+      text: [
+        '# 第一章：纸墨与日光',
+        '',
+        '反射式单色屏幕更接近印在纸上的墨迹，而不是发光的玻璃。在午后的阳光下阅读，没有眩光干扰，字句安静地落入眼帘。',
+        '',
+        '掌中书页虽小，留白与行距却格外重要。轻轻转动摇柄，便可顺滑翻过下一页，在等咖啡的片刻读完几段文字。',
+        '',
+        '# 第二章：一比特书页',
+        '',
+        '所有排版与压缩都在浏览器本地完成，无需上传文件，就能在掌机上清晰呈现完整的中文典籍与小说。',
+      ].join('\n'),
+    },
+    ko: {
+      scriptLabel: 'Korean',
+      title: '주머니 속 독서 노트',
+      fileName: 'Pocket_Reading_KO.txt',
+      text: [
+        '# 제1장: 종이와 햇빛',
+        '',
+        '반사형 흑백 화면은 빛나는 유리보다 종이 위의 잉크에 훨씬 가깝습니다. 오후의 햇살 아래에서도 눈부심 없이 문장이 차분하게 다가옵니다.',
+        '',
+        '작은 휴대용 화면에서는 여백과 줄 간격이 읽기의 리듬을 만듭니다. 크랭크를 부드럽게 돌리면 손 위치를 바꾸지 않고도 다음 쪽으로 넘어갑니다.',
+        '',
+        '# 제2장: 1비트 페이지',
+        '',
+        '브라우저에서 미리 1비트 페이지로 조판하면 한글 글꼴과 문장 부호가 또렷하게 유지되며 기기에서 즉시 열립니다.',
+      ].join('\n'),
+    },
+    ar: {
+      scriptLabel: 'Arabic / Persian',
+      title: 'ملاحظات في القراءة',
+      fileName: 'Pocket_Reading_AR.txt',
+      text: [
+        '# الفصل الأول: الورق وضوء النهار',
+        '',
+        'الشاشة الأحادية العاكسة تشبه الحبر على الورق أكثر من الشاشات المضيئة. تحت شمس الظهيرة تستقر الحروف بهدوء من دون وهج يرهق العين.',
+        '',
+        'في الكتب الجيبية الصغيرة يصنع توازن الهوامش وتباعد السطور راحة القراءة. بلمسة خفيفة على الذراع تنتقل الصفحة بسلاسة تامة.',
+        '',
+        '# الفصل الثاني: صفحات أحادية البت',
+        '',
+        'تُجهَّز الصفحات العربية مباشرة داخل المتصفح مع ضبط اتجاه النص من اليمين إلى اليسار من دون رفع أي ملفات.',
+      ].join('\n'),
+    },
+    he: {
+      scriptLabel: 'Hebrew',
+      title: 'רשימות על קריאה בכיס',
+      fileName: 'Pocket_Reading_HE.txt',
+      text: [
+        '# פרק ראשון: נייר ואור יום',
+        '',
+        'מסך מונוכרום רפלקטיבי מזכיר דיו על נייר הרבה יותר מאשר זכוכית מוארת. באור אחר הצהריים האותיות נחות בשקט ללא סנוור.',
+        '',
+        'במסך כיס קטן, לכל שוליים ולכל מרווח בין שורות יש משמעות. סיבוב עדין של הידית מעביר דף בקלילות בלי לשנות אחיזה.',
+        '',
+        '# פרק שני: עמודי ביט אחד',
+        '',
+        'העמודים מעובדים ישירות בדפדפן בכיוון ימין לשמאל, כך שכל ספר בעברית נפתח מיד ובחדות מלאה.',
+      ].join('\n'),
+    },
+    uk: {
+      scriptLabel: 'Ukrainian',
+      title: 'Нотатки про кишенькове читання',
+      fileName: 'Pocket_Reading_UK.txt',
+      text: [
+        '# Розділ 1: Папір і денне світло',
+        '',
+        'Рефлективний монохромний екран набагато ближчий до чорнила на папері, ніж до підсвіченого скла. У денному світлі рядки лягають спокійно й виразно, не втомлюючи очей.',
+        '',
+        'На кишеньковому дисплеї важливий кожен піксель полів і міжряддя. Легкий поворот ручки плавно гортає сторінку, поки ви чекаєте на каву чи їдете в поїзді.',
+        '',
+        '# Розділ 2: Однобітні сторінки',
+        '',
+        'Конвертер готує сторінки прямо у браузері, зберігаючи українську типографіку, літери «ї», «є», «ґ» та чіткий 1-бітний контраст.',
+      ].join('\n'),
+    },
+    el: {
+      scriptLabel: 'Greek',
+      title: 'Σημειώσεις για την ανάγνωση τσέπης',
+      fileName: 'Pocket_Reading_EL.txt',
+      text: [
+        '# Κεφάλαιο 1: Χαρτί και φως της ημέρας',
+        '',
+        'Μια ανακλαστική μονόχρωμη οθόνη μοιάζει πολύ περισσότερο με μελάνι σε χαρτί παρά με φωτιζόμενο γυαλί. Κάτω από το απογευματινό φως οι λέξεις στέκονται ήρεμα χωρίς αντανακλάσεις.',
+        '',
+        'Σε μια μικρή φορητή οθόνη κάθε περιθώριο και διάστιχο μετράει. Μια απαλή περιστροφή της μανιβέλας γυρίζει σελίδα αβίαστα.',
+        '',
+        '# Κεφάλαιο 2: Σελίδες ενός bit',
+        '',
+        'Όλη η στοιχειοθεσία γίνεται τοπικά στον περιηγητή σας, αποδίδοντας καθαρά τους ελληνικούς χαρακτήρες και τους τόνους.',
+      ].join('\n'),
+    },
+    hi: {
+      scriptLabel: 'Devanagari',
+      title: 'पॉकेट पठन टिप्पणियाँ',
+      fileName: 'Pocket_Reading_HI.txt',
+      text: [
+        '# अध्याय 1: कागज़ और दिन की रोशनी',
+        '',
+        'परावर्तक मोनोक्रोम स्क्रीन चमकते कांच की बजाय कागज़ पर छपी स्याही जैसी लगती है। दोपहर की धूप में बिना किसी चमक के अक्षर सहजता से पढ़े जाते हैं।',
+        '',
+        'छोटी स्क्रीन पर हाशिये और पंक्तियों के बीच का संतुलन पढ़ने की लय बनाता है। क्रैंक को हल्के से घुमाते ही अगला पृष्ठ तुरंत खुल जाता है।',
+      ].join('\n'),
+    },
+    th: {
+      scriptLabel: 'Thai',
+      title: 'บันทึกการอ่านฉบับพกพา',
+      fileName: 'Pocket_Reading_TH.txt',
+      text: [
+        '# บทที่ ๑: กระดาษและแสงแดด',
+        '',
+        'หน้าจอขาวดำแบบสะท้อนแสงให้ความรู้สึกใกล้เคียงหมึกบนกระดาษมากกว่ากระจกเรืองแสง แม้ในแสงแดดยามบ่าย ตัวอักษรยังคงคมชัดและสบายตา',
+        '',
+        'เพียงหมุนก้านเบาๆ หน้าหนังสือก็เลื่อนผ่านอย่างนุ่มนวล ทุกหน้าถูกจัดเรียงภายในเบราว์เซอร์ของคุณโดยตรงโดยไม่อัปโหลดไฟล์ใดๆ',
+      ].join('\n'),
+    },
+  };
+
+  const PRESET_TO_SAMPLE_KEY = {
+    'ja-mincho': 'ja',
+    'ja-gothic': 'ja',
+    'zh-song': 'zh',
+    'zh-hei': 'zh',
+    'ko-serif': 'ko',
+    'arabic-naskh': 'ar',
+    'hebrew-serif': 'he',
+    'ukrainian-serif': 'uk',
+    'greek-serif': 'el',
+    'cyrillic-greek': 'uk',
+    'devanagari-sans': 'hi',
+    'thai-sans': 'th',
+  };
+
+  function getSampleBookForPreset(presetId) {
+    const key = PRESET_TO_SAMPLE_KEY[presetId];
+    if (key && SCRIPT_SAMPLE_BOOKS[key]) {
+      return SCRIPT_SAMPLE_BOOKS[key];
+    }
+    return SAMPLE_BOOK;
+  }
 
   const textEncoder = new TextEncoder();
   const textDecoder = new TextDecoder('utf-8', { fatal: false });
@@ -1309,6 +1488,8 @@
     FONT_PRESETS,
     SCRIPT_TO_FONT,
     SAMPLE_BOOK,
+    SCRIPT_SAMPLE_BOOKS,
+    getSampleBookForPreset,
     detectDocumentScript,
     normalizeZipPath,
     parseZipCentralDirectory,

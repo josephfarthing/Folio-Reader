@@ -403,13 +403,49 @@ test('detectDocumentScript identifies non-Latin scripts and recommends matching 
   assert.equal(he.isRtl, true);
   assert.equal(he.recommendedFont, 'hebrew-serif');
 
-  const cyrl = FC.detectDocumentScript('Все счастливые семьи похожи друг на друга, каждая несчастливая семья несчастлива по-своему.');
+  const cyrl = FC.detectDocumentScript('Рефлективний монохромний екран набагато ближчий до чорнила на папері, зберігаючи літери ї, є та ґ.');
   assert.equal(cyrl.script, 'cyrl');
-  assert.equal(cyrl.recommendedFont, 'cyrillic-greek');
+  assert.equal(cyrl.recommendedFont, 'ukrainian-serif');
+
+  const grek = FC.detectDocumentScript('Μια ανακλαστική μονόχρωμη οθόνη μοιάζει πολύ περισσότερο με μελάνι σε χαρτί.');
+  assert.equal(grek.script, 'grek');
+  assert.equal(grek.recommendedFont, 'greek-serif');
 
   const latin = FC.detectDocumentScript('Call me Ishmael. Some years ago—never mind how long precisely.');
   assert.equal(latin.script, 'latin');
   assert.equal(latin.isNonLatin, false);
+});
+
+test('getSampleBookForPreset provides authentic preview text for every non-Latin alphabet (using Ukrainian and Greek)', () => {
+  const expected: Array<[string, string]> = [
+    ['ja-mincho', 'ja'],
+    ['ja-gothic', 'ja'],
+    ['zh-song', 'zh'],
+    ['zh-hei', 'zh'],
+    ['ko-serif', 'ko'],
+    ['arabic-naskh', 'ar'],
+    ['hebrew-serif', 'he'],
+    ['ukrainian-serif', 'cyrl'],
+    ['greek-serif', 'grek'],
+    ['devanagari-sans', 'deva'],
+    ['thai-sans', 'thai'],
+    ['serif-bold', 'latin'],
+  ];
+
+  for (const [presetId, expectedScript] of expected) {
+    const sample = FC.getSampleBookForPreset(presetId);
+    assert.ok(sample && sample.text.length > 40, `Expected sample text for ${presetId}`);
+    const detected = FC.detectDocumentScript(sample.text);
+    assert.equal(
+      detected.script,
+      expectedScript,
+      `Sample text for ${presetId} should detect as ${expectedScript}, got ${detected.script}`
+    );
+  }
+
+  // Verify Ukrainian sample specifically uses Ukrainian orthography (і / ї / є)
+  const ukSample = FC.getSampleBookForPreset('ukrainian-serif');
+  assert.match(ukSample.text, /[іїєґ]/i);
 });
 
 test('XTC typesetter wraps CJK without artificial spaces, respects kinsoku punctuation, and lays out Arabic RTL', () => {

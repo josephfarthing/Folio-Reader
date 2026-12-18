@@ -75,32 +75,60 @@ const SIZES = [
 ];
 
 const READING_FAMILIES = [
-  { prefix: 'Folio-LiterataBold', cssFamily: "'Literata', Georgia, serif", weight: 600, sizeScale: 0.72, threshold: 120 },
-  { prefix: 'Folio-Literata',     cssFamily: "'Literata', Georgia, serif", weight: 500, sizeScale: 0.72, threshold: 124 },
-  { prefix: 'Folio-Bitter',       cssFamily: "'Bitter', Georgia, serif",   weight: 600, sizeScale: 0.70, threshold: 122 },
-  { prefix: 'Folio-Merriweather', cssFamily: "'Merriweather', Georgia, serif", weight: 600, sizeScale: 0.65, threshold: 124 },
-  { prefix: 'Folio-Atkinson',     cssFamily: "'Atkinson Hyperlegible Next', sans-serif", weight: 500, sizeScale: 0.72, threshold: 122 },
+  { prefix: 'Folio-LiterataBold', cssFamily: "'Literata', Georgia, serif",               weight: 600, boldWeight: 750, italicWeight: 600, sizeScale: 0.72, threshold: 120 },
+  { prefix: 'Folio-Literata',     cssFamily: "'Literata', Georgia, serif",               weight: 500, boldWeight: 700, italicWeight: 500, sizeScale: 0.72, threshold: 124 },
+  { prefix: 'Folio-Bitter',       cssFamily: "'Bitter', Georgia, serif",                 weight: 600, boldWeight: 750, italicWeight: 600, sizeScale: 0.70, threshold: 122 },
+  { prefix: 'Folio-Merriweather', cssFamily: "'Merriweather', Georgia, serif",           weight: 600, boldWeight: 800, italicWeight: 600, sizeScale: 0.65, threshold: 124 },
+  { prefix: 'Folio-Atkinson',     cssFamily: "'Atkinson Hyperlegible Next', sans-serif", weight: 500, boldWeight: 700, italicWeight: 500, sizeScale: 0.72, threshold: 122 },
 ];
 
 const UI_FONTS = [
-  { name: 'Folio-UI-Regular', cssFamily: "'Plus Jakarta Sans', sans-serif", weight: 500, fontSizePx: 14.5, cellW: 22, cellH: 20, threshold: 118 },
-  { name: 'Folio-UI-Bold',    cssFamily: "'Plus Jakarta Sans', sans-serif", weight: 700, fontSizePx: 14.5, cellW: 22, cellH: 20, threshold: 116 },
-  { name: 'Folio-UI-Meta',    cssFamily: "'Plus Jakarta Sans', sans-serif", weight: 500, fontSizePx: 12.2, cellW: 18, cellH: 17, threshold: 108 },
-  { name: 'Folio-HUD-Large',  cssFamily: "'Plus Jakarta Sans', sans-serif", weight: 600, fontSizePx: 15.2, cellW: 22, cellH: 21, threshold: 116 },
+  { name: 'Folio-UI-Regular', cssFamily: "'Plus Jakarta Sans', sans-serif", weight: 500, style: 'normal', fontSizePx: 14.5, cellW: 22, cellH: 20, threshold: 118 },
+  { name: 'Folio-UI-Bold',    cssFamily: "'Plus Jakarta Sans', sans-serif", weight: 700, style: 'normal', fontSizePx: 14.5, cellW: 22, cellH: 20, threshold: 116 },
+  { name: 'Folio-UI-Meta',    cssFamily: "'Plus Jakarta Sans', sans-serif", weight: 500, style: 'normal', fontSizePx: 12.2, cellW: 18, cellH: 17, threshold: 108 },
+  { name: 'Folio-HUD-Large',  cssFamily: "'Plus Jakarta Sans', sans-serif", weight: 600, style: 'normal', fontSizePx: 15.2, cellW: 22, cellH: 21, threshold: 116 },
 ];
 
 const FONT_JOBS = [
   ...READING_FAMILIES.flatMap((fam) =>
-    SIZES.map((sz) => ({
-      name: `${fam.prefix}-${sz.suffix}`,
-      cssFamily: fam.cssFamily,
-      weight: fam.weight,
-      fontSizePx: Number((sz.cellH * fam.sizeScale).toFixed(2)),
-      cellW: sz.cellW,
-      cellH: sz.cellH,
-      threshold: fam.threshold,
-      isReading: true,
-    }))
+    SIZES.flatMap((sz) => {
+      const fontSizePx = Number((sz.cellH * fam.sizeScale).toFixed(2));
+      return [
+        {
+          name: `${fam.prefix}-${sz.suffix}`,
+          cssFamily: fam.cssFamily,
+          weight: fam.weight,
+          style: 'normal',
+          fontSizePx,
+          cellW: sz.cellW,
+          cellH: sz.cellH,
+          threshold: fam.threshold,
+          isReading: true,
+        },
+        {
+          name: `${fam.prefix}-${sz.suffix}-Italic`,
+          cssFamily: fam.cssFamily,
+          weight: fam.italicWeight,
+          style: 'italic',
+          fontSizePx,
+          cellW: sz.cellW,
+          cellH: sz.cellH,
+          threshold: Math.max(108, fam.threshold - 4),
+          isReading: true,
+        },
+        {
+          name: `${fam.prefix}-${sz.suffix}-Bold`,
+          cssFamily: fam.cssFamily,
+          weight: fam.boldWeight,
+          style: 'normal',
+          fontSizePx,
+          cellW: sz.cellW,
+          cellH: sz.cellH,
+          threshold: Math.max(108, fam.threshold - 4),
+          isReading: true,
+        },
+      ];
+    })
   ),
   ...UI_FONTS.map((u) => ({ ...u, isReading: false })),
 ];
@@ -114,7 +142,7 @@ function buildGeneratorHtml() {
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link
-    href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible+Next:wght@500;600&family=Bitter:wght@500;600&family=Literata:ital,opsz,wght@0,7..72,400..700;1,7..72,400..700&family=Merriweather:wght@400;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+    href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible+Next:ital,wght@0,400..800;1,400..800&family=Bitter:ital,wght@0,400..800;1,400..800&family=Literata:ital,opsz,wght@0,7..72,400..800;1,7..72,400..800&family=Merriweather:ital,opsz,wght@0,18..144,400..900;1,18..144,400..900&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
     rel="stylesheet"
   />
 </head>
@@ -169,10 +197,20 @@ function isSafeKernPair(a, b) {
 async function ensureFontsLoaded() {
   const specs = [
     "600 24px 'Literata'",
+    "italic 600 24px 'Literata'",
+    "750 24px 'Literata'",
     "500 24px 'Literata'",
+    "italic 500 24px 'Literata'",
+    "700 24px 'Literata'",
     "600 24px 'Bitter'",
+    "italic 600 24px 'Bitter'",
+    "750 24px 'Bitter'",
     "600 24px 'Merriweather'",
+    "italic 600 24px 'Merriweather'",
+    "800 24px 'Merriweather'",
     "500 24px 'Atkinson Hyperlegible Next'",
+    "italic 500 24px 'Atkinson Hyperlegible Next'",
+    "700 24px 'Atkinson Hyperlegible Next'",
     "500 14px 'Plus Jakarta Sans'",
     "600 15px 'Plus Jakarta Sans'",
     "700 14px 'Plus Jakarta Sans'",
@@ -188,7 +226,7 @@ function renderJob(job) {
   const rows = Math.ceil(CHARSET.length / cols);
   const cellW = job.cellW;
   const cellH = job.cellH;
-  const fontCss = job.weight + " " + job.fontSizePx + "px " + job.cssFamily;
+  const fontCss = (job.style === 'italic' ? 'italic ' : '') + job.weight + " " + job.fontSizePx + "px " + job.cssFamily;
 
   // Scratch canvas for individual glyph rasterization (generous padding around originX)
   const scratchW = cellW * 3;
@@ -541,40 +579,38 @@ async function renderProofSheet(generatedMap) {
 
   const bitterLarge = await loadFontObj('Folio-Bitter-Large');
   const literataLarge = await loadFontObj('Folio-LiterataBold-Large');
-  const atkinsonMed = await loadFontObj('Folio-Atkinson-Medium');
-  const merriMed = await loadFontObj('Folio-Merriweather-Medium');
+  const literataItalic = await loadFontObj('Folio-LiterataBold-Large-Italic');
+  const literataBold = await loadFontObj('Folio-LiterataBold-Large-Bold');
+  const bitterItalic = await loadFontObj('Folio-Bitter-Medium-Italic');
+  const atkinsonItalic = await loadFontObj('Folio-Atkinson-Medium-Italic');
 
   const frankenstein =
-    'These visions faded when I perused, for the first time, those poets whose effusions entranced my soul and lifted it to heaven. I also became a poet and for one year lived in a paradise of my own';
+    'These visions faded when I perused, for the first time, those poets whose effusions entranced my soul and lifted it to heaven.';
 
-  drawPanel(16, 16, 400, 276, 'Bitter Large (33px) — Exact Frankenstein Passage');
-  drawPlaydateText(bitterLarge, frankenstein, 32, 46, 368);
+  drawPanel(16, 16, 400, 276, 'Literata Bold Large (33px) — Regular + Italic + Bold');
+  drawPlaydateText(literataLarge, frankenstein, 32, 42, 368);
+  drawPlaydateText(literataItalic, 'Italic: “effusions faded first” — résumé, über', 32, 180, 368);
+  drawPlaydateText(literataBold, 'Bold: Chapter I — Strong Emphasis', 32, 248, 368);
 
-  drawPanel(428, 16, 400, 276, 'Literata Bold Large (33px) — Frankenstein + Kerning');
-  drawPlaydateText(literataLarge, frankenstein, 444, 46, 368);
+  drawPanel(428, 16, 400, 276, 'Bitter Large (33px) + Italic Medium (28px)');
+  drawPlaydateText(bitterLarge, frankenstein, 444, 42, 368);
+  drawPlaydateText(bitterItalic, 'Bitter Italic: “effusions faded lifted” — «C’est l’été»', 444, 198, 368);
 
-  drawPanel(16, 308, 400, 276, 'Multilingual Latin-Ext (Merriweather Medium 28px)');
+  drawPanel(16, 308, 400, 276, 'Atkinson Italic Medium (28px) + Kerning Pairs');
   drawPlaydateText(
-    merriMed,
-    '«C’est l’été», — «Übermäßig» · ¡Qué año! · Zażółć gęślą jaźń · Příliš žluťoučký kůň · ÆØÅ æøå · İstanbul · Știință · Őű',
+    atkinsonItalic,
+    'Atkinson Italic: effusions faded first lifted To Ta Va Wa — «Bonjour!» £19.99 €24.50',
     32,
     338,
     368
   );
 
-  drawPanel(428, 308, 400, 276, 'Kerning Stress Test (Atkinson Medium + Bitter Large)');
+  drawPanel(428, 308, 400, 276, 'Multilingual Kerning Stress (Bitter Large)');
   drawPlaydateText(
     bitterLarge,
-    'effusions faded first lifted To Ta Te Va Vo Wa We Wo Ya Yo Av Aw Ay r, y. P. F. “A” ‘T’ ’s',
+    '«C’est l’été», — «Übermäßig» · ¡Qué año! · Zażółć gęślą jaźń · ÆØÅ æøå · To Ta Va Wa Av r, y. ’s',
     444,
     338,
-    368
-  );
-  drawPlaydateText(
-    atkinsonMed,
-    'effusions faded first lifted — «Bonjour!» £19.99 €24.50',
-    444,
-    494,
     368
   );
 

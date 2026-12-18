@@ -5,6 +5,7 @@ export type CrankMode = 'smooth' | 'page';
 export type MarginPreset = 'compact' | 'normal' | 'wide';
 export type SpacingPreset = 'tight' | 'normal' | 'relaxed';
 export type RenderFormat = 'reflow' | 'xtc2';
+export type LibrarySortMode = 'az' | 'recent';
 
 export interface JumpOrigin {
   charIndex: number;
@@ -21,6 +22,7 @@ export interface FontFamilyOption {
   styleNote: string;
   fontFamily: string;
   fontWeight: number;
+  boldWeight: number;
   sizeScale: number;
 }
 
@@ -39,6 +41,7 @@ export interface FontOption {
   fontSizePx: number;
   lineHeightPx: number;
   fontWeight?: number;
+  boldWeight?: number;
 }
 
 export interface BookEntry {
@@ -74,6 +77,8 @@ export interface BookProgressState {
   readIndex: number;
   progress: number;
   bookmarks: Bookmark[];
+  finished?: boolean;
+  lastReadAt?: number;
 }
 
 export interface FolioSettings {
@@ -96,6 +101,8 @@ export interface FolioSettings {
 export interface PersistedState extends FolioSettings {
   fontScaleV3?: boolean;
   tutorialSeen?: boolean;
+  libSort: LibrarySortMode;
+  readSeq: number;
   books: Record<string, BookProgressState>;
   lastBookKey: string | null;
   folders: string[];
@@ -109,8 +116,15 @@ export interface PersistedState extends FolioSettings {
   }>;
 }
 
+export interface LayoutSegment {
+  text: string;
+  italic?: boolean;
+  bold?: boolean;
+}
+
 export interface LayoutLine {
   text: string;
+  segments?: LayoutSegment[];
   start: number;
   stop: number;
   height: number;
@@ -119,6 +133,9 @@ export interface LayoutLine {
   isHeading?: boolean;
   isSceneBreak?: boolean;
   hasHeadingRule?: boolean;
+  isBlockquote?: boolean;
+  isListItem?: boolean;
+  isListFirstLine?: boolean;
 }
 
 export const DEVICE_WIDTH = 400;
@@ -175,6 +192,7 @@ export const FONT_FAMILIES: FontFamilyOption[] = [
     styleNote: 'Bolder editorial serif',
     fontFamily: "'Literata', Georgia, serif",
     fontWeight: 600,
+    boldWeight: 800,
     sizeScale: 0.74,
   },
   {
@@ -183,6 +201,7 @@ export const FONT_FAMILIES: FontFamilyOption[] = [
     styleNote: 'Classic literary serif',
     fontFamily: "'Literata', Georgia, serif",
     fontWeight: 500,
+    boldWeight: 700,
     sizeScale: 0.74,
   },
   {
@@ -191,6 +210,7 @@ export const FONT_FAMILIES: FontFamilyOption[] = [
     styleNote: 'Sturdy slab serif',
     fontFamily: "'Bitter', Georgia, serif",
     fontWeight: 600,
+    boldWeight: 700,
     sizeScale: 0.72,
   },
   {
@@ -199,6 +219,7 @@ export const FONT_FAMILIES: FontFamilyOption[] = [
     styleNote: 'Crisp book serif',
     fontFamily: "'Merriweather', Georgia, serif",
     fontWeight: 600,
+    boldWeight: 700,
     sizeScale: 0.67,
   },
   {
@@ -207,6 +228,7 @@ export const FONT_FAMILIES: FontFamilyOption[] = [
     styleNote: 'Hyperlegible sans',
     fontFamily: "'Atkinson Hyperlegible Next', system-ui, sans-serif",
     fontWeight: 500,
+    boldWeight: 700,
     sizeScale: 0.74,
   },
 ];
@@ -232,6 +254,7 @@ export function resolveReaderFont(
     name: `${family.name} · ${size.name}`,
     fontFamily: family.fontFamily,
     fontWeight: family.fontWeight,
+    boldWeight: family.boldWeight,
     fontSizePx: Number((size.lineHeightPx * family.sizeScale).toFixed(2)),
     lineHeightPx: size.lineHeightPx,
   };

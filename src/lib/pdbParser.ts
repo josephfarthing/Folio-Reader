@@ -88,8 +88,9 @@ export function parseBookContent(rawText: string, isPDB: boolean): ParsedBook {
 
   const chapters: Chapter[] = rawChapters.map((c, idx) => {
     const rawByteIndex = Math.max(1, Number(c.index ?? 1));
+    const cleanTitle = (c.title ?? '').replace(/[\u0001-\u0006]/g, '').replace(/\s+/g, ' ').trim();
     return {
-      title: c.title?.trim() || `Chapter ${idx + 1}`,
+      title: cleanTitle || `Chapter ${idx + 1}`,
       rawByteIndex,
       index: offsetMap.get(rawByteIndex) ?? 0,
     };

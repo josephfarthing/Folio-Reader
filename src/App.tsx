@@ -36,8 +36,10 @@ import {
   getBooksForTab,
   getMaxTabIndex,
   isRangeBookmarked,
+  resetBookProgress,
   TAB_ALL_BOOKS,
   TAB_READING,
+  toggleBookFinished,
   toggleBookmarkForPage,
 } from './lib/libraryLogic';
 import { loadPersistedState, savePersistedState } from './lib/storage';
@@ -199,10 +201,30 @@ export function App() {
         masterLibrary,
         persisted.books,
         persisted.folders,
-        persisted.folderMap
+        persisted.folderMap,
+        persisted.libSort
       ),
-    [currentTabIdx, masterLibrary, persisted.books, persisted.folders, persisted.folderMap]
+    [
+      currentTabIdx,
+      masterLibrary,
+      persisted.books,
+      persisted.folders,
+      persisted.folderMap,
+      persisted.libSort,
+    ]
   );
+
+  const assignTargetEntry = useMemo(
+    () => (assignTargetBook ? masterLibrary.find((b) => b.name === assignTargetBook) ?? null : null),
+    [assignTargetBook, masterLibrary]
+  );
+  const assignTargetBookFinished = useMemo(() => {
+    if (!assignTargetBook) return false;
+    const st = persisted.books[assignTargetBook];
+    return Boolean(st?.finished) || (st?.progress ?? 0) >= 0.995;
+  }, [assignTargetBook, persisted.books]);
+  const assignTargetBookIsEpub = assignTargetEntry?.ext === '.epub';
+  const bookOptionsCount = 2 + 1 + persisted.folders.length;
 
   useEffect(() => {
     setHighlightedIdx((prev) => Math.max(0, Math.min(prev, Math.max(0, visibleBooks.length - 1))));
@@ -323,25 +345,35 @@ export function App() {
     [activeBookmarks, pageStartChar, pageEndChar]
   );
 
-  // Persist reading position cleanly
-  const saveProgressForBook = useCallback((bookName: string, nextChar: number, totalChars: number) => {
-    const pct = totalChars > 1 ? Math.max(0, Math.min(1, nextChar / totalChars)) : 0;
-    setPersisted((prev) => {
-      const existing = prev.books[bookName] ?? { readIndex: 0, progress: 0, bookmarks: [] };
-      return {
-        ...prev,
-        lastBookKey: bookName,
-        books: {
-          ...prev.books,
-          [bookName]: {
-            ...existing,
-            readIndex: nextChar,
-            progress: pct,
+  // Persist reading position cleanly (with monotonic readSeq for Recent sorting)
+  const saveProgressForBook = useCallback(
+    (bookName: string, nextChar: number, totalChars: number, bumpRecent = false, clearFinished = false) => {
+      const pct = totalChars > 1 ? Math.max(0, Math.min(1, nextChar / totalChars)) : 0;
+      setPersisted((prev) => {
+        const existing = prev.books[bookName] ?? { readIndex: 0, progress: 0, bookmarks: [] };
+        const nextSeq = bumpRecent ? (prev.readSeq ?? 0) + 1 : prev.readSeq ?? 0;
+        const nextFinished = clearFinished
+          ? pct >= 0.995
+          : existing.finished || pct >= 0.995;
+        return {
+          ...prev,
+          readSeq: nextSeq,
+          lastBookKey: bookName,
+          books: {
+            ...prev.books,
+            [bookName]: {
+              ...existing,
+              readIndex: nextChar,
+              progress: nextFinished && !clearFinished ? Math.max(pct, existing.progress) : pct,
+              finished: nextFinished,
+              lastReadAt: bumpRecent ? nextSeq : existing.lastReadAt ?? nextSeq,
+            },
           },
-        },
-      };
-    });
-  }, []);
+        };
+      });
+    },
+    []
+  );
 
   // Open a book into Reader
   const openBook = useCallback(
@@ -366,7 +398,7 @@ export function App() {
         setParsedBook(parsed);
         setCharIndex(clampedIdx);
         pageEnteredAtRef.current = Date.now();
-        saveProgressForBook(book.name, clampedIdx, parsed.totalChars);
+        saveProgressForBook(book.name, clampedIdx, parsed.totalChars, true, false);
       } catch (err) {
         setImportStatus({
           kind: 'error',
@@ -428,7 +460,7 @@ export function App() {
     pageEnteredAtRef.current = Date.now();
     setScrollYOffset(0);
     setCharIndex(nextStart);
-    saveProgressForBook(activeBook.name, nextStart, parsedBook.totalChars);
+    saveProgressForBook(activeBook.name, nextStart, parsedBook.totalChars, false, true);
   }, [parsedBook, activeBook, pageLines, charIndex, persisted.charsPerMin, saveProgressForBook]);
 
   const goToPrevPage = useCallback(() => {
@@ -438,7 +470,7 @@ export function App() {
     pageEnteredAtRef.current = Date.now();
     setScrollYOffset(0);
     setCharIndex(prevStart);
-    saveProgressForBook(activeBook.name, prevStart, parsedBook.totalChars);
+    saveProgressForBook(activeBook.name, prevStart, parsedBook.totalChars, false, true);
   }, [parsedBook, activeBook, charIndex, linesPerScreen, layoutConfig, saveProgressForBook]);
 
   const jumpToCharIndex = useCallback(
@@ -456,7 +488,7 @@ export function App() {
       pageEnteredAtRef.current = Date.now();
       setScrollYOffset(0);
       setCharIndex(clamped);
-      saveProgressForBook(activeBook.name, clamped, parsedBook.totalChars);
+      saveProgressForBook(activeBook.name, clamped, parsedBook.totalChars, false, true);
     },
     [parsedBook, activeBook, charIndex, progress, saveProgressForBook]
   );
@@ -533,6 +565,27 @@ export function App() {
     setPersisted((prev) => ({
       ...prev,
       folderMap: assignBookToFolder(prev.folderMap, bookName, folderName),
+    }));
+  }, []);
+
+  const handleToggleBookFinished = useCallback((bookName: string) => {
+    setPersisted((prev) => ({
+      ...prev,
+      books: toggleBookFinished(prev.books, bookName),
+    }));
+  }, []);
+
+  const handleResetBookProgress = useCallback((bookName: string) => {
+    setPersisted((prev) => ({
+      ...prev,
+      books: resetBookProgress(prev.books, bookName),
+    }));
+  }, []);
+
+  const handleToggleLibSort = useCallback(() => {
+    setPersisted((prev) => ({
+      ...prev,
+      libSort: prev.libSort === 'recent' ? 'az' : 'recent',
     }));
   }, []);
 
@@ -628,7 +681,9 @@ export function App() {
         if (Math.abs(crankAccumRef.current) >= 42) {
           const dir = crankAccumRef.current > 0 ? 1 : -1;
           crankAccumRef.current = 0;
-          setModalSelectedIdx((idx) => Math.max(0, Math.min(persisted.folders.length, idx + dir)));
+          setModalSelectedIdx((idx) =>
+            Math.max(0, Math.min(Math.max(0, bookOptionsCount - 1), idx + dir))
+          );
         }
         return;
       }
@@ -712,7 +767,7 @@ export function App() {
       navTab,
       activeBookmarks.length,
       lastJumpOrigin,
-      persisted.folders.length,
+      bookOptionsCount,
       persisted.crankMode,
       scene,
       visibleBooks.length,
@@ -755,7 +810,7 @@ export function App() {
       return;
     }
     if (activeModal === 'folder-assign') {
-      setModalSelectedIdx((i) => Math.min(persisted.folders.length, i + 1));
+      setModalSelectedIdx((i) => Math.min(Math.max(0, bookOptionsCount - 1), i + 1));
       return;
     }
     if (activeModal === 'nav') {
@@ -771,7 +826,7 @@ export function App() {
     } else {
       goToNextPage();
     }
-  }, [activeModal, navTab, persisted.folders.length, activeBookmarks.length, lastJumpOrigin, parsedBook?.chapters.length, scene, visibleBooks.length, goToNextPage]);
+  }, [activeModal, navTab, bookOptionsCount, activeBookmarks.length, lastJumpOrigin, parsedBook?.chapters.length, scene, visibleBooks.length, goToNextPage]);
 
   const handleLeftDown = useCallback(() => {
     if (activeModal === 'tutorial') {
@@ -852,8 +907,15 @@ export function App() {
       return;
     }
     if (activeModal === 'folder-assign' && assignTargetBook) {
-      const folder = modalSelectedIdx === 0 ? null : persisted.folders[modalSelectedIdx - 1] ?? null;
-      handleAssignFolder(assignTargetBook, folder);
+      if (modalSelectedIdx === 0) {
+        handleToggleBookFinished(assignTargetBook);
+      } else if (modalSelectedIdx === 1) {
+        handleResetBookProgress(assignTargetBook);
+      } else {
+        const shelfIdx = modalSelectedIdx - 2;
+        const folder = shelfIdx === 0 ? null : persisted.folders[shelfIdx - 1] ?? null;
+        handleAssignFolder(assignTargetBook, folder);
+      }
       setActiveModal('none');
       return;
     }
@@ -908,6 +970,8 @@ export function App() {
     assignTargetBook,
     persisted.folders,
     handleAssignFolder,
+    handleToggleBookFinished,
+    handleResetBookProgress,
     navTab,
     lastJumpOrigin,
     activeBookmarks,
@@ -1075,7 +1139,7 @@ export function App() {
           setLastJumpOrigin(null);
           setScene('READER');
           setActiveModal('none');
-          saveProgressForBook(baseName, 0, parsed.totalChars);
+          saveProgressForBook(baseName, 0, parsed.totalChars, true, true);
           setImportStatus({
             kind: 'ok',
             message: `Indexed "${baseName}" (${parsed.chapters.length} chapters) — ready to read or export.`,
@@ -1110,7 +1174,7 @@ export function App() {
           setLastJumpOrigin(null);
           setScene('READER');
           setActiveModal('none');
-          saveProgressForBook(baseName, 0, parsed.totalChars);
+          saveProgressForBook(baseName, 0, parsed.totalChars, true, true);
           setImportStatus({
             kind: 'ok',
             message: `Loaded "${baseName}" (${parsed.chapters.length} chapters).`,
@@ -1185,6 +1249,7 @@ export function App() {
 
         let drawY = marginCfg.y;
         const baseWeight = activeFont.fontWeight ?? 400;
+        const boldWeight = activeFont.boldWeight ?? 700;
         for (const l of pageFit) {
           if (l.isSceneBreak) {
             const cx = Math.floor(XTC_SCREEN_W / 2);
@@ -1195,8 +1260,8 @@ export function App() {
               ctx.fill();
             }
           } else if (l.text.trim().length > 0) {
-            ctx.font = `${l.isBoldLine ? 700 : baseWeight} ${activeFont.fontSizePx}px ${activeFont.fontFamily}`;
             if (l.isHeading) {
+              ctx.font = `${boldWeight} ${activeFont.fontSizePx}px ${activeFont.fontFamily}`;
               const w = ctx.measureText(l.text).width;
               const drawX = Math.max(marginCfg.x, Math.floor((XTC_SCREEN_W - w) / 2));
               ctx.fillText(l.text, drawX, drawY);
@@ -1209,8 +1274,33 @@ export function App() {
                 }
               }
             } else {
-              const drawX = marginCfg.x + (l.isParagraphStart ? marginCfg.indent : 0);
-              ctx.fillText(l.text, drawX, drawY);
+              let drawX = marginCfg.x;
+              if (l.isBlockquote) {
+                ctx.fillRect(marginCfg.x + 5, drawY, 2, l.height);
+                drawX = marginCfg.x + 14;
+              } else if (l.isListItem) {
+                if (l.isListFirstLine) {
+                  ctx.font = `${baseWeight} ${activeFont.fontSizePx}px ${activeFont.fontFamily}`;
+                  ctx.fillText('•', marginCfg.x + 3, drawY);
+                }
+                drawX = marginCfg.x + 16;
+              } else if (l.isParagraphStart) {
+                drawX = marginCfg.x + marginCfg.indent;
+              }
+
+              if (l.segments && l.segments.length > 0) {
+                let cx = drawX;
+                for (const seg of l.segments) {
+                  const segW = seg.bold ? boldWeight : baseWeight;
+                  const segStyle = seg.italic ? 'italic ' : '';
+                  ctx.font = `${segStyle}${segW} ${activeFont.fontSizePx}px ${activeFont.fontFamily}`;
+                  ctx.fillText(seg.text, cx, drawY);
+                  cx += ctx.measureText(seg.text).width;
+                }
+              } else {
+                ctx.font = `${l.isBoldLine ? boldWeight : baseWeight} ${activeFont.fontSizePx}px ${activeFont.fontFamily}`;
+                ctx.fillText(l.text, drawX, drawY);
+              }
             }
           }
           drawY += l.height;
@@ -1264,7 +1354,7 @@ export function App() {
       title: ch.title,
       index: encoder.encode(parsedBook.body.slice(0, ch.index)).length + 1,
     }));
-    const rawPdb = `${JSON.stringify({ chapters: metaChapters })}\n---PDB---\n${parsedBook.body}`;
+    const rawPdb = `${JSON.stringify({ v: 2, chapters: metaChapters })}\n---PDB---\n${parsedBook.body}`;
     const blob = new Blob([rawPdb], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -1483,10 +1573,13 @@ export function App() {
                 settings={settings}
                 folders={persisted.folders}
                 currentTabIndex={currentTabIdx}
+                libSort={persisted.libSort}
                 assignTargetBook={assignTargetBook}
                 assignedFolderName={
                   assignTargetBook ? persisted.folderMap[assignTargetBook] ?? null : null
                 }
+                assignTargetBookFinished={assignTargetBookFinished}
+                assignTargetBookIsEpub={assignTargetBookIsEpub}
                 selectedIndex={modalSelectedIdx}
                 onSelectIndex={setModalSelectedIdx}
                 onClose={() => setActiveModal('none')}
@@ -1505,10 +1598,13 @@ export function App() {
                 }}
                 onOpenTutorial={handleOpenTutorial}
                 onCompleteTutorial={handleCompleteTutorial}
+                onToggleLibSort={handleToggleLibSort}
                 onJumpToIndex={jumpToCharIndex}
                 onDeleteBookmark={handleDeleteBookmark}
                 onUpdateSettings={updateSettings}
                 onAssignFolder={handleAssignFolder}
+                onToggleBookFinished={handleToggleBookFinished}
+                onResetBookProgress={handleResetBookProgress}
                 onCreateFolder={handleCreateFolder}
                 onDeleteCurrentFolder={handleDeleteCurrentFolder}
               />

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import JSZip from 'jszip';
 import { inflate } from 'pako';
 import {
   CONTENT_HEIGHT,
@@ -27,6 +28,10 @@ import {
 } from './pdbParser';
 import {
   findSuffixHyphenBreak,
+  INLINE_BOLD_OFF,
+  INLINE_BOLD_ON,
+  INLINE_ITALIC_OFF,
+  INLINE_ITALIC_ON,
   isHeadingParagraph,
   isSceneBreakParagraph,
   layoutBackwardLines,
@@ -42,8 +47,10 @@ import {
   getTabName,
   isRangeBookmarked,
   MAX_CUSTOM_FOLDERS,
+  resetBookProgress,
   TAB_ALL_BOOKS,
   TAB_READING,
+  toggleBookFinished,
   toggleBookmarkForPage,
 } from './libraryLogic';
 import {
@@ -52,6 +59,7 @@ import {
   estimateBookXtcMetrics,
   estimatePowerProfile,
   packRgbaTo1Bit,
+  parseEpubArrayBuffer,
   XTC_PAGE_BYTES,
   XTC_PAGE_H,
   XTC_SCREEN_W,
@@ -295,13 +303,16 @@ test('5 reading font families x 6 sizes (24-46px) match Playdate .fnt assets and
       const resolved = resolveReaderFont(fam.id, sz.id);
       assert.ok(resolved.lineHeightPx >= 24 && resolved.lineHeightPx <= 46);
       assert.ok(resolved.fontSizePx > 14 && resolved.fontSizePx < resolved.lineHeightPx);
+      assert.ok((resolved.boldWeight ?? 0) >= 700);
 
-      const base = `${familyPrefixes[fam.id]}-${sizeSuffixes[sz.id]}`;
-      assert.ok(dirEntries.includes(`${base}.fnt`), `Missing Playdate font metadata: ${base}.fnt`);
-      assert.ok(
-        dirEntries.some((f) => f.startsWith(`${base}-table-`) && f.endsWith(`-${sz.lineHeightPx}.png`)),
-        `Missing Playdate 1-bit font sheet for ${base} at height ${sz.lineHeightPx}px`
-      );
+      for (const styleSuffix of ['', '-Italic', '-Bold']) {
+        const base = `${familyPrefixes[fam.id]}-${sizeSuffixes[sz.id]}${styleSuffix}`;
+        assert.ok(dirEntries.includes(`${base}.fnt`), `Missing Playdate font metadata: ${base}.fnt`);
+        assert.ok(
+          dirEntries.some((f) => f.startsWith(`${base}-table-`) && f.endsWith(`-${sz.lineHeightPx}.png`)),
+          `Missing Playdate 1-bit font sheet for ${base} at height ${sz.lineHeightPx}px`
+        );
+      }
     }
   }
 
@@ -333,10 +344,10 @@ test('interactive Folio tutorial has 6 steps and steps forward, backward, and co
   assert.deepEqual(stepTutorial(5, 1), { nextStep: 5, completed: true });
 });
 
-test('all 34 Playdate .fnt files include 272 multilingual glyphs, tracking=0, valid PNG tables, and kerning pairs', () => {
+test('all 94 Playdate .fnt files (Regular, Italic, Bold + UI/HUD) include 272 multilingual glyphs, tracking=0, valid PNG tables, and kerning pairs', () => {
   const fontDir = path.resolve(process.cwd(), 'source/fonts/folio');
   const fntFiles = fs.readdirSync(fontDir).filter((f) => f.endsWith('.fnt')).sort();
-  assert.equal(fntFiles.length, 34);
+  assert.equal(fntFiles.length, 94);
 
   const requiredChars = ['space', 'f', 'u', 'é', 'ü', 'ñ', 'ß', 'œ', 'ł', 'ž', 'ș', 'ğ', 'Æ', '«', '—', '’', '€'];
 
@@ -479,4 +490,176 @@ test('editorial headings, scene breaks, flush-left opening paragraphs, and chapt
   assert.equal(formatChapterRemainingTime(chapters, 135000, 148500, 1350), '10m left');
   // Chapterless .txt falls back gracefully to book time remaining
   assert.equal(formatChapterRemainingTime([], 0, 13500, 1350), '10m left');
+});
+
+test('inline italics/bold segments, blockquotes, and hanging bullet lists wrap accurately across lines', () => {
+  const body = [
+    `She whispered ${INLINE_ITALIC_ON}very softly indeed across the room${INLINE_ITALIC_OFF} while ${INLINE_BOLD_ON}standing firm${INLINE_BOLD_OFF}.`,
+    `> A long blockquote with ${INLINE_ITALIC_ON}emphasized words${INLINE_ITALIC_OFF} that wraps onto a second line.`,
+    `• First bullet item with ${INLINE_BOLD_ON}strong lead${INLINE_BOLD_OFF} and continuation text that wraps cleanly.`,
+  ].join('\n');
+
+  const cfg = {
+    maxWidth: 200,
+    lineHeight: 28,
+    paraIndent: 14,
+    hyphenationEnabled: false,
+    measureText: fixedMeasure,
+  };
+
+  const lines = layoutForwardLines(body, 0, 20, cfg);
+
+  // Markers never leak into rendered text
+  for (const line of lines) {
+    assert.ok(!/[\u0001-\u0006]/.test(line.text), `Control marker leaked into line: ${line.text}`);
+  }
+
+  // Inline italic span wraps across two lines and preserves italic=true on both
+  const italicSegments = lines.flatMap((l) => (l.segments ?? []).filter((s) => s.italic));
+  assert.ok(italicSegments.length >= 2, 'Expected wrapped italic segments across lines');
+  assert.ok(italicSegments.some((s) => s.text.includes('softly')));
+
+  // Inline bold segment captured cleanly
+  const boldSegments = lines.flatMap((l) => (l.segments ?? []).filter((s) => s.bold));
+  assert.ok(boldSegments.some((s) => s.text.includes('standing') || s.text.includes('firm')));
+
+  // Blockquote lines strip "> ", set isBlockquote=true, and suppress paragraph indent
+  const bqLines = lines.filter((l) => l.isBlockquote);
+  assert.ok(bqLines.length >= 2, 'Expected multi-line blockquote');
+  assert.equal(bqLines[0].isParagraphStart, false);
+  assert.ok(bqLines[0].text.startsWith('A long blockquote'));
+
+  // Hanging bullet list strips "• ", sets isListFirstLine only on line 0
+  const liLines = lines.filter((l) => l.isListItem);
+  assert.ok(liLines.length >= 2, 'Expected multi-line list item');
+  assert.equal(liLines[0].isListFirstLine, true);
+  assert.equal(liLines[1].isListFirstLine, false);
+  assert.ok(liLines[0].text.startsWith('First bullet item'));
+});
+
+test('parseEpubArrayBuffer resolves real EPUB3 nav and EPUB2 toc.ncx chapter titles plus rich XHTML formatting', async () => {
+  // 1. EPUB3 archive with nav.xhtml TOC + rich formatting
+  const zip3 = new JSZip();
+  zip3.file(
+    'META-INF/container.xml',
+    `<?xml version="1.0"?><container version="1.0"><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>`
+  );
+  zip3.file(
+    'OEBPS/content.opf',
+    `<?xml version="1.0"?><package version="3.0"><manifest>
+      <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+      <item id="c1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/>
+      <item id="c2" href="Text/ch2.xhtml" media-type="application/xhtml+xml"/>
+    </manifest><spine><itemref idref="c1"/><itemref idref="c2"/></spine></package>`
+  );
+  zip3.file(
+    'OEBPS/nav.xhtml',
+    `<html xmlns:epub="http://www.idpf.org/2007/ops"><body>
+      <nav epub:type="toc"><ol>
+        <li><a href="Text/ch1.xhtml#top">I. The Loomings</a></li>
+        <li><a href="Text/ch2.xhtml">II. The Carpet-Bag</a></li>
+      </ol></nav>
+    </body></html>`
+  );
+  zip3.file(
+    'OEBPS/Text/ch1.xhtml',
+    `<html><body>
+      <h1>Chapter One</h1>
+      <p>Call me <em>Ishmael</em> and remember <strong>this night</strong>.</p>
+      <blockquote><p>Truth is rarely pure and never simple.</p></blockquote>
+      <hr/>
+      <ul><li>Pack <em>warm</em> coat</li><li>Board the ship</li></ul>
+    </body></html>`
+  );
+  zip3.file(
+    'OEBPS/Text/ch2.xhtml',
+    `<html><body><p>Opening paragraph without an h1 tag.</p></body></html>`
+  );
+
+  const buf3 = await zip3.generateAsync({ type: 'arraybuffer' });
+  const res3 = await parseEpubArrayBuffer(buf3);
+
+  assert.equal(res3.parsed.chapters.length, 2);
+  assert.equal(res3.parsed.chapters[0].title, 'I. The Loomings');
+  assert.equal(res3.parsed.chapters[1].title, 'II. The Carpet-Bag');
+  assert.ok(res3.rawPdbText.startsWith('{"v":2,"chapters":'));
+  assert.ok(res3.parsed.body.includes('*Chapter One*'));
+  assert.ok(res3.parsed.body.includes(`${INLINE_ITALIC_ON}Ishmael${INLINE_ITALIC_OFF}`));
+  assert.ok(res3.parsed.body.includes(`${INLINE_BOLD_ON}this night${INLINE_BOLD_OFF}`));
+  assert.ok(res3.parsed.body.includes('> Truth is rarely pure and never simple.'));
+  assert.ok(res3.parsed.body.includes('* * *'));
+  assert.ok(res3.parsed.body.includes(`• Pack ${INLINE_ITALIC_ON}warm${INLINE_ITALIC_OFF} coat`));
+
+  // 2. EPUB2 archive with nested toc.ncx
+  const zip2 = new JSZip();
+  zip2.file(
+    'META-INF/container.xml',
+    `<?xml version="1.0"?><container><rootfiles><rootfile full-path="OPS/book.opf"/></rootfiles></container>`
+  );
+  zip2.file(
+    'OPS/book.opf',
+    `<package version="2.0"><manifest>
+      <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+      <item id="p1" href="part1.xhtml" media-type="application/xhtml+xml"/>
+      <item id="p2" href="part2.xhtml" media-type="application/xhtml+xml"/>
+    </manifest><spine toc="ncx"><itemref idref="p1"/><itemref idref="p2"/></spine></package>`
+  );
+  zip2.file(
+    'OPS/toc.ncx',
+    `<ncx><navMap>
+      <navPoint id="np1"><navLabel><text>Part One: Arrival</text></navLabel><content src="part1.xhtml"/>
+        <navPoint id="np2"><navLabel><text>Part Two: Departure</text></navLabel><content src="part2.xhtml#sec1"/></navPoint>
+      </navPoint>
+    </navMap></ncx>`
+  );
+  zip2.file('OPS/part1.xhtml', `<html><body><p>First scene.</p></body></html>`);
+  zip2.file('OPS/part2.xhtml', `<html><body><p>Second scene.</p></body></html>`);
+
+  const buf2 = await zip2.generateAsync({ type: 'arraybuffer' });
+  const res2 = await parseEpubArrayBuffer(buf2);
+
+  assert.equal(res2.parsed.chapters.length, 2);
+  assert.equal(res2.parsed.chapters[0].title, 'Part One: Arrival');
+  assert.equal(res2.parsed.chapters[1].title, 'Part Two: Departure');
+});
+
+test('Library Recent sort, Mark Finished/Unread, and Reset Progress behave consistently', () => {
+  const library = buildMasterLibrary([]);
+  let state: Record<string, { readIndex: number; progress: number; bookmarks: []; finished?: boolean; lastReadAt?: number }> = {
+    'The Great Gatsby': { readIndex: 500, progress: 0.25, bookmarks: [], lastReadAt: 10 },
+    Frankenstein: { readIndex: 800, progress: 0.4, bookmarks: [], lastReadAt: 25 },
+  };
+
+  // Recent sort orders most recently opened first, with A-Z tiebreak for unread titles
+  const recentOrder = getBooksForTab(TAB_ALL_BOOKS, library, state, [], {}, 'recent');
+  assert.equal(recentOrder[0].name, 'Frankenstein');
+  assert.equal(recentOrder[1].name, 'The Great Gatsby');
+  assert.equal(recentOrder[2].name, 'Adventures of Sherlock Holmes');
+
+  // A-Z sort preserves alphabetical order regardless of lastReadAt
+  const azOrder = getBooksForTab(TAB_ALL_BOOKS, library, state, [], {}, 'az');
+  assert.equal(azOrder[0].name, 'Adventures of Sherlock Holmes');
+
+  // Mark Finished removes book from Reading tab and sets finished=true, progress=1
+  state = toggleBookFinished(state, 'Frankenstein') as typeof state;
+  assert.equal(state.Frankenstein.finished, true);
+  assert.equal(state.Frankenstein.progress, 1);
+  const readingAfterFinish = getBooksForTab(TAB_READING, library, state, [], {}, 'recent');
+  assert.deepEqual(
+    readingAfterFinish.map((b) => b.name),
+    ['The Great Gatsby']
+  );
+
+  // Toggle Finished again marks it Unread
+  state = toggleBookFinished(state, 'Frankenstein') as typeof state;
+  assert.equal(state.Frankenstein.finished, false);
+  assert.equal(state.Frankenstein.progress, 0);
+
+  // Reset Progress zeroes readIndex, progress, finished, and lastReadAt
+  state = resetBookProgress(state, 'The Great Gatsby') as typeof state;
+  assert.equal(state['The Great Gatsby'].readIndex, 0);
+  assert.equal(state['The Great Gatsby'].progress, 0);
+  assert.equal(state['The Great Gatsby'].finished, false);
+  assert.equal(state['The Great Gatsby'].lastReadAt, 0);
+  assert.equal(getBooksForTab(TAB_READING, library, state, [], {}, 'az').length, 0);
 });

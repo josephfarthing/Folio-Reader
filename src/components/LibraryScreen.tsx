@@ -187,17 +187,18 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             {visibleSlice.map((book, localIdx) => {
               const absIdx = startIdx + localIdx;
               const isSelected = absIdx === highlightedIndex;
-              const pctRatio = Math.max(0, Math.min(1, booksState[book.name]?.progress ?? 0));
-              const pct = Math.floor(pctRatio * 100);
-              const hasProgress = pct > 0;
+              const bookState = booksState[book.name];
+              const pctRatio = Math.max(0, Math.min(1, bookState?.progress ?? 0));
+              const isFinished = Boolean(bookState?.finished) || pctRatio >= 0.995;
+              const pct = isFinished ? 100 : Math.floor(pctRatio * 100);
+              const hasProgress = isFinished || pct > 0;
               const assignedFolder = folderMap[book.name];
               const formatLabel = book.ext.replace('.', '');
+              const statusTag = isFinished ? 'Done' : hasProgress ? `${pct}%` : formatLabel;
               const rightLabel =
                 assignedFolder && currentTabIndex <= 0
-                  ? `${assignedFolder} · ${hasProgress ? `${pct}%` : formatLabel}`
-                  : hasProgress
-                  ? `${pct}%`
-                  : formatLabel;
+                  ? `${assignedFolder} · ${statusTag}`
+                  : statusTag;
 
               return (
                 <div
@@ -234,6 +235,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                             ? 'text-[#B7B5AD]/90 [.playdate-lcd-inverted_&]:text-[#1A1918]/90'
                             : 'opacity-80'
                         }`}
+                        data-testid={`book-status-${book.name}`}
                       >
                         {rightLabel}
                       </span>
@@ -241,21 +243,22 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                         <button
                           type="button"
                           onClick={() => onAssignFolderForBook(book)}
-                          aria-label={`Assign folder for ${book.name}`}
-                          title="Assign to folder (Hold A)"
+                          aria-label={`Book options for ${book.name}`}
+                          title="Book options (Hold A)"
+                          data-testid="book-options-btn"
                           className="px-1.5 py-[1px] text-[10.5px] font-bold rounded-[3px] border border-[#B7B5AD]/70 text-[#B7B5AD] [.playdate-lcd-inverted_&]:border-[#1A1918]/70 [.playdate-lcd-inverted_&]:text-[#1A1918] cursor-pointer hover:opacity-80"
                         >
-                          Shelf
+                          Options
                         </button>
                       )}
                     </div>
                   </div>
 
-                  {/* Inline 3px Editorial Reading Progress Bar for started books */}
+                  {/* Inline 3px Editorial Reading Progress Bar for started/finished books */}
                   {hasProgress && (
                     <div
                       className="mt-[5px] relative h-[3px] w-full flex items-center"
-                      aria-label={`${pct}% read`}
+                      aria-label={isFinished ? 'Finished' : `${pct}% read`}
                       data-testid={`book-progress-${book.name}`}
                     >
                       <div
@@ -271,7 +274,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                             ? 'bg-[#B7B5AD] [.playdate-lcd-inverted_&]:bg-[#1A1918]'
                             : 'bg-current'
                         }`}
-                        style={{ width: `${Math.max(2, Math.round(pctRatio * 100))}%` }}
+                        style={{ width: `${isFinished ? 100 : Math.max(2, Math.round(pctRatio * 100))}%` }}
                       />
                     </div>
                   )}
@@ -307,7 +310,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
 
       {/* 24px Editorial Hint Strip */}
       <div className="h-[24px] border-t border-current flex items-center justify-center px-2 text-[11.5px] font-semibold tracking-tight shrink-0">
-        [A] Open · Hold [A] Shelf · [L/R] Tab
+        [A] Open · Hold [A] Options · [L/R] Tab
       </div>
     </div>
   );

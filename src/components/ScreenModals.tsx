@@ -10,6 +10,7 @@ import {
   type Chapter,
   type FolioSettings,
   type JumpOrigin,
+  type LibrarySortMode,
   type MarginPreset,
   type Scene,
   type SpacingPreset,
@@ -42,8 +43,11 @@ export interface ScreenModalsProps {
   settings: FolioSettings;
   folders: string[];
   currentTabIndex: number;
+  libSort: LibrarySortMode;
   assignTargetBook: string | null;
   assignedFolderName: string | null;
+  assignTargetBookFinished: boolean;
+  assignTargetBookIsEpub: boolean;
   selectedIndex: number;
   onSelectIndex: (idx: number) => void;
   onClose: () => void;
@@ -52,10 +56,14 @@ export interface ScreenModalsProps {
   onOpenSettings: () => void;
   onOpenTutorial: () => void;
   onCompleteTutorial: () => void;
+  onToggleLibSort: () => void;
   onJumpToIndex: (charIndex: number) => void;
   onDeleteBookmark: (bookmarkIdx: number) => void;
   onUpdateSettings: (patch: Partial<FolioSettings>) => void;
   onAssignFolder: (bookName: string, folderName: string | null) => void;
+  onToggleBookFinished: (bookName: string) => void;
+  onResetBookProgress: (bookName: string) => void;
+  onReindexEpub?: (bookName: string) => void;
   onCreateFolder: (name: string) => void;
   onDeleteCurrentFolder: () => void;
 }
@@ -192,8 +200,11 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
   settings,
   folders,
   currentTabIndex,
+  libSort,
   assignTargetBook,
   assignedFolderName,
+  assignTargetBookFinished,
+  assignTargetBookIsEpub,
   selectedIndex,
   onSelectIndex,
   onClose,
@@ -202,10 +213,14 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
   onOpenSettings,
   onOpenTutorial,
   onCompleteTutorial,
+  onToggleLibSort,
   onJumpToIndex,
   onDeleteBookmark,
   onUpdateSettings,
   onAssignFolder,
+  onToggleBookFinished,
+  onResetBookProgress,
+  onReindexEpub,
   onCreateFolder,
   onDeleteCurrentFolder,
 }) => {
@@ -305,13 +320,26 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
             </button>
           )}
           {scene === 'LIBRARY' && (
-            <button
-              type="button"
-              onClick={onOpenTutorial}
-              className={`w-full text-left px-2.5 py-1.5 rounded-[4px] text-[13px] font-semibold border border-current ${hoverInvertBtnClass} cursor-pointer`}
-            >
-              Tutorial
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={onToggleLibSort}
+                data-testid="lib-sort-toggle"
+                className={`w-full text-left px-2.5 py-1.5 rounded-[4px] text-[13px] font-semibold border border-current ${hoverInvertBtnClass} cursor-pointer flex items-center justify-between`}
+              >
+                <span>Sort</span>
+                <span className="font-mono-tabular">{libSort === 'recent' ? 'Recent' : 'A-Z'}</span>
+              </button>
+              {!isCustomFolder && (
+                <button
+                  type="button"
+                  onClick={onOpenTutorial}
+                  className={`w-full text-left px-2.5 py-1.5 rounded-[4px] text-[13px] font-semibold border border-current ${hoverInvertBtnClass} cursor-pointer`}
+                >
+                  Tutorial
+                </button>
+              )}
+            </>
           )}
           <button
             type="button"
@@ -747,16 +775,44 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
     );
   }
 
-  // 4. Move Book to Folder Modal (larger text + gliding selection)
+  // 4. Unified Book Options Modal (Mark Finished/Unread, Reset Progress, Re-index EPUB, Shelf Assignment)
   if (modal === 'folder-assign' && assignTargetBook) {
-    const options: Array<{ label: string; value: string | null; active: boolean }> = [
-      { label: 'None (Remove)', value: null, active: !assignedFolderName },
+    type BookOptRow =
+      | { kind: 'finished'; label: string; testId: string }
+      | { kind: 'reset'; label: string; testId: string }
+      | { kind: 'reindex'; label: string; testId: string }
+      | { kind: 'shelf'; label: string; value: string | null; active: boolean; testId: string };
+
+    const options: BookOptRow[] = [
+      {
+        kind: 'finished',
+        label: assignTargetBookFinished ? 'Mark Unread' : 'Mark Finished',
+        testId: 'book-opt-finished',
+      },
+      {
+        kind: 'reset',
+        label: 'Reset Progress',
+        testId: 'book-opt-reset',
+      },
+      ...(assignTargetBookIsEpub && onReindexEpub
+        ? [{ kind: 'reindex' as const, label: 'Re-index EPUB', testId: 'book-opt-reindex' }]
+        : []),
+      {
+        kind: 'shelf',
+        label: 'Shelf: None',
+        value: null,
+        active: !assignedFolderName,
+        testId: 'book-opt-shelf-none',
+      },
       ...folders.map((folder) => ({
-        label: folder,
+        kind: 'shelf' as const,
+        label: `Shelf: ${folder}`,
         value: folder,
         active: assignedFolderName === folder,
+        testId: `book-opt-shelf-${folder}`,
       })),
     ];
+
     const clampedSel = Math.max(0, Math.min(options.length - 1, selectedIndex));
     const startIdx = Math.max(
       0,
@@ -766,31 +822,52 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
     const localSel = clampedSel - startIdx;
     const rowH = 26;
     const rowPitch = 28;
+    const showScroll = options.length > FOLDER_VISIBLE_ROWS;
+    const trackH = 138;
+    const thumbH = Math.max(18, Math.floor((FOLDER_VISIBLE_ROWS / options.length) * trackH));
+    const thumbY = Math.floor(
+      (startIdx / Math.max(1, options.length - FOLDER_VISIBLE_ROWS)) * (trackH - thumbH)
+    );
+
+    const activateRow = (opt: BookOptRow) => {
+      if (opt.kind === 'finished') {
+        onToggleBookFinished(assignTargetBook);
+      } else if (opt.kind === 'reset') {
+        onResetBookProgress(assignTargetBook);
+      } else if (opt.kind === 'reindex') {
+        onReindexEpub?.(assignTargetBook);
+      } else {
+        onAssignFolder(assignTargetBook, opt.value);
+      }
+      onClose();
+    };
 
     return (
       <div
         className="absolute inset-0 z-20 flex items-center justify-center p-2 bg-[#B7B5AD]/88 [.playdate-lcd-inverted_&]:bg-[#1A1918]/88"
         style={{ fontFamily: "'Plus Jakarta Sans', system-ui, sans-serif" }}
         role="dialog"
-        aria-label="Move Book to Folder"
+        aria-label="Book Options"
         data-testid="folder-assign-modal"
       >
-        <div className={`w-[316px] h-[206px] p-2.5 flex flex-col justify-between ${modalShellClass}`}>
-          <div className="flex items-center justify-between pb-1.5 border-b border-current">
-            <span className="text-[13.5px] font-bold truncate pr-2">Move to Folder</span>
+        <div className={`w-[336px] h-[214px] px-2.5 py-2 flex flex-col justify-between ${modalShellClass}`}>
+          <div className="flex items-center justify-between pb-1 border-b border-current">
+            <span className="text-[13.5px] font-bold truncate pr-2">Book Options</span>
             <button
               type="button"
               onClick={onClose}
-              aria-label="Close Move Modal"
+              aria-label="Close Book Options"
               className="text-[11px] font-bold px-1.5 py-0.5 border border-current rounded-[3px] cursor-pointer shrink-0"
             >
               [B]
             </button>
           </div>
-          <div className="relative flex-1 mt-1.5">
+          <div className={`relative flex-1 mt-1.5 ${showScroll ? 'pr-[8px]' : ''}`}>
             <div
               aria-hidden="true"
-              className="pointer-events-none absolute top-0 left-0 right-0 rounded-[4px] bg-current folio-glide"
+              className={`pointer-events-none absolute top-0 left-0 ${
+                showScroll ? 'right-[8px]' : 'right-0'
+              } rounded-[4px] bg-current folio-glide`}
               style={{
                 height: `${rowH}px`,
                 transform: `translateY(${localSel * rowPitch}px)`,
@@ -799,29 +876,41 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
             {visibleOpts.map((opt, visIdx) => {
               const absIdx = startIdx + visIdx;
               const isSel = absIdx === clampedSel;
+              const prefix = opt.kind === 'shelf' ? (opt.active ? '> ' : '  ') : '• ';
               return (
                 <button
-                  key={opt.label}
+                  key={`${opt.kind}-${opt.label}`}
                   type="button"
+                  data-testid={opt.testId}
                   style={{ height: `${rowH}px`, marginBottom: '2px' }}
-                  onClick={() => {
-                    onAssignFolder(assignTargetBook, opt.value);
-                    onClose();
-                  }}
-                  className={`relative z-10 w-full text-left px-2 rounded-[4px] text-[13px] cursor-pointer flex items-center ${
+                  onClick={() => activateRow(opt)}
+                  className={`relative z-10 w-full text-left px-2 rounded-[4px] text-[13px] cursor-pointer flex items-center truncate ${
                     isSel
                       ? 'font-bold text-[#B7B5AD] [.playdate-lcd-inverted_&]:text-[#1A1918]'
                       : 'font-medium'
                   }`}
                 >
-                  {opt.active ? '> ' : '  '}
+                  {prefix}
                   {opt.label}
                 </button>
               );
             })}
+            {showScroll && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute top-0 right-0 w-[3px]"
+                style={{ height: `${trackH}px` }}
+              >
+                <div className="absolute left-[1px] top-0 bottom-0 w-[1px] bg-current/35" />
+                <div
+                  className="absolute left-0 w-[3px] rounded-full bg-current folio-glide"
+                  style={{ height: `${thumbH}px`, transform: `translateY(${thumbY}px)` }}
+                />
+              </div>
+            )}
           </div>
           <div className="pt-1 border-t border-current text-center text-[11px] font-semibold opacity-85">
-            [A] Assign · [B] Cancel
+            [A] Select · [B] Close
           </div>
         </div>
       </div>

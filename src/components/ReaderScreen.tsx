@@ -93,6 +93,7 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
 
     let y = margin.y - scrollYOffset;
     const weight = font.fontWeight ?? 400;
+    const boldWeight = font.boldWeight ?? 700;
     for (const line of visibleLines) {
       if (y > XTC_PAGE_H) break;
       if (y + line.height >= 0) {
@@ -105,8 +106,8 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
             ctx.fill();
           }
         } else if (line.text.trim().length > 0) {
-          ctx.font = `${line.isBoldLine ? 700 : weight} ${font.fontSizePx}px ${font.fontFamily}`;
           if (line.isHeading) {
+            ctx.font = `${boldWeight} ${font.fontSizePx}px ${font.fontFamily}`;
             const w = ctx.measureText(line.text).width;
             const x = Math.max(margin.x, Math.floor((XTC_SCREEN_W - w) / 2));
             ctx.fillText(line.text, x, y);
@@ -119,8 +120,33 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
               }
             }
           } else {
-            const x = margin.x + (line.isParagraphStart ? margin.indent : 0);
-            ctx.fillText(line.text, x, y);
+            let drawX = margin.x;
+            if (line.isBlockquote) {
+              ctx.fillRect(margin.x + 5, y, 2, line.height);
+              drawX = margin.x + 14;
+            } else if (line.isListItem) {
+              if (line.isListFirstLine) {
+                ctx.font = `${weight} ${font.fontSizePx}px ${font.fontFamily}`;
+                ctx.fillText('•', margin.x + 3, y);
+              }
+              drawX = margin.x + 16;
+            } else if (line.isParagraphStart) {
+              drawX = margin.x + margin.indent;
+            }
+
+            if (line.segments && line.segments.length > 0) {
+              let cx = drawX;
+              for (const seg of line.segments) {
+                const segW = seg.bold ? boldWeight : weight;
+                const segStyle = seg.italic ? 'italic ' : '';
+                ctx.font = `${segStyle}${segW} ${font.fontSizePx}px ${font.fontFamily}`;
+                ctx.fillText(seg.text, cx, y);
+                cx += ctx.measureText(seg.text).width;
+              }
+            } else {
+              ctx.font = `${line.isBoldLine ? boldWeight : weight} ${font.fontSizePx}px ${font.fontFamily}`;
+              ctx.fillText(line.text, drawX, y);
+            }
           }
         }
       }
@@ -157,6 +183,37 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
     darkMode,
     onXtcSampleMetrics,
   ]);
+
+  const boldWeight = font.boldWeight ?? 700;
+  const renderLineContent = (line: LayoutLine) => {
+    if (!line.segments || line.segments.length === 0) {
+      return line.text || '\u00A0';
+    }
+    return line.segments.map((seg, sIdx) => {
+      if (seg.bold && seg.italic) {
+        return (
+          <strong key={sIdx} style={{ fontWeight: boldWeight }} className="italic">
+            {seg.text}
+          </strong>
+        );
+      }
+      if (seg.bold) {
+        return (
+          <strong key={sIdx} style={{ fontWeight: boldWeight }}>
+            {seg.text}
+          </strong>
+        );
+      }
+      if (seg.italic) {
+        return (
+          <em key={sIdx} className="italic">
+            {seg.text}
+          </em>
+        );
+      }
+      return <React.Fragment key={sIdx}>{seg.text}</React.Fragment>;
+    });
+  };
 
   const pct = Math.min(100, Math.max(0, Math.floor(progress * 100)));
   let footerRight = '';
@@ -234,8 +291,9 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
                     style={{
                       height: `${effectiveLineHeight}px`,
                       lineHeight: `${effectiveLineHeight}px`,
+                      fontWeight: boldWeight,
                     }}
-                    className="whitespace-pre text-center font-bold"
+                    className="whitespace-pre text-center"
                   >
                     {line.text}
                   </div>
@@ -247,6 +305,42 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
                     />
                   )}
                 </div>
+              ) : line.isBlockquote ? (
+                <div
+                  key={`${line.start}-${idx}`}
+                  style={{
+                    height: `${line.height}px`,
+                    lineHeight: `${line.height}px`,
+                    paddingLeft: '14px',
+                    paddingRight: '6px',
+                  }}
+                  className="relative whitespace-pre overflow-hidden"
+                  data-testid="blockquote-line"
+                >
+                  <span
+                    aria-hidden="true"
+                    className="absolute left-[5px] top-0 bottom-0 w-[2px] bg-current"
+                  />
+                  {renderLineContent(line)}
+                </div>
+              ) : line.isListItem ? (
+                <div
+                  key={`${line.start}-${idx}`}
+                  style={{
+                    height: `${line.height}px`,
+                    lineHeight: `${line.height}px`,
+                    paddingLeft: '16px',
+                  }}
+                  className="relative whitespace-pre overflow-hidden"
+                  data-testid="list-item-line"
+                >
+                  {line.isListFirstLine && (
+                    <span aria-hidden="true" className="absolute left-[3px] top-0">
+                      •
+                    </span>
+                  )}
+                  {renderLineContent(line)}
+                </div>
               ) : (
                 <div
                   key={`${line.start}-${idx}`}
@@ -254,10 +348,11 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
                     height: `${line.height}px`,
                     lineHeight: `${line.height}px`,
                     paddingLeft: line.isParagraphStart ? `${margin.indent}px` : '0px',
+                    fontWeight: line.isBoldLine ? boldWeight : undefined,
                   }}
-                  className={`whitespace-pre overflow-hidden ${line.isBoldLine ? 'font-bold' : ''}`}
+                  className="whitespace-pre overflow-hidden"
                 >
-                  {line.text || '\u00A0'}
+                  {renderLineContent(line)}
                 </div>
               )
             )}

@@ -26,9 +26,9 @@ export const TUTORIAL_STEPS: TutorialStep[] = [
   },
   {
     id: 'shelves',
-    title: 'Library & Shelves',
-    body: 'Press [L/R] in the Library to switch between Reading, All Books, and custom folders. Hold [A] on a title to file it, or pick + Folder.',
-    controlNote: '[L/R] Tabs · Hold [A] Shelf',
+    title: 'Library & Options',
+    body: 'Press [L/R] in the Library to switch Reading, All Books, and folders. Hold [A] on any title for Options (Finished, Reset, Shelf), or Menu to Sort.',
+    controlNote: '[L/R] Tabs · Hold [A] Options',
   },
   {
     id: 'typography',

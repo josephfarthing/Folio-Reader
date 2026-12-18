@@ -25,6 +25,8 @@ export const DEFAULT_PERSISTED_STATE: PersistedState = {
   pagesPerMin: 1.4,
   renderMode: 'reflow',
   xtcThreshold: 155,
+  libSort: 'az',
+  readSeq: 0,
   books: {},
   lastBookKey: null,
   folders: ['Favourites', 'To Read'],
@@ -54,6 +56,8 @@ export function loadPersistedState(): PersistedState {
       fontSizeId: validSize,
       hudLarge: Boolean(parsed.hudLarge),
       crankMode: parsed.crankMode === 'page' ? 'page' : 'smooth',
+      libSort: parsed.libSort === 'recent' ? 'recent' : 'az',
+      readSeq: typeof parsed.readSeq === 'number' && Number.isFinite(parsed.readSeq) ? parsed.readSeq : 0,
       books: parsed.books && typeof parsed.books === 'object' ? parsed.books : {},
       folders: Array.isArray(parsed.folders) ? parsed.folders : DEFAULT_PERSISTED_STATE.folders,
       folderMap:

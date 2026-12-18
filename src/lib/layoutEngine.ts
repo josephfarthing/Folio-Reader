@@ -1,6 +1,14 @@
-import type { LayoutLine } from '../types';
+import type { LayoutLine, LayoutSegment } from '../types';
 
 const SOFT_HYPHEN = '\u00AD';
+export const INLINE_ITALIC_ON = '\u0002';
+export const INLINE_ITALIC_OFF = '\u0003';
+export const INLINE_BOLD_ON = '\u0004';
+export const INLINE_BOLD_OFF = '\u0005';
+
+const STYLE_ITALIC = 1;
+const STYLE_BOLD = 2;
+
 const COMMON_SUFFIXES = [
   'tions',
   'sions',
@@ -69,6 +77,15 @@ const ONSET_PAIRS = new Set([
 ]);
 
 const DIGRAPHS = new Set(['ch', 'ck', 'gh', 'ng', 'ph', 'qu', 'sh', 'th', 'wh']);
+
+export function stripInlineMarkers(text: string): string {
+  return text.replace(/[\u0001-\u0006]/g, '');
+}
+
+function isInlineMarker(ch: string): boolean {
+  const c = ch.charCodeAt(0);
+  return c >= 1 && c <= 6;
+}
 
 function isAsciiVowel(ch: string | undefined): boolean {
   return Boolean(ch && 'aeiouy'.includes(ch));
@@ -183,7 +200,7 @@ export interface LayoutConfig {
 }
 
 export function isSceneBreakParagraph(line: string): boolean {
-  const trimmed = line.trim();
+  const trimmed = stripInlineMarkers(line).trim();
   if (!trimmed) return false;
   return (
     /^\*\s*\*\s*\*$/.test(trimmed) ||
@@ -194,15 +211,23 @@ export function isSceneBreakParagraph(line: string): boolean {
 }
 
 export function isHeadingParagraph(line: string): boolean {
-  const trimmed = line.trim();
+  const trimmed = stripInlineMarkers(line).trim();
   if (trimmed.length < 3 || isSceneBreakParagraph(trimmed)) return false;
   return trimmed.startsWith('*') && trimmed.endsWith('*');
+}
+
+export function isBlockquoteParagraph(line: string): boolean {
+  return line.startsWith('> ');
+}
+
+export function isListItemParagraph(line: string): boolean {
+  return line.startsWith('• ');
 }
 
 export function stripPlaydateBold(line: string): { display: string; isBoldLine: boolean } {
   if (isHeadingParagraph(line)) {
     return {
-      display: line.replace(/^\s*\*/, '').replace(/\*\s*$/, '').trim(),
+      display: stripInlineMarkers(line).replace(/^\s*\*/, '').replace(/\*\s*$/, '').trim(),
       isBoldLine: true,
     };
   }
@@ -252,15 +277,56 @@ export function findSuffixHyphenBreak(
   return -1;
 }
 
+function buildSegmentsFromStyles(text: string, styles: number[]): LayoutSegment[] | undefined {
+  let hasStyled = false;
+  for (let k = 0; k < text.length; k++) {
+    if ((styles[k] ?? 0) !== 0) {
+      hasStyled = true;
+      break;
+    }
+  }
+  if (!hasStyled) return undefined;
+
+  const segments: LayoutSegment[] = [];
+  let segStart = 0;
+  let curStyle = styles[0] ?? 0;
+
+  for (let k = 1; k <= text.length; k++) {
+    const st = k < text.length ? (styles[k] ?? 0) : -1;
+    if (st !== curStyle) {
+      segments.push({
+        text: text.slice(segStart, k),
+        ...(curStyle & STYLE_ITALIC ? { italic: true } : {}),
+        ...(curStyle & STYLE_BOLD ? { bold: true } : {}),
+      });
+      segStart = k;
+      curStyle = st;
+    }
+  }
+  return segments;
+}
+
+function styleBitmaskAtRawIndex(rawPara: string, targetIdx: number): number {
+  let mask = 0;
+  for (let k = 0; k < targetIdx && k < rawPara.length; k++) {
+    const ch = rawPara[k];
+    if (ch === INLINE_ITALIC_ON) mask |= STYLE_ITALIC;
+    else if (ch === INLINE_ITALIC_OFF) mask &= ~STYLE_ITALIC;
+    else if (ch === INLINE_BOLD_ON) mask |= STYLE_BOLD;
+    else if (ch === INLINE_BOLD_OFF) mask &= ~STYLE_BOLD;
+  }
+  return mask;
+}
+
 export interface WrapParagraphOptions {
   suppressIndent?: boolean;
 }
 
 /**
- * Wraps a single paragraph into exact LayoutLine entries, honoring Folio soft hyphens (\u00AD)
- * first and falling back cleanly to syllable hyphenation when enabled.
- * Detects centered chapter headings (`*Heading*`), editorial scene breaks (`* * *`, `---`, `• • •`),
- * and suppresses opening-paragraph indents right after a heading or scene break.
+ * Wraps a single paragraph into exact LayoutLine entries, honoring Folio soft hyphens (\u00AD),
+ * syllable hyphenation fallback, centered chapter headings (`*Heading*`), scene breaks (`* * *`),
+ * blockquotes (`> `), hanging bullet lists (`• `), and inline italic (`\u0002..\u0003`) /
+ * bold (`\u0004..\u0005`) spans.
  */
 export function wrapParagraph(
   paragraph: string,
@@ -298,12 +364,30 @@ export function wrapParagraph(
     ];
   }
 
-  const { display: rawPara, isBoldLine } = stripPlaydateBold(paragraph);
+  const { display: strippedPara, isBoldLine } = stripPlaydateBold(paragraph);
   const isHeading = isBoldLine;
-  const boldOffsetShift = isHeading ? paragraph.indexOf('*') + 1 : 0;
+  let rawPara = strippedPara;
+  let offsetShift = isHeading ? paragraph.indexOf('*') + 1 : 0;
+
+  let isBlockquote = false;
+  let isListItem = false;
+  let blockMaxWidth = maxWidth;
+
+  if (!isHeading && isBlockquoteParagraph(rawPara)) {
+    isBlockquote = true;
+    rawPara = rawPara.slice(2);
+    offsetShift += 2;
+    blockMaxWidth = Math.max(40, maxWidth - 20);
+  } else if (!isHeading && isListItemParagraph(rawPara)) {
+    isListItem = true;
+    rawPara = rawPara.slice(2);
+    offsetShift += 2;
+    blockMaxWidth = Math.max(40, maxWidth - 16);
+  }
 
   const lines: LayoutLine[] = [];
   let visibleLine = '';
+  let visibleStyles: number[] = [];
   let lineStartInPara = 0;
 
   let lastSpaceVisIdx = -1;
@@ -312,27 +396,52 @@ export function wrapParagraph(
   let lastHyphenRawIdx = -1;
   let lastHyphenIsSoft = false;
 
-  const shouldIndentFirstLine = !isHeading && !suppressIndent;
+  const shouldIndentFirstLine = !isHeading && !isBlockquote && !isListItem && !suppressIndent;
 
   const currentLineMaxWidth = () =>
-    lines.length === 0 && shouldIndentFirstLine ? Math.max(40, maxWidth - paraIndent) : maxWidth;
+    lines.length === 0 && shouldIndentFirstLine
+      ? Math.max(40, blockMaxWidth - paraIndent)
+      : blockMaxWidth;
 
-  const commitLine = (text: string, rawStart: number, rawStop: number) => {
+  const commitLine = (
+    text: string,
+    styles: number[],
+    rawStart: number,
+    rawStop: number
+  ) => {
     const cleanText = text.replace(/\s+$/, '');
+    const trimmedStyles = styles.slice(0, cleanText.length);
+    const segments = buildSegmentsFromStyles(cleanText, trimmedStyles);
+    const isFirstLine = lines.length === 0;
     lines.push({
       text: cleanText,
-      start: paragraphStartOffset + boldOffsetShift + rawStart,
-      stop: paragraphStartOffset + boldOffsetShift + Math.max(rawStart, rawStop),
+      ...(segments ? { segments } : {}),
+      start: paragraphStartOffset + offsetShift + rawStart,
+      stop: paragraphStartOffset + offsetShift + Math.max(rawStart, rawStop),
       height: lineHeight,
       isBoldLine,
-      isParagraphStart: lines.length === 0 && shouldIndentFirstLine,
+      isParagraphStart: isFirstLine && shouldIndentFirstLine,
       ...(isHeading ? { isHeading: true } : {}),
+      ...(isBlockquote ? { isBlockquote: true } : {}),
+      ...(isListItem ? { isListItem: true, isListFirstLine: isFirstLine } : {}),
     });
   };
 
+  let curStyle = 0;
   let i = 0;
   while (i < rawPara.length) {
     const ch = rawPara[i];
+
+    // Consume zero-width inline style control markers
+    if (isInlineMarker(ch)) {
+      if (ch === INLINE_ITALIC_ON) curStyle |= STYLE_ITALIC;
+      else if (ch === INLINE_ITALIC_OFF) curStyle &= ~STYLE_ITALIC;
+      else if (ch === INLINE_BOLD_ON) curStyle |= STYLE_BOLD;
+      else if (ch === INLINE_BOLD_OFF) curStyle &= ~STYLE_BOLD;
+      i++;
+      continue;
+    }
+
     const activeMaxW = currentLineMaxWidth();
 
     if (ch === SOFT_HYPHEN) {
@@ -354,11 +463,14 @@ export function wrapParagraph(
       if (lastHyphenVisIdx > 0 && lastHyphenVisIdx > lastSpaceVisIdx) {
         const dash = lastHyphenIsSoft ? '-' : '';
         const emitted = visibleLine.slice(0, lastHyphenVisIdx) + dash;
-        commitLine(emitted, lineStartInPara, lastHyphenRawIdx);
+        const emittedStyles = visibleStyles.slice(0, lastHyphenVisIdx);
+        if (dash) emittedStyles.push(visibleStyles[lastHyphenVisIdx - 1] ?? curStyle);
+        commitLine(emitted, emittedStyles, lineStartInPara, lastHyphenRawIdx);
 
         i = lastHyphenRawIdx + 1;
         while (i < rawPara.length && rawPara[i] === ' ') i++;
         lineStartInPara = i;
+        curStyle = styleBitmaskAtRawIndex(rawPara, i);
       } else if (lastSpaceVisIdx > 0) {
         // Optional syllable-hyphenation fallback if current word has no soft hyphens
         let splitHandled = false;
@@ -368,16 +480,41 @@ export function wrapParagraph(
             wordEnd++;
           }
           const rawWordStart = lastSpaceRawIdx + 1;
-          const wholeWord = rawPara.slice(rawWordStart, wordEnd);
-          if (!wholeWord.includes(SOFT_HYPHEN)) {
+          const rawWordSlice = rawPara.slice(rawWordStart, wordEnd);
+          const cleanWord = stripInlineMarkers(rawWordSlice);
+          if (!rawWordSlice.includes(SOFT_HYPHEN) && cleanWord.length > 0) {
             const prefix = visibleLine.slice(0, lastSpaceVisIdx);
             const availW = activeMaxW - measureText(prefix);
-            const splitAt = findSuffixHyphenBreak(wholeWord, availW, measureText);
+            const splitAt = findSuffixHyphenBreak(cleanWord, availW, measureText);
             if (splitAt > 0) {
-              const emitted = prefix + wholeWord.slice(0, splitAt) + '-';
-              commitLine(emitted, lineStartInPara, rawWordStart + splitAt - 1);
-              i = rawWordStart + splitAt;
+              // Map clean split index back to raw index while building exact styles
+              let seenVis = 0;
+              let rawSplitPos = rawWordStart;
+              let wordStyle = styleBitmaskAtRawIndex(rawPara, rawWordStart);
+              const wordSegStyles: number[] = [];
+              while (rawSplitPos < wordEnd && seenVis < splitAt) {
+                const wc = rawPara[rawSplitPos];
+                if (isInlineMarker(wc)) {
+                  if (wc === INLINE_ITALIC_ON) wordStyle |= STYLE_ITALIC;
+                  else if (wc === INLINE_ITALIC_OFF) wordStyle &= ~STYLE_ITALIC;
+                  else if (wc === INLINE_BOLD_ON) wordStyle |= STYLE_BOLD;
+                  else if (wc === INLINE_BOLD_OFF) wordStyle &= ~STYLE_BOLD;
+                } else {
+                  wordSegStyles.push(wordStyle);
+                  seenVis++;
+                }
+                rawSplitPos++;
+              }
+              const emitted = prefix + cleanWord.slice(0, splitAt) + '-';
+              const emittedStyles = [
+                ...visibleStyles.slice(0, lastSpaceVisIdx),
+                ...wordSegStyles,
+                wordStyle,
+              ];
+              commitLine(emitted, emittedStyles, lineStartInPara, rawSplitPos - 1);
+              i = rawSplitPos;
               lineStartInPara = i;
+              curStyle = styleBitmaskAtRawIndex(rawPara, i);
               splitHandled = true;
             }
           }
@@ -385,18 +522,22 @@ export function wrapParagraph(
 
         if (!splitHandled) {
           const emitted = visibleLine.slice(0, lastSpaceVisIdx);
-          commitLine(emitted, lineStartInPara, lastSpaceRawIdx);
+          const emittedStyles = visibleStyles.slice(0, lastSpaceVisIdx);
+          commitLine(emitted, emittedStyles, lineStartInPara, lastSpaceRawIdx);
 
           i = lastSpaceRawIdx + 1;
           while (i < rawPara.length && rawPara[i] === ' ') i++;
           lineStartInPara = i;
+          curStyle = styleBitmaskAtRawIndex(rawPara, i);
         }
       } else {
-        commitLine(visibleLine, lineStartInPara, Math.max(lineStartInPara, i - 1));
+        commitLine(visibleLine, visibleStyles, lineStartInPara, Math.max(lineStartInPara, i - 1));
         lineStartInPara = i;
+        curStyle = styleBitmaskAtRawIndex(rawPara, i);
       }
 
       visibleLine = '';
+      visibleStyles = [];
       lastSpaceVisIdx = -1;
       lastSpaceRawIdx = -1;
       lastHyphenVisIdx = -1;
@@ -406,6 +547,7 @@ export function wrapParagraph(
     }
 
     visibleLine = candidate;
+    visibleStyles.push(curStyle);
     if (ch === ' ') {
       lastSpaceVisIdx = visibleLine.length;
       lastSpaceRawIdx = i;
@@ -418,7 +560,7 @@ export function wrapParagraph(
   }
 
   if (visibleLine.length > 0) {
-    commitLine(visibleLine, lineStartInPara, Math.max(lineStartInPara, rawPara.length - 1));
+    commitLine(visibleLine, visibleStyles, lineStartInPara, Math.max(lineStartInPara, rawPara.length - 1));
   }
 
   if (isHeading && lines.length > 0) {
@@ -463,7 +605,7 @@ export function layoutForwardLines(
 
     if (isBlock) {
       suppressNextIndent = true;
-    } else if (paraText.trim().length > 0) {
+    } else if (stripInlineMarkers(paraText).trim().length > 0) {
       suppressNextIndent = false;
     }
 

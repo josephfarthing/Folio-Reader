@@ -6,7 +6,7 @@
 
   Architecture Overview (Section Index):
     1. Hardware, Power & Geometry Constants  — display, refresh tiers, crank deadzones
-    2. Typography & Display Presets          — 4 resident UI fonts + 30 lazy-loaded book fonts
+    2. Typography & Display Presets          — 4 resident UI fonts + 90 lazy-loaded book fonts
     3. Persistent State & Runtime Variables  — `folio_state` schema, 3-buffer bitmap cache
    3B. Micro-Animation Engine                — self-expiring 50Hz ease-out tweens (0 idle SPI)
     4. Typography, HUD & Persistence         — layout signature, pace EMA, debounced saves
@@ -89,6 +89,9 @@ local MODAL_SETTINGS <const> = 3
 local MODAL_ALERT <const>    = 4
 local MODAL_TUTORIAL <const> = 5
 local TUTORIAL_STEP_COUNT <const> = 6
+local EPUB_CACHE_VERSION <const> = 2
+local LIB_SORT_AZ <const> = 1
+local LIB_SORT_RECENT <const> = 2
 
 -- Precomputed black-pixel horizontal runs for pure-Lua uncompressed XTC1 fallback.
 -- Each byte value (0..254; 255 = all white, skipped via Lua pattern) maps to flat
@@ -172,10 +175,12 @@ local FONT_SIZES <const> = {
 local DEFAULT_FONT_FAMILY_IDX <const> = 1 -- Literata Bold (slightly bolder editorial serif)
 local DEFAULT_FONT_SIZE_IDX <const>   = 3 -- Large (33px)
 
--- Lazy-loads a single active reading font (1 of 30 `.fnt` files) on demand so only
--- the 4 compact UI/HUD fonts plus the active reading size stay resident in RAM.
+-- Lazy-loads the active reading family+size trio (Regular, -Italic, -Bold) on demand so
+-- only the 4 compact UI/HUD fonts plus 3 active reading fonts (~45 KB) stay resident in RAM.
 local loadedReaderFontPath = nil
 local readerFont = uiRegularFont
+local readerItalicFont = uiRegularFont
+local readerBoldFont = uiBoldFont
 
 local function loadReaderFont(familyIdx, sizeIdx)
     local fam = FONT_FAMILIES[familyIdx] or FONT_FAMILIES[DEFAULT_FONT_FAMILY_IDX]
@@ -185,9 +190,13 @@ local function loadReaderFont(familyIdx, sizeIdx)
         local f = gfx.font.new(path)
         if f then
             readerFont = f
+            readerItalicFont = gfx.font.new(path .. "-Italic") or f
+            readerBoldFont = gfx.font.new(path .. "-Bold") or f
             loadedReaderFontPath = path
         else
             readerFont = uiRegularFont
+            readerItalicFont = uiRegularFont
+            readerBoldFont = uiBoldFont
             loadedReaderFontPath = nil
         end
     end
@@ -244,6 +253,8 @@ local state = {
     hyphenate = true,
     guideDots = false,
     crankMode = 1,      -- 1 = Smooth scroll, 2 = Page Flip (45 deg detent)
+    libSort = LIB_SORT_AZ, -- 1 = A-Z, 2 = Recently Read
+    readSeq = 0,        -- Monotonic sequence counter for Recently Read sorting
     charsPerMin = 1350, -- Adaptive EMA reading pace for reflowable books
     pagesPerMin = 1.4,  -- Adaptive EMA reading pace for XTC2 books
     lastBookPath = nil,
@@ -523,7 +534,11 @@ local function flushStateToDisk()
     if currentBook and state.books[currentBook.title] and currPageMeta.startByte then
         local bEntry = state.books[currentBook.title]
         bEntry.byte = currPageMeta.startByte
-        bEntry.pct = currPageMeta.startByte / max(1, bookLength)
+        local newPct = currPageMeta.startByte / max(1, bookLength)
+        if bEntry.finished and newPct < 0.99 then
+            bEntry.finished = false
+        end
+        bEntry.pct = bEntry.finished and 1 or newPct
         if isXTC then
             bEntry.lutKey = "xtc"
             bEntry.lut = nil
@@ -540,7 +555,11 @@ local function markStateDirty()
     if currentBook and state.books[currentBook.title] and currPageMeta.startByte then
         local bEntry = state.books[currentBook.title]
         bEntry.byte = currPageMeta.startByte
-        bEntry.pct = currPageMeta.startByte / max(1, bookLength)
+        local newPct = currPageMeta.startByte / max(1, bookLength)
+        if bEntry.finished and newPct < 0.99 then
+            bEntry.finished = false
+        end
+        bEntry.pct = bEntry.finished and 1 or newPct
     end
     stateDirty = true
 end
@@ -571,6 +590,10 @@ local function loadState()
         if loaded.hyphenate ~= nil then state.hyphenate = loaded.hyphenate end
         if loaded.guideDots ~= nil then state.guideDots = loaded.guideDots end
         if loaded.crankMode then state.crankMode = loaded.crankMode end
+        if loaded.libSort == LIB_SORT_AZ or loaded.libSort == LIB_SORT_RECENT then
+            state.libSort = loaded.libSort
+        end
+        if loaded.readSeq then state.readSeq = loaded.readSeq end
         if loaded.charsPerMin then state.charsPerMin = loaded.charsPerMin end
         if loaded.pagesPerMin then state.pagesPerMin = loaded.pagesPerMin end
         state.lastBookPath = loaded.lastBookPath
@@ -798,6 +821,7 @@ local function getChapterTitleAtByte(targetByte)
 end
 
 local function sanitizeDisplayText(w)
+    w = gsub(w, "[\1-\6]", "")      -- Strip inline emphasis markers (0x02..0x05)
     w = gsub(w, "\194\173", "")     -- Strip soft hyphens for display
     w = gsub(w, "\226\128\139", "") -- Strip zero-width spaces
     w = gsub(w, "\194\160", " ")    -- Non-breaking space -> space
@@ -981,8 +1005,9 @@ end
 --   2. Existing ASCII hyphens or em-dashes (`U+2014` = `\226\128\148`) in compounds.
 --   3. English multi-point syllable heuristic (`getSyllableBreaks`) for plain `.txt`/`.epub`.
 -- Always picks the rightmost split whose `leftHalf` fits within `maxPixelWidth`.
-local function tryHyphenateWord(rawWord, maxPixelWidth)
+local function tryHyphenateWord(rawWord, maxPixelWidth, activeFont)
     if not state.hyphenate then return nil, nil end
+    local measureFont = activeFont or readerFont
 
     -- 1. Pre-baked soft hyphen breakpoints (Folio .pdb & soft-hyphenated EPUBs — works for all languages)
     if find(rawWord, "\194\173", 1, true) then
@@ -992,7 +1017,7 @@ local function tryHyphenateWord(rawWord, maxPixelWidth)
             local s, e = find(rawWord, "\194\173", searchPos, true)
             if not s then break end
             local leftClean = sanitizeDisplayText(sub(rawWord, 1, s - 1)) .. "-"
-            if readerFont:getTextWidth(leftClean) <= maxPixelWidth then
+            if measureFont:getTextWidth(leftClean) <= maxPixelWidth then
                 bestLeft = leftClean
                 bestRight = sanitizeDisplayText(sub(rawWord, e + 1))
                 searchPos = e + 1
@@ -1024,7 +1049,7 @@ local function tryHyphenateWord(rawWord, maxPixelWidth)
         if dEnd < #clean then
             local leftPart = sub(clean, 1, dEnd)
             local rightPart = sub(clean, dEnd + 1)
-            if #rightPart > 0 and readerFont:getTextWidth(leftPart) <= maxPixelWidth then
+            if #rightPart > 0 and measureFont:getTextWidth(leftPart) <= maxPixelWidth then
                 bestDashLeft, bestDashRight = leftPart, rightPart
             else
                 break
@@ -1046,7 +1071,7 @@ local function tryHyphenateWord(rawWord, maxPixelWidth)
     for idx = #pts, 1, -1 do
         local pos = pts[idx]
         local leftPart = leadPunct .. sub(core, 1, pos) .. "-"
-        if readerFont:getTextWidth(leftPart) <= maxPixelWidth then
+        if measureFont:getTextWidth(leftPart) <= maxPixelWidth then
             return leftPart, sub(core, pos + 1) .. trailPunct
         end
     end
@@ -1181,13 +1206,14 @@ local function isStartAfterHeadingOrBreak(startByte)
     return isHeadingText(prevLine) or isSceneBreakText(prevLine)
 end
 
-local function wrapCenteredHeadingLines(text, maxW)
+local function wrapCenteredHeadingLines(text, maxW, font)
+    local f = font or readerBoldFont or readerFont
     local lines = {}
     local cur = ""
-    local spaceW = readerFont:getTextWidth(" ")
+    local spaceW = f:getTextWidth(" ")
     local curW = 0
     for word in string.gmatch(text, "[^%s]+") do
-        local ww = readerFont:getTextWidth(word)
+        local ww = f:getTextWidth(word)
         if cur == "" then
             cur = word
             curW = ww
@@ -1204,6 +1230,112 @@ local function wrapCenteredHeadingLines(text, maxW)
         insert(lines, cur)
     end
     return lines
+end
+
+local function getFontForInlineStyle(isItalic, isBold)
+    if isItalic then return readerItalicFont end
+    if isBold then return readerBoldFont end
+    return readerFont
+end
+
+-- Scans backward up to 512 bytes (stopping at the start of the active paragraph) so that
+-- mid-paragraph page breaks preserve active italic/bold emphasis, blockquote left rules,
+-- and list hanging indentation cleanly on the next page.
+local function getInitialParagraphContext(startByte, isNewParagraph)
+    if isNewParagraph or not bookFile or startByte <= 1 then
+        return false, false, false, false
+    end
+    local lookback = min(512, startByte - 1)
+    bookFile:seek(textStartOffset + (startByte - 1) - lookback)
+    local prev = bookFile:read(lookback)
+    if not prev or #prev == 0 then
+        return false, false, false, false
+    end
+
+    local paraStart = 1
+    for i = #prev, 1, -1 do
+        local b = byte(prev, i)
+        if b == 10 or b == 13 then
+            paraStart = i + 1
+            break
+        end
+    end
+    while paraStart <= #prev and (byte(prev, paraStart) == 32 or byte(prev, paraStart) == 9) do
+        paraStart = paraStart + 1
+    end
+
+    local inBq = (sub(prev, paraStart, paraStart + 1) == "> ")
+    local inLi = (sub(prev, paraStart, paraStart + 3) == "\226\128\162 ")
+    local inIt, inBd = false, false
+    for i = paraStart, #prev do
+        local b = byte(prev, i)
+        if b == 2 then
+            inIt = true
+        elseif b == 3 then
+            inIt = false
+        elseif b == 4 then
+            inBd = true
+        elseif b == 5 then
+            inBd = false
+        end
+    end
+    return inIt, inBd, inBq, inLi
+end
+
+-- Splits a word containing inline style markers (`\2`/`\3` italic, `\4`/`\5` bold) into
+-- measured `{ text, font, w }` segments. Returns `segments, totalW, nextIt, nextBd, cleanPlain, uniformFont`.
+local function parseStyledWord(rawWord, initIt, initBd)
+    local segments = {}
+    local curIt, curBd = initIt, initBd
+    local totalW = 0
+    local cleanParts = {}
+    local uniformFont = nil
+    local hasMultipleStyles = false
+    local pos = 1
+    local len = #rawWord
+
+    while pos <= len do
+        local mPos = find(rawWord, "[\2-\5]", pos)
+        local sliceEnd = mPos and (mPos - 1) or len
+        if sliceEnd >= pos then
+            local piece = sanitizeDisplayText(sub(rawWord, pos, sliceEnd))
+            if #piece > 0 then
+                local f = getFontForInlineStyle(curIt, curBd)
+                local w = f:getTextWidth(piece)
+                insert(segments, { text = piece, font = f, w = w })
+                insert(cleanParts, piece)
+                totalW = totalW + w
+                if not uniformFont then
+                    uniformFont = f
+                elseif uniformFont ~= f then
+                    hasMultipleStyles = true
+                end
+            end
+        end
+        if not mPos then break end
+        local mb = byte(rawWord, mPos)
+        if mb == 2 then
+            curIt = true
+        elseif mb == 3 then
+            curIt = false
+        elseif mb == 4 then
+            curBd = true
+        elseif mb == 5 then
+            curBd = false
+        end
+        pos = mPos + 1
+    end
+
+    return segments, totalW, curIt, curBd, table.concat(cleanParts), (not hasMultipleStyles) and uniformFont or nil
+end
+
+local function drawStyledSegments(segments, x, y)
+    local cx = x
+    for i = 1, #segments do
+        local seg = segments[i]
+        seg.font:drawText(seg.text, cx, y)
+        cx = cx + seg.w
+    end
 end
 
 -- Renders one page starting at `startByte` (1-based byte offset for reflowable, or
@@ -1256,34 +1388,51 @@ local function renderPageToBuffer(startByte, targetImage)
 
     local isNewParagraph = isStartOfParagraph(startByte)
     local suppressNextIndent = isNewParagraph and isStartAfterHeadingOrBreak(startByte)
+    local inItalic, inBold, inBlockquote, inListItem = getInitialParagraphContext(startByte, isNewParagraph)
     local rawChunk = readSafeChunk(startByte, 3600)
     local maxH = getReflowMaxH()
     local maxLineW = SCREEN_W - (config.marginX * 2)
 
-    local cursorX = config.marginX
+    local leftMargin = inBlockquote and (config.marginX + 14) or (inListItem and (config.marginX + 16) or config.marginX)
+    local rightLimit = inBlockquote and (SCREEN_W - config.marginX - 6) or (SCREEN_W - config.marginX)
+    local cursorX = leftMargin
     local cursorY = config.marginY
+    local bqBarDrawnY = -1
     local spaceW = readerFont:getTextWidth(" ")
     local bytePos = 1
     local chunkLen = #rawChunk
+
+    local function ensureBlockquoteRule(y)
+        if inBlockquote and bqBarDrawnY ~= y then
+            gfx.fillRect(config.marginX + 5, y + 2, 2, max(4, lineHeight - 2))
+            bqBarDrawnY = y
+        end
+    end
 
     while bytePos <= chunkLen and (cursorY + lineHeight <= maxH) do
         local nlStart, nlEnd = find(rawChunk, "^\r?\n", bytePos)
         if nlStart then
             bytePos = nlEnd + 1
-            if cursorX > config.marginX then
+            if cursorX > leftMargin then
                 cursorY = cursorY + lineHeight
-                cursorX = config.marginX
             elseif cursorY > config.marginY and not suppressNextIndent then
                 cursorY = cursorY + floor(lineHeight * 0.35)
             end
+            inItalic = false
+            inBold = false
+            inBlockquote = false
+            inListItem = false
+            leftMargin = config.marginX
+            rightLimit = SCREEN_W - config.marginX
+            cursorX = leftMargin
             isNewParagraph = true
         else
             local spStart, spEnd = find(rawChunk, "^[ \t]+", bytePos)
             if spStart then bytePos = spEnd + 1 end
 
-            -- Editorial typography check at paragraph start: scene breaks & centered chapter headings
+            -- Editorial typography check at paragraph start: scene breaks, centered headings, blockquotes, lists
             local handledBlock = false
-            if isNewParagraph and cursorX == config.marginX then
+            if isNewParagraph and cursorX == leftMargin then
                 local _, lineEnd, rawLine = find(rawChunk, "^([^\r\n]+)", bytePos)
                 if rawLine then
                     local trimmed = match(rawLine, "^%s*(.-)%s*$")
@@ -1303,7 +1452,8 @@ local function renderPageToBuffer(startByte, targetImage)
                         handledBlock = true
                     elseif isHeadingText(trimmed) then
                         local headingBody = match(sanitizeDisplayText(sub(trimmed, 2, -2)), "^%s*(.-)%s*$")
-                        local hLines = wrapCenteredHeadingLines(headingBody, maxLineW)
+                        local hFont = readerBoldFont or readerFont
+                        local hLines = wrapCenteredHeadingLines(headingBody, maxLineW, hFont)
                         if #hLines > 0 then
                             local topPad = (cursorY > config.marginY) and floor(lineHeight * 0.25) or 0
                             local ruleSpace = 8
@@ -1316,9 +1466,9 @@ local function renderPageToBuffer(startByte, targetImage)
                             for hi = 1, #hLines do
                                 if cursorY + lineHeight > maxH then break end
                                 local hl = hLines[hi]
-                                local hw = readerFont:getTextWidth(hl)
+                                local hw = hFont:getTextWidth(hl)
                                 if hw > maxDrawnW then maxDrawnW = hw end
-                                readerFont:drawText(hl, floor((SCREEN_W - hw) / 2), cursorY)
+                                hFont:drawText(hl, floor((SCREEN_W - hw) / 2), cursorY)
                                 cursorY = cursorY + lineHeight
                             end
                             local ruleW = min(140, max(48, floor(maxDrawnW * 0.65)))
@@ -1339,6 +1489,23 @@ local function renderPageToBuffer(startByte, targetImage)
                             suppressNextIndent = true
                             handledBlock = true
                         end
+                    elseif sub(rawChunk, bytePos, bytePos + 1) == "> " then
+                        bytePos = bytePos + 2
+                        inBlockquote = true
+                        inListItem = false
+                        leftMargin = config.marginX + 14
+                        rightLimit = SCREEN_W - config.marginX - 6
+                        cursorX = leftMargin
+                        suppressNextIndent = true
+                    elseif sub(rawChunk, bytePos, bytePos + 3) == "\226\128\162 " then
+                        bytePos = bytePos + 4
+                        inListItem = true
+                        inBlockquote = false
+                        leftMargin = config.marginX + 16
+                        rightLimit = SCREEN_W - config.marginX
+                        readerFont:drawText("\226\128\162", config.marginX + 3, cursorY)
+                        cursorX = leftMargin
+                        suppressNextIndent = true
                     end
                 end
             end
@@ -1348,50 +1515,85 @@ local function renderPageToBuffer(startByte, targetImage)
                 if not wStart then break end
 
                 if isNewParagraph then
-                    if not suppressNextIndent and sub(rawWord, 1, 1) ~= "*" then
-                        cursorX = config.marginX + config.paraIndent
+                    if not suppressNextIndent and not inBlockquote and not inListItem and sub(rawWord, 1, 1) ~= "*" then
+                        cursorX = leftMargin + config.paraIndent
                     end
                     suppressNextIndent = false
                     isNewParagraph = false
                 end
 
-                local cleanWord = sanitizeDisplayText(rawWord)
-                local wordW = readerFont:getTextWidth(cleanWord)
+                local isPlain = (not inItalic) and (not inBold) and (not find(rawWord, "[\2-\5]"))
+                local segments, wordW, nextIt, nextBd, cleanWord, uniformFont
 
-                if #meta.snippet < 36 then
-                    meta.snippet = meta.snippet .. (#meta.snippet > 0 and " " or "") .. cleanWord
+                if isPlain then
+                    cleanWord = sanitizeDisplayText(rawWord)
+                    wordW = readerFont:getTextWidth(cleanWord)
+                    nextIt, nextBd = false, false
+                    uniformFont = readerFont
+                else
+                    segments, wordW, nextIt, nextBd, cleanWord, uniformFont = parseStyledWord(rawWord, inItalic, inBold)
                 end
 
-                if cursorX + wordW <= SCREEN_W - config.marginX then
-                    readerFont:drawText(cleanWord, cursorX, cursorY)
-                    cursorX = cursorX + wordW + spaceW
+                if #cleanWord == 0 then
+                    inItalic = nextIt
+                    inBold = nextBd
                     bytePos = wEnd + 1
                 else
-                    -- Only hyphenate when a second line fits on this page; never split a word across a page break
-                    local canFitSecondLine = (cursorY + (lineHeight * 2) <= maxH)
-                    local leftHalf, rightHalf = nil, nil
-                    if canFitSecondLine then
-                        local availW = (SCREEN_W - config.marginX) - cursorX
-                        leftHalf, rightHalf = tryHyphenateWord(rawWord, availW)
+                    if #meta.snippet < 36 then
+                        meta.snippet = meta.snippet .. (#meta.snippet > 0 and " " or "") .. cleanWord
                     end
 
-                    if leftHalf and rightHalf then
-                        readerFont:drawText(leftHalf, cursorX, cursorY)
-                        cursorY = cursorY + lineHeight
-                        cursorX = config.marginX
-                        local rightW = readerFont:getTextWidth(rightHalf)
-                        readerFont:drawText(rightHalf, cursorX, cursorY)
-                        cursorX = cursorX + rightW + spaceW
+                    local activeSpaceW = getFontForInlineStyle(nextIt, nextBd):getTextWidth(" ")
+
+                    if cursorX + wordW <= rightLimit then
+                        ensureBlockquoteRule(cursorY)
+                        if isPlain then
+                            readerFont:drawText(cleanWord, cursorX, cursorY)
+                        else
+                            drawStyledSegments(segments, cursorX, cursorY)
+                        end
+                        cursorX = cursorX + wordW + activeSpaceW
+                        inItalic = nextIt
+                        inBold = nextBd
                         bytePos = wEnd + 1
                     else
-                        cursorY = cursorY + lineHeight
-                        cursorX = config.marginX
-                        if cursorY + lineHeight <= maxH then
-                            readerFont:drawText(cleanWord, cursorX, cursorY)
-                            cursorX = cursorX + wordW + spaceW
+                        -- Only hyphenate when a second line fits on this page; never split a word across a page break
+                        local canFitSecondLine = (cursorY + (lineHeight * 2) <= maxH)
+                        local leftHalf, rightHalf = nil, nil
+                        if canFitSecondLine and uniformFont then
+                            local availW = rightLimit - cursorX
+                            leftHalf, rightHalf = tryHyphenateWord(rawWord, availW, uniformFont)
+                        end
+
+                        if leftHalf and rightHalf then
+                            ensureBlockquoteRule(cursorY)
+                            uniformFont:drawText(leftHalf, cursorX, cursorY)
+                            cursorY = cursorY + lineHeight
+                            cursorX = leftMargin
+                            ensureBlockquoteRule(cursorY)
+                            local rightW = uniformFont:getTextWidth(rightHalf)
+                            uniformFont:drawText(rightHalf, cursorX, cursorY)
+                            cursorX = cursorX + rightW + activeSpaceW
+                            inItalic = nextIt
+                            inBold = nextBd
                             bytePos = wEnd + 1
                         else
-                            break
+                            cursorY = cursorY + lineHeight
+                            cursorX = leftMargin
+                            if cursorY + lineHeight <= maxH then
+                                ensureBlockquoteRule(cursorY)
+                                if isPlain then
+                                    readerFont:drawText(cleanWord, cursorX, cursorY)
+                                else
+                                    drawStyledSegments(segments, cursorX, cursorY)
+                                end
+                                cursorX = cursorX + wordW + activeSpaceW
+                                inItalic = nextIt
+                                inBold = nextBd
+                                bytePos = wEnd + 1
+                            else
+                                break
+                            end
                         end
                     end
                 end
@@ -1399,10 +1601,10 @@ local function renderPageToBuffer(startByte, targetImage)
         end
     end
 
-    local contentEndY = (cursorX > config.marginX) and (cursorY + lineHeight) or cursorY
+    local contentEndY = (cursorX > leftMargin) and (cursorY + lineHeight) or cursorY
     if contentEndY <= config.marginY then
         contentEndY = config.marginY + lineHeight
-    elseif cursorX == config.marginX and bytePos <= chunkLen and find(rawChunk, "^\r?\n", bytePos) then
+    elseif cursorX == leftMargin and bytePos <= chunkLen and find(rawChunk, "^\r?\n", bytePos) then
         -- Preserve paragraph break spacing when a blank line sits right on the page cut
         contentEndY = contentEndY + floor(lineHeight * 0.35)
     end
@@ -1706,7 +1908,7 @@ refreshVisibleBooks = function()
         for i = 1, #masterLibrary do
             local b = masterLibrary[i]
             local bState = state.books[b.title]
-            if bState and bState.pct and bState.pct > 0.005 and bState.pct < 0.995 then
+            if bState and not bState.finished and bState.pct and bState.pct > 0.005 and bState.pct < 0.995 then
                 insert(visibleBooks, b)
             end
         end
@@ -1719,6 +1921,22 @@ refreshVisibleBooks = function()
             end
         end
     end
+
+    if state.libSort == LIB_SORT_RECENT then
+        table.sort(visibleBooks, function(a, b)
+            local sa = state.books[a.title]
+            local sb = state.books[b.title]
+            local ra = (sa and sa.lastReadAt) or 0
+            local rb = (sb and sb.lastReadAt) or 0
+            if ra ~= rb then return ra > rb end
+            return lower(a.title) < lower(b.title)
+        end)
+    else
+        table.sort(visibleBooks, function(a, b)
+            return lower(a.title) < lower(b.title)
+        end)
+    end
+
     selectedBookIdx = max(1, min(selectedBookIdx, max(1, #visibleBooks)))
     syncLibrarySelection(false)
     setupMenus()
@@ -1765,6 +1983,11 @@ local function openBookStream(book, filePath)
 
     currentBook = book
     state.lastBookPath = book.path
+    if not state.books[book.title] then
+        state.books[book.title] = { byte = 1, pct = 0, bookmarks = {}, lutKey = "", lut = { 1 } }
+    end
+    state.readSeq = (state.readSeq or 0) + 1
+    state.books[book.title].lastReadAt = state.readSeq
     textStartOffset = 0
     chapters = {}
     lastJumpPos = nil
@@ -1856,8 +2079,9 @@ end
 
 -- Entry point when selecting a book in the Library. Raw `.epub` files are indexed once
 -- on-device via `folio_c.beginEpubIndex` into `cache/<safeName>.pdb` (1 chapter/frame in
--- `SCENE_INDEXING`), and reopened directly from cache on subsequent visits.
-local function openBook(book)
+-- `SCENE_INDEXING`). Cache entries are version- and file-size-stamped so updated EPUBs
+-- or indexer upgrades automatically invalidate stale caches (or via manual Re-index).
+local function openBook(book, forceReindex)
     wakeDisplay()
     if lower(sub(book.path, -5)) == ".epub" then
         if not pd.file.isdir("cache") then pd.file.mkdir("cache") end
@@ -1865,14 +2089,25 @@ local function openBook(book)
         if #safeName > 48 then safeName = sub(safeName, 1, 48) end
         if #safeName == 0 then safeName = "epub_book" end
         local cachePath = "cache/" .. safeName .. ".pdb"
-        if pd.file.exists(cachePath) then
+        local epubSize = pd.file.getSize("books/" .. book.path) or 0
+        local bEntry = state.books[book.title]
+        local cacheValid = (not forceReindex)
+            and pd.file.exists(cachePath)
+            and bEntry
+            and (bEntry.cacheVer == EPUB_CACHE_VERSION)
+            and ((not bEntry.epubSize) or (bEntry.epubSize == epubSize))
+
+        if cacheValid then
             openBookStream(book, cachePath)
             return
+        end
+        if pd.file.exists(cachePath) then
+            pd.file.unlink(cachePath, 0)
         end
         if folio_c and folio_c.beginEpubIndex then
             local ok, totalOrErr = folio_c.beginEpubIndex("books/" .. book.path, cachePath)
             if ok then
-                indexingBook = { book = book, cachePath = cachePath }
+                indexingBook = { book = book, cachePath = cachePath, epubSize = epubSize }
                 indexProgress.curr = 0
                 indexProgress.total = max(1, totalOrErr)
                 scene = SCENE_INDEXING
@@ -2002,8 +2237,8 @@ local TUTORIAL_CARDS <const> = {
     },
     {
         title = "Library & Shelves",
-        body  = "Press [L/R] in the Library to switch between Reading, All Books, and custom folders. Hold [A] on a title to file it, or pick + Folder.",
-        note  = "[L/R] Tabs · Hold [A] Shelf",
+        body  = "Press [L/R] in the Library to switch between Reading, All Books, and custom folders. Hold [A] on a title for Options (Finished, Reset, Shelf), or pick + Folder.",
+        note  = "[L/R] Tabs · Hold [A] Options",
     },
     {
         title = "Fonts & Display",
@@ -2239,16 +2474,39 @@ local function drawSettingsModal(now)
     setUiFont()
 end
 
+local function getBookOptionRows(targetBook)
+    local rows = {}
+    if not targetBook then return rows end
+    local bState = state.books[targetBook.title]
+    local isFinished = bState and (bState.finished or (bState.pct or 0) >= 0.995)
+    insert(rows, { kind = "toggleFinished", label = isFinished and "Mark Unread" or "Mark Finished" })
+    insert(rows, { kind = "resetProgress", label = "Reset Progress" })
+    if lower(targetBook.ext or "") == ".epub" then
+        insert(rows, { kind = "reindexEpub", label = "Re-index EPUB" })
+    end
+    local curFolder = state.folderMap[targetBook.title]
+    insert(rows, { kind = "shelf", folder = nil, label = (not curFolder and "> " or "  ") .. "Shelf: None" })
+    for i = 1, #state.folders do
+        local fName = state.folders[i]
+        insert(rows, { kind = "shelf", folder = fName, label = (curFolder == fName and "> " or "  ") .. "Shelf: " .. fName })
+    end
+    return rows
+end
+
 local function drawFolderModal(now)
     local targetBook = visibleBooks[selectedBookIdx]
     if not targetBook then return end
-    local my = floor(evalTween(anim.modalY, now))
-    drawCard(42, 16 + my, 316, 206)
-    setUiFont()
-    gfx.drawTextAligned("*Move to Folder*", SCREEN_W / 2, 24 + my, kTextAlignment.center)
-    gfx.drawLine(54, 47 + my, 346, 47 + my)
+    local rows = getBookOptionRows(targetBook)
+    local totalRows = #rows
+    if totalRows == 0 then return end
 
-    local totalRows = #state.folders + 1
+    local my = floor(evalTween(anim.modalY, now))
+    drawCard(36, 16 + my, 328, 206)
+    setUiFont()
+    gfx.drawTextAligned("*Book Options*", SCREEN_W / 2, 24 + my, kTextAlignment.center)
+    gfx.drawLine(48, 47 + my, 352, 47 + my)
+
+    folderSelectedRow = max(1, min(folderSelectedRow, totalRows))
     if folderSelectedRow < folderScrollTop then
         folderScrollTop = folderSelectedRow
     elseif folderSelectedRow > folderScrollTop + FOLDER_VISIBLE_ROWS - 1 then
@@ -2268,24 +2526,23 @@ local function drawFolderModal(now)
     gfx.setColor(gfx.kColorBlack)
     for vis = 0, FOLDER_VISIBLE_ROWS - 1 do
         local rowIdx = folderScrollTop + vis
-        if rowIdx <= totalRows then
-            local f = rowIdx - 1
-            local fName = (f == 0) and "None (Remove)" or state.folders[f]
-            local isCurrent = (f == 0 and not state.folderMap[targetBook.title]) or (state.folderMap[targetBook.title] == fName)
+        local r = rows[rowIdx]
+        if r then
             local fy = yStart + vis * rowPitch + my
-            drawRowText((isCurrent and "> " or "  ") .. fName, 60, fy, rowH)
+            local text = (rowIdx == folderSelectedRow) and ("*" .. r.label .. "*") or r.label
+            drawRowText(text, 54, fy, rowH)
         end
     end
 
     local selY = floor(evalTween(anim.listSelY, now)) + my
     gfx.setColor(gfx.kColorXOR)
-    gfx.fillRoundRect(52, selY, 288, rowH, 4)
+    gfx.fillRoundRect(46, selY, 298, rowH, 4)
     gfx.setColor(gfx.kColorBlack)
 
-    drawScrollBar(346, 54 + my, 138, totalRows, FOLDER_VISIBLE_ROWS, folderScrollTop)
+    drawScrollBar(352, 54 + my, 138, totalRows, FOLDER_VISIBLE_ROWS, folderScrollTop)
 
     setUiMetaFont()
-    gfx.drawTextAligned("[A] Assign · [B] Cancel", SCREEN_W / 2, 198 + my, kTextAlignment.center)
+    gfx.drawTextAligned("[A] Select · [B] Cancel", SCREEN_W / 2, 198 + my, kTextAlignment.center)
     setUiFont()
 end
 
@@ -2461,17 +2718,18 @@ local function drawLibrary(now)
             local y = yStart + vis * rowPitch
             local b = visibleBooks[i]
             local bState = state.books[b.title]
-            local pctRatio = bState and max(0, min(1, bState.pct or 0)) or 0
+            local isFinished = bState and (bState.finished or (bState.pct or 0) >= 0.995)
+            local pctRatio = isFinished and 1 or (bState and max(0, min(1, bState.pct or 0)) or 0)
             local pct = floor(pctRatio * 100)
             local folderBadge = state.folderMap[b.title]
             local isSel = (i == selectedBookIdx)
 
-            local rightLabel = (pct > 0) and (pct .. "%") or sub(b.ext, 2)
+            local rightLabel = isFinished and "Done" or ((pct > 0) and (pct .. "%") or sub(b.ext, 2))
             if folderBadge and currentTabIdx <= 0 then
                 rightLabel = folderBadge .. " · " .. rightLabel
             end
             local rw = uiMetaFont:getTextWidth(rightLabel)
-            local hasProgress = pct > 0
+            local hasProgress = isFinished or pct > 0
             local ty = hasProgress and (y + 5) or (y + floor((rowH - UI_FONT_H) / 2))
             local rty = hasProgress and (y + 7) or (y + floor((rowH - UI_META_H) / 2))
 
@@ -2512,7 +2770,7 @@ local function drawLibrary(now)
         drawScrollBar(SCREEN_W - 8, 37, 170, #visibleBooks, LIB_VISIBLE_ROWS, libScrollTop)
     end
 
-    drawBottomHint("[A] Open · Hold [A] Shelf · [L/R] Tab")
+    drawBottomHint("[A] Open · Hold [A] Options · [L/R] Tab")
 
     if activeModal == MODAL_FOLDER and visibleBooks[selectedBookIdx] then
         drawFolderModal(now)
@@ -2754,7 +3012,8 @@ local function moveNavSelection(nextRow, listLen)
 end
 
 local function moveFolderSelection(nextRow)
-    local totalRows = #state.folders + 1
+    local targetBook = visibleBooks[selectedBookIdx]
+    local totalRows = max(1, #getBookOptionRows(targetBook))
     local prevScroll = folderScrollTop
     folderSelectedRow = max(1, min(totalRows, nextRow))
     if folderSelectedRow < folderScrollTop then
@@ -2817,6 +3076,16 @@ function pd.update()
 
         if done then
             if pd.file.exists(indexingBook.cachePath) then
+                local bEntry = state.books[indexingBook.book.title]
+                if not bEntry then
+                    bEntry = { byte = 1, pct = 0, bookmarks = {}, lutKey = "", lut = { 1 } }
+                    state.books[indexingBook.book.title] = bEntry
+                end
+                bEntry.cacheVer = EPUB_CACHE_VERSION
+                bEntry.epubSize = indexingBook.epubSize
+                bEntry.lutKey = ""
+                bEntry.lut = { 1 }
+                flushStateToDisk()
                 openBookStream(indexingBook.book, indexingBook.cachePath)
             else
                 scene = SCENE_LIBRARY
@@ -2868,9 +3137,49 @@ function pd.AButtonDown()
         if activeModal == MODAL_FOLDER then
             local targetBook = visibleBooks[selectedBookIdx]
             if targetBook then
-                state.folderMap[targetBook.title] = (folderSelectedRow == 1) and nil or state.folders[folderSelectedRow - 1]
-                flushStateToDisk()
-                refreshVisibleBooks()
+                local rows = getBookOptionRows(targetBook)
+                local chosen = rows[folderSelectedRow]
+                if chosen then
+                    local bEntry = state.books[targetBook.title]
+                    if not bEntry then
+                        bEntry = { byte = 1, pct = 0, bookmarks = {}, lutKey = "", lut = { 1 } }
+                        state.books[targetBook.title] = bEntry
+                    end
+                    if chosen.kind == "toggleFinished" then
+                        local isFin = bEntry.finished or (bEntry.pct or 0) >= 0.995
+                        if isFin then
+                            bEntry.finished = false
+                            bEntry.byte = 1
+                            bEntry.pct = 0
+                            bEntry.lutKey = ""
+                            bEntry.lut = { 1 }
+                        else
+                            bEntry.finished = true
+                            bEntry.pct = 1
+                        end
+                        flushStateToDisk()
+                        refreshVisibleBooks()
+                        closeModal()
+                    elseif chosen.kind == "resetProgress" then
+                        bEntry.finished = false
+                        bEntry.byte = 1
+                        bEntry.pct = 0
+                        bEntry.lutKey = ""
+                        bEntry.lut = { 1 }
+                        flushStateToDisk()
+                        refreshVisibleBooks()
+                        closeModal()
+                    elseif chosen.kind == "reindexEpub" then
+                        closeModal()
+                        openBook(targetBook, true)
+                    elseif chosen.kind == "shelf" then
+                        state.folderMap[targetBook.title] = chosen.folder
+                        flushStateToDisk()
+                        refreshVisibleBooks()
+                        closeModal()
+                    end
+                    return
+                end
             end
             closeModal()
             return
@@ -3260,10 +3569,16 @@ setupMenus = function()
                 flushStateToDisk()
                 refreshVisibleBooks()
             end)
+        else
+            sysMenu:addMenuItem("Tutorial", function()
+                tutorialStep = 1
+                openModal(MODAL_TUTORIAL)
+            end)
         end
-        sysMenu:addMenuItem("Tutorial", function()
-            tutorialStep = 1
-            openModal(MODAL_TUTORIAL)
+        sysMenu:addOptionsMenuItem("Sort", { "A-Z", "Recent" }, (state.libSort == LIB_SORT_RECENT) and "Recent" or "A-Z", function(val)
+            state.libSort = (val == "Recent") and LIB_SORT_RECENT or LIB_SORT_AZ
+            flushStateToDisk()
+            refreshVisibleBooks()
         end)
     end
 

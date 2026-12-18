@@ -1,4 +1,4 @@
-import type { BookEntry, Bookmark, BookProgressState } from '../types';
+import type { BookEntry, Bookmark, BookProgressState, LibrarySortMode } from '../types';
 
 export const TAB_READING = -1;
 export const TAB_ALL_BOOKS = 0;
@@ -60,6 +60,22 @@ export function sortBooksAZ(books: BookEntry[]): BookEntry[] {
   return [...books].sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
 }
 
+export function sortBooks(
+  books: BookEntry[],
+  booksState: Record<string, BookProgressState>,
+  sortMode: LibrarySortMode = 'az'
+): BookEntry[] {
+  if (sortMode !== 'recent') {
+    return sortBooksAZ(books);
+  }
+  return [...books].sort((a, b) => {
+    const ra = booksState[a.name]?.lastReadAt ?? 0;
+    const rb = booksState[b.name]?.lastReadAt ?? 0;
+    if (ra !== rb) return rb - ra;
+    return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+  });
+}
+
 export function buildMasterLibrary(customBooks: BookEntry[]): BookEntry[] {
   const byName = new Map<string, BookEntry>();
   for (const book of BUNDLED_BOOKS) byName.set(book.name, book);
@@ -84,22 +100,59 @@ export function getBooksForTab(
   masterLibrary: BookEntry[],
   booksState: Record<string, BookProgressState>,
   folders: string[],
-  folderMap: Record<string, string>
+  folderMap: Record<string, string>,
+  sortMode: LibrarySortMode = 'az'
 ): BookEntry[] {
+  let filtered: BookEntry[];
   if (tabIndex === TAB_ALL_BOOKS) {
-    return masterLibrary;
-  }
-  if (tabIndex === TAB_READING) {
-    return masterLibrary.filter((book) => {
-      const progress = booksState[book.name]?.progress ?? 0;
-      return progress > 0.005 && progress < 0.995;
+    filtered = masterLibrary;
+  } else if (tabIndex === TAB_READING) {
+    filtered = masterLibrary.filter((book) => {
+      const entry = booksState[book.name];
+      const progress = entry?.progress ?? 0;
+      return !entry?.finished && progress > 0.005 && progress < 0.995;
     });
-  }
-  if (tabIndex >= 1 && tabIndex <= folders.length) {
+  } else if (tabIndex >= 1 && tabIndex <= folders.length) {
     const folderName = folders[tabIndex - 1];
-    return masterLibrary.filter((book) => folderMap[book.name] === folderName);
+    filtered = masterLibrary.filter((book) => folderMap[book.name] === folderName);
+  } else {
+    return [];
   }
-  return [];
+  return sortBooks(filtered, booksState, sortMode);
+}
+
+export function toggleBookFinished(
+  booksState: Record<string, BookProgressState>,
+  bookName: string
+): Record<string, BookProgressState> {
+  const existing = booksState[bookName] ?? { readIndex: 0, progress: 0, bookmarks: [] };
+  const isNowFinished = !(existing.finished || existing.progress >= 0.995);
+  return {
+    ...booksState,
+    [bookName]: {
+      ...existing,
+      finished: isNowFinished,
+      progress: isNowFinished ? 1 : existing.progress >= 0.995 ? 0 : existing.progress,
+      readIndex: !isNowFinished && existing.progress >= 0.995 ? 0 : existing.readIndex,
+    },
+  };
+}
+
+export function resetBookProgress(
+  booksState: Record<string, BookProgressState>,
+  bookName: string
+): Record<string, BookProgressState> {
+  const existing = booksState[bookName];
+  return {
+    ...booksState,
+    [bookName]: {
+      readIndex: 0,
+      progress: 0,
+      finished: false,
+      lastReadAt: 0,
+      bookmarks: existing?.bookmarks ?? [],
+    },
+  };
 }
 
 export function createFolder(folders: string[], rawName: string): string[] {

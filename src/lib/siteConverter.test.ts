@@ -357,3 +357,25 @@ test('fetchLatestGitHubRelease caches responses and falls back to recent release
   assert.equal(fetchCount, 2);
 });
 
+test('preview footer HUD places 2px progress bar flush at bottom edge below chapter name and percent', () => {
+  const hud = FC.computePreviewFooterLayout(
+    { chapterTitle: 'Chapter 1: Paper and Daylight' },
+    1,
+    8,
+    { margins: 'standard' }
+  );
+
+  assert.equal(hud.hudH, 18);
+  assert.equal(hud.hudY, 222);
+  assert.equal(hud.marginX, 16);
+  assert.equal(hud.progressBarH, 2);
+  assert.equal(hud.progressBarY, 238);
+  assert.ok(
+    hud.textCenterY < hud.progressBarY,
+    'Chapter name and percent text must sit above the bottom progress bar'
+  );
+  assert.equal(hud.rightLabel, 'p.2 · 25%');
+  assert.equal(hud.progressBarW, 100);
+});
+
+

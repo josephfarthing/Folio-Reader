@@ -840,9 +840,8 @@ a {
   stroke-linecap: round;
 }
 
-.pd-hud-rule {
-  stroke: rgba(17, 17, 17, 0.24);
-  stroke-width: 1;
+.pd-hud-progress {
+  fill: rgba(17, 17, 17, 0.72);
 }
 
 .pd-hud-text {

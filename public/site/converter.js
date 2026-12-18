@@ -798,17 +798,41 @@
       const useIndent = !isHeading && !prevWasHeading ? indentPx : 0;
       const wrapped = wrapParagraphForCtx(measureCtx, cleanPara, maxWidth, useIndent);
 
+      const headingLines = [];
+      let headingMaxW = 0;
+
       for (let l = 0; l < wrapped.length; l++) {
         if (y + lineHeight > maxY && currentLines.length > 0) {
           pushPage();
         }
-        currentLines.push({
+        let lineX = marginX + wrapped[l].indent;
+        if (isHeading) {
+          const w = measureCtx.measureText(wrapped[l].text).width;
+          if (w > headingMaxW) headingMaxW = w;
+          lineX = Math.max(marginX, Math.floor((XTC_SCREEN_W - w) / 2));
+        }
+        const entry = {
           text: wrapped[l].text,
-          x: marginX + wrapped[l].indent,
+          x: lineX,
           y: y,
           isHeading: isHeading,
-        });
+        };
+        currentLines.push(entry);
+        if (isHeading) headingLines.push(entry);
         y += lineHeight;
+      }
+
+      if (isHeading && headingLines.length > 0) {
+        const ruleW = Math.min(140, Math.max(48, Math.floor(headingMaxW * 0.65)));
+        const ruleY = y + 2;
+        if (ruleY < maxY) {
+          headingLines[headingLines.length - 1].rule = {
+            x: Math.floor((XTC_SCREEN_W - ruleW) / 2),
+            y: ruleY,
+            w: ruleW,
+          };
+        }
+        y += 8;
       }
 
       prevWasHeading = isHeading;
@@ -846,11 +870,59 @@
       const line = page.lines[i];
       ctx.font = getCanvasFontString(style, line.isHeading);
       ctx.fillText(line.text, line.x, line.y);
+      if (line.rule) {
+        ctx.fillRect(line.rule.x, line.rule.y, line.rule.w, 1);
+      }
     }
 
     const imageData = ctx.getImageData(0, 0, XTC_SCREEN_W, XTC_PAGE_H);
     const packed = packRgbaTo1Bit(imageData.data, XTC_SCREEN_W, XTC_PAGE_H, style.threshold || 148, true);
     return { packed, imageData };
+  }
+
+  /**
+   * Computes exact Playdate footer HUD geometry matching `ui.drawDynamicFooterHud()`
+   * in `source/main.lua`: 18px strip at y=222..240, chapter title + right status centered
+   * in the top 16px, and a 2px progress hairline flush along the bottom edge (y=238..240).
+   */
+  function computePreviewFooterLayout(page, pageIndex, totalPages, style) {
+    const hudH = 18;
+    const hudY = XTC_SCREEN_H - hudH; // 222
+    const progressBarH = 2;
+    const progressBarY = XTC_SCREEN_H - progressBarH; // 238
+    const textCenterY = hudY + Math.floor((hudH - progressBarH) / 2); // 230
+    const marginX = MARGIN_PX[(style && style.margins) || 'standard'] || MARGIN_PX.standard;
+    const safeTotal = Math.max(1, totalPages || 1);
+    const safeIdx = Math.max(0, Math.min(safeTotal - 1, pageIndex || 0));
+    const pct = safeTotal > 1 ? Math.round(((safeIdx + 1) / safeTotal) * 100) : 100;
+    const progressBarW = Math.max(2, Math.round((pct / 100) * XTC_SCREEN_W));
+    const chapterTitle = (page && page.chapterTitle) || 'Folio';
+    const rightLabel = 'p.' + (safeIdx + 1) + ' \u00B7 ' + pct + '%';
+
+    return {
+      hudH,
+      hudY,
+      marginX,
+      textCenterY,
+      progressBarY,
+      progressBarH,
+      progressBarW,
+      pct,
+      chapterTitle,
+      rightLabel,
+    };
+  }
+
+  function truncateCanvasText(ctx, text, maxWidth) {
+    if (!text) return '';
+    if (ctx.measureText(text).width <= maxWidth) return text;
+    const ellipsis = '\u2026';
+    const ellipsisW = ctx.measureText(ellipsis).width;
+    let out = text;
+    while (out.length > 1 && ctx.measureText(out).width + ellipsisW > maxWidth) {
+      out = out.slice(0, -1);
+    }
+    return out.trimEnd() + ellipsis;
   }
 
   /**
@@ -883,27 +955,30 @@
     const ctx = previewCanvas.getContext('2d');
     ctx.putImageData(imageData, 0, 0);
 
-    // Draw Folio's crisp 16px footer bar at y=224..240
+    // Draw Folio's authentic 18px editorial footer HUD at y=222..240
+    // (No top divider; chapter title + page/percent in clean sans; 2px progress bar at y=238..240)
+    const hud = computePreviewFooterLayout(page, pageIndex, totalPages, style);
     const paperHex = inverted ? '#1a1918' : '#b7b5ad';
     const inkHex = inverted ? '#b7b5ad' : '#1a1918';
 
     ctx.fillStyle = paperHex;
-    ctx.fillRect(0, XTC_PAGE_H, XTC_SCREEN_W, XTC_SCREEN_H - XTC_PAGE_H);
+    ctx.fillRect(0, hud.hudY, XTC_SCREEN_W, hud.hudH);
+
     ctx.fillStyle = inkHex;
-    ctx.fillRect(0, XTC_PAGE_H, XTC_SCREEN_W, 1);
-
-    const pct = totalPages > 1 ? Math.round(((pageIndex + 1) / totalPages) * 100) : 100;
-    const barW = Math.max(2, Math.round((pct / 100) * XTC_SCREEN_W));
-    ctx.fillRect(0, XTC_PAGE_H + 1, barW, 2);
-
-    ctx.font = '600 10px ui-monospace, Menlo, monospace';
+    ctx.font = '600 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif';
     ctx.textBaseline = 'middle';
-    const chapLabel = (page.chapterTitle || 'Folio').slice(0, 34);
-    ctx.textAlign = 'left';
-    ctx.fillText(chapLabel, 10, XTC_PAGE_H + 10);
 
     ctx.textAlign = 'right';
-    ctx.fillText('p.' + (pageIndex + 1) + '/' + totalPages + '  ' + pct + '%', XTC_SCREEN_W - 10, XTC_PAGE_H + 10);
+    ctx.fillText(hud.rightLabel, XTC_SCREEN_W - hud.marginX, hud.textCenterY);
+
+    const rightW = ctx.measureText(hud.rightLabel).width;
+    const maxChapW = Math.max(40, XTC_SCREEN_W - hud.marginX * 2 - rightW - 12);
+    const chapLabel = truncateCanvasText(ctx, hud.chapterTitle, maxChapW);
+    ctx.textAlign = 'left';
+    ctx.fillText(chapLabel, hud.marginX, hud.textCenterY);
+
+    // 2px editorial progress hairline flush along the bottom edge (below the text)
+    ctx.fillRect(0, hud.progressBarY, hud.progressBarW, hud.progressBarH);
   }
 
   /**
@@ -961,6 +1036,7 @@
     encodeXtc2Container,
     paginateBookForCanvas,
     renderPageTo1BitData,
+    computePreviewFooterLayout,
     renderPreviewScreen,
     buildXtc2File,
   };

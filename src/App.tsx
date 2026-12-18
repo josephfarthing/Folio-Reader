@@ -27,7 +27,7 @@ import {
   parseBookContent,
   updateReadingPaceEma,
 } from './lib/pdbParser';
-import { layoutBackwardLines, layoutForwardLines } from './lib/layoutEngine';
+import { layoutBackwardPage, layoutForwardLines } from './lib/layoutEngine';
 import {
   assignBookToFolder,
   buildMasterLibrary,
@@ -99,8 +99,9 @@ export function App() {
   const aPressActiveRef = useRef(false);
   const aHoldTriggeredRef = useRef(false);
 
-  // Adaptive reading pace timestamp
+  // Adaptive reading pace timestamp & visited page history stack (mirrors Playdate pageLUT)
   const pageEnteredAtRef = useRef<number>(Date.now());
+  const pageHistoryRef = useRef<number[]>([]);
 
   // Studio converter & metrics state
   const [lastXtcCompressedBytes, setLastXtcCompressedBytes] = useState<number>(1420);
@@ -270,6 +271,11 @@ export function App() {
     }),
     [maxTextWidth, effectiveLineHeight, marginCfg.indent, persisted.hyphenationEnabled, measureText]
   );
+
+  // Reset visited page history whenever layout metrics or active book change
+  useEffect(() => {
+    pageHistoryRef.current = [];
+  }, [activeBook?.name, layoutConfig, reflowContentH, marginCfg.y]);
 
   // Visible lines for the reading viewport (+ buffer lines for smooth crank scrolling)
   const visibleLines: LayoutLine[] = useMemo(() => {
@@ -457,6 +463,7 @@ export function App() {
       setPersisted((prev) => ({ ...prev, charsPerMin: nextPace }));
     }
 
+    pageHistoryRef.current.push(charIndex);
     pageEnteredAtRef.current = Date.now();
     setScrollYOffset(0);
     setCharIndex(nextStart);
@@ -465,13 +472,28 @@ export function App() {
 
   const goToPrevPage = useCallback(() => {
     if (!parsedBook || !activeBook || charIndex <= 0) return;
-    const backLines = layoutBackwardLines(parsedBook.body, charIndex, linesPerScreen, layoutConfig);
-    const prevStart = backLines[0]?.start ?? 0;
+    let prevStart: number;
+    if (pageHistoryRef.current.length > 0) {
+      prevStart = pageHistoryRef.current.pop() ?? 0;
+    } else {
+      const availH = Math.max(effectiveLineHeight, reflowContentH - marginCfg.y - 4);
+      const backLines = layoutBackwardPage(parsedBook.body, charIndex, availH, layoutConfig);
+      prevStart = backLines[0]?.start ?? 0;
+    }
     pageEnteredAtRef.current = Date.now();
     setScrollYOffset(0);
     setCharIndex(prevStart);
     saveProgressForBook(activeBook.name, prevStart, parsedBook.totalChars, false, true);
-  }, [parsedBook, activeBook, charIndex, linesPerScreen, layoutConfig, saveProgressForBook]);
+  }, [
+    parsedBook,
+    activeBook,
+    charIndex,
+    effectiveLineHeight,
+    reflowContentH,
+    marginCfg.y,
+    layoutConfig,
+    saveProgressForBook,
+  ]);
 
   const jumpToCharIndex = useCallback(
     (targetIdx: number) => {
@@ -485,6 +507,7 @@ export function App() {
           label: `← Back to previous spot (${originPct}%)`,
         });
       }
+      pageHistoryRef.current = [];
       pageEnteredAtRef.current = Date.now();
       setScrollYOffset(0);
       setCharIndex(clamped);

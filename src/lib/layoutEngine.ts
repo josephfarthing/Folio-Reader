@@ -668,7 +668,12 @@ export function layoutBackwardLines(
     const paraLines = wrapParagraph(paraText, paraStart, config, {
       suppressIndent: precededByBlock,
     });
-    const validLines = paraLines.filter((l) => l.start < sliceEnd);
+    const validLines =
+      paraText.length === 0
+        ? paraStart < beforeCharIndex
+          ? paraLines
+          : []
+        : paraLines.filter((l) => l.start < sliceEnd);
 
     collected.unshift(...validLines);
     if (paraStart === 0) break;
@@ -676,3 +681,50 @@ export function layoutBackwardLines(
 
   return collected.slice(-targetLineCount);
 }
+
+/**
+ * Exact pixel-height backward page solver: packs visual lines ending right before
+ * `beforeCharIndex` up to `maxHeightPx`, matching forward `pageLines` height packing
+ * so stepping backward across blank paragraph breaks, headings, or chapter jumps never
+ * drops trailing text or drifts by 1 line per page.
+ */
+export function layoutBackwardPage(
+  body: string,
+  beforeCharIndex: number,
+  maxHeightPx: number,
+  config: LayoutConfig
+): LayoutLine[] {
+  if (body.length === 0 || beforeCharIndex <= 0) return [];
+  const minLineH = Math.max(10, Math.round(config.lineHeight * 0.35));
+  const probeLines = Math.max(12, Math.ceil(maxHeightPx / minLineH) + 6);
+  const candidates = layoutBackwardLines(body, beforeCharIndex, probeLines, config);
+  if (candidates.length === 0) return [];
+
+  // Trim trailing blank paragraph spacer lines immediately before beforeCharIndex
+  let lastContentIdx = candidates.length - 1;
+  while (
+    lastContentIdx > 0 &&
+    candidates[lastContentIdx].text === '' &&
+    !candidates[lastContentIdx].isSceneBreak
+  ) {
+    lastContentIdx--;
+  }
+
+  let usedH = 0;
+  let startIdx = lastContentIdx;
+  for (let i = lastContentIdx; i >= 0; i--) {
+    const ln = candidates[i];
+    const isBlank = ln.text === '' && !ln.isSceneBreak;
+    if (usedH + ln.height <= maxHeightPx || i === lastContentIdx) {
+      usedH += ln.height;
+      if (!isBlank) {
+        startIdx = i;
+      }
+    } else {
+      break;
+    }
+  }
+
+  return candidates.slice(startIdx, lastContentIdx + 1);
+}
+

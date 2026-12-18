@@ -35,6 +35,7 @@ import {
   isHeadingParagraph,
   isSceneBreakParagraph,
   layoutBackwardLines,
+  layoutBackwardPage,
   layoutForwardLines,
   wrapParagraph,
 } from './layoutEngine';
@@ -840,5 +841,72 @@ test('source/main.lua stays strictly under Playdate Lua 220-local chunk limit wi
       `Invalid Playdate Lua API 'pd.file.${m[1]}' in source/main.lua`
     );
   }
+
+  // Ensure backward pagination uses exact dry-run reflow, never the old 650-byte heuristic
+  assert.ok(luaSrc.includes('function findPrevPageStartByte('));
+  assert.ok(!luaSrc.includes('currPageMeta.startByte - 650'));
 });
+
+test('layoutBackwardPage lands cleanly at the end of the previous chapter with zero lost text and zero 1-line drift', () => {
+  const ch1 = [
+    '*CHAPTER I*',
+    '',
+    'First paragraph of chapter one with enough prose to wrap across several lines on the Playdate display.',
+    '',
+    'Second paragraph of chapter one continues with additional sentences so multiple pages are formed cleanly.',
+    '',
+    'Final paragraph of chapter one ends right before the chapter break with memorable closing words.',
+  ].join('\n');
+  const ch2 = [
+    '*CHAPTER II*',
+    '',
+    'Opening paragraph of chapter two starts immediately after the chapter divider.',
+  ].join('\n');
+  const body = `${ch1}\n\n${ch2}`;
+  const ch2Start = body.indexOf('*CHAPTER II*');
+
+  const cfg = {
+    maxWidth: 260,
+    lineHeight: 28,
+    paraIndent: 12,
+    hyphenationEnabled: true,
+    measureText: fixedMeasure,
+  };
+  const maxHeightPx = 196;
+
+  // Step backward from the exact start of Chapter II
+  const prevPage = layoutBackwardPage(body, ch2Start, maxHeightPx, cfg);
+  assert.ok(prevPage.length > 0);
+  // The closing words of Chapter I must be present (zero text lost at end of chapter)
+  const combinedPrevText = prevPage.map((l) => l.text).join(' ');
+  assert.ok(
+    combinedPrevText.includes('closing words.'),
+    `Expected end of chapter 1 on previous page, got: ${combinedPrevText}`
+  );
+  // Chapter II heading must NOT leak onto the end of Chapter I
+  assert.ok(!combinedPrevText.includes('CHAPTER II'));
+
+  // Stepping forward from prevPage[0].start must reach Chapter II without skipping text
+  const forwardFromPrev = layoutForwardLines(body, prevPage[0].start, 16, cfg);
+  let y = 0;
+  const visibleForward: typeof forwardFromPrev = [];
+  for (const ln of forwardFromPrev) {
+    if (y + ln.height > maxHeightPx && visibleForward.length > 0) break;
+    visibleForward.push(ln);
+    y += ln.height;
+  }
+  const lastStop = visibleForward[visibleForward.length - 1].stop;
+  const between = body.slice(lastStop + 1, ch2Start).trim();
+  assert.equal(between, '', `Lost visible text between previous page and Chapter II: "${between}"`);
+
+  // Stepping backward a second page and then forward must preserve exact boundaries (zero 1-line drift)
+  const prevPrevPage = layoutBackwardPage(body, prevPage[0].start, maxHeightPx, cfg);
+  assert.ok(prevPrevPage.length > 0);
+  assert.ok(prevPrevPage[0].start < prevPage[0].start);
+  const gapBetweenPrevPages = body
+    .slice(prevPrevPage[prevPrevPage.length - 1].stop + 1, prevPage[0].start)
+    .trim();
+  assert.equal(gapBetweenPrevPages, '', `Lost text between two backward pages: "${gapBetweenPrevPages}"`);
+});
+
 

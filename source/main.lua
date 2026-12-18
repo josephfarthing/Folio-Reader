@@ -1138,7 +1138,7 @@ do
     end
 end
 
-local renderPageToBuffer
+local renderPageToBuffer, findPrevPageStartByte
 do
 local function isSceneBreakText(trimmed)
     if not trimmed or #trimmed == 0 then return false end
@@ -1349,7 +1349,7 @@ end
 --   - `contentEndY`: Y pixel below the last drawn line (plus paragraph break if on cut).
 --   - `stitchH`: `contentEndY - marginY`, used by `drawReader()` to stitch consecutive
 --     pages seamlessly during smooth crank scrolling with no double-margin gap.
-function renderPageToBuffer(startByte, targetImage)
+function renderPageToBuffer(startByte, targetImage, stopBeforeByte, lineLog)
     if isXTC then
         local pageNum = max(1, min(bookLength, floor(startByte)))
         if usingCBlitter and folio_c and folio_c.readXtcPage then
@@ -1380,22 +1380,29 @@ function renderPageToBuffer(startByte, targetImage)
         }
     end
 
-    gfx.pushContext(targetImage)
-    gfx.clear(gfx.kColorWhite)
-    gfx.setFont(readerFont)
-    gfx.setColor(gfx.kColorBlack)
+    local doDraw = (targetImage ~= nil)
+    if doDraw then
+        gfx.pushContext(targetImage)
+        gfx.clear(gfx.kColorWhite)
+        gfx.setFont(readerFont)
+        gfx.setColor(gfx.kColorBlack)
+    end
 
     local meta = { startByte = startByte, endByte = startByte, snippet = "", contentEndY = CONTENT_H, stitchH = CONTENT_H }
     if not bookFile or startByte > bookLength then
-        gfx.popContext()
+        if doDraw then gfx.popContext() end
         return meta
     end
 
     local isNewParagraph = isStartOfParagraph(startByte)
     local suppressNextIndent = isNewParagraph and isStartAfterHeadingOrBreak(startByte)
     local inItalic, inBold, inBlockquote, inListItem = getInitialParagraphContext(startByte, isNewParagraph)
-    local rawChunk = readSafeChunk(startByte, 3600)
-    local maxH = getReflowMaxH()
+    local maxRead = 3600
+    if stopBeforeByte and stopBeforeByte > startByte then
+        maxRead = min(lineLog and 6400 or 3600, stopBeforeByte - startByte)
+    end
+    local rawChunk = readSafeChunk(startByte, maxRead)
+    local maxH = lineLog and 1000000 or getReflowMaxH()
     local maxLineW = SCREEN_W - (config.marginX * 2)
 
     local leftMargin = inBlockquote and (config.marginX + 14) or (inListItem and (config.marginX + 16) or config.marginX)
@@ -1403,12 +1410,13 @@ function renderPageToBuffer(startByte, targetImage)
     local cursorX = leftMargin
     local cursorY = config.marginY
     local bqBarDrawnY = -1
-    local spaceW = readerFont:getTextWidth(" ")
     local bytePos = 1
     local chunkLen = #rawChunk
+    local lineStartPos = nil
+    local blockStartPos = nil
 
     local function ensureBlockquoteRule(y)
-        if inBlockquote and bqBarDrawnY ~= y then
+        if doDraw and inBlockquote and bqBarDrawnY ~= y then
             gfx.fillRect(config.marginX + 5, y + 2, 2, max(4, lineHeight - 2))
             bqBarDrawnY = y
         end
@@ -1417,16 +1425,26 @@ function renderPageToBuffer(startByte, targetImage)
     while bytePos <= chunkLen and (cursorY + lineHeight <= maxH) do
         local nlStart, nlEnd = find(rawChunk, "^\r?\n", bytePos)
         if nlStart then
+            local nlBytePos = bytePos
             bytePos = nlEnd + 1
             if cursorX > leftMargin then
+                if lineLog and lineStartPos then
+                    insert(lineLog, { startByte = startByte + lineStartPos - 1, height = lineHeight })
+                    lineStartPos = nil
+                end
                 cursorY = cursorY + lineHeight
             elseif cursorY > config.marginY and not suppressNextIndent then
-                cursorY = cursorY + floor(lineHeight * 0.35)
+                local gapH = floor(lineHeight * 0.35)
+                if lineLog then
+                    insert(lineLog, { startByte = startByte + nlBytePos - 1, height = gapH, isBlank = true })
+                end
+                cursorY = cursorY + gapH
             end
             inItalic = false
             inBold = false
             inBlockquote = false
             inListItem = false
+            blockStartPos = nil
             leftMargin = config.marginX
             rightLimit = SCREEN_W - config.marginX
             cursorX = leftMargin
@@ -1442,11 +1460,15 @@ function renderPageToBuffer(startByte, targetImage)
                 if rawLine then
                     local trimmed = match(rawLine, "^%s*(.-)%s*$")
                     if isSceneBreakText(trimmed) then
-                        local cx = floor(SCREEN_W / 2)
-                        local midY = cursorY + floor(lineHeight * 0.5)
-                        gfx.fillCircleAtPoint(cx - 18, midY, 2)
-                        gfx.fillCircleAtPoint(cx, midY, 2)
-                        gfx.fillCircleAtPoint(cx + 18, midY, 2)
+                        if doDraw then
+                            local cx = floor(SCREEN_W / 2)
+                            local midY = cursorY + floor(lineHeight * 0.5)
+                            gfx.fillCircleAtPoint(cx - 18, midY, 2)
+                            gfx.fillCircleAtPoint(cx, midY, 2)
+                            gfx.fillCircleAtPoint(cx + 18, midY, 2)
+                        elseif lineLog then
+                            insert(lineLog, { startByte = startByte + bytePos - 1, height = lineHeight })
+                        end
                         cursorY = cursorY + lineHeight
                         cursorX = config.marginX
                         bytePos = lineEnd + 1
@@ -1466,24 +1488,35 @@ function renderPageToBuffer(startByte, targetImage)
                             if cursorY > config.marginY and (cursorY + neededH > maxH) then
                                 break
                             end
+                            if lineLog then
+                                insert(lineLog, {
+                                    startByte = startByte + bytePos - 1,
+                                    height = (#hLines * lineHeight) + ruleSpace,
+                                    topPad = floor(lineHeight * 0.25)
+                                })
+                            end
                             cursorY = cursorY + topPad
                             local maxDrawnW = 0
                             for hi = 1, #hLines do
                                 if cursorY + lineHeight > maxH then break end
                                 local hl = hLines[hi]
-                                local hw = hFont:getTextWidth(hl)
-                                if hw > maxDrawnW then maxDrawnW = hw end
-                                hFont:drawText(hl, floor((SCREEN_W - hw) / 2), cursorY)
+                                if doDraw then
+                                    local hw = hFont:getTextWidth(hl)
+                                    if hw > maxDrawnW then maxDrawnW = hw end
+                                    hFont:drawText(hl, floor((SCREEN_W - hw) / 2), cursorY)
+                                end
                                 cursorY = cursorY + lineHeight
                             end
-                            local ruleW = min(140, max(48, floor(maxDrawnW * 0.65)))
-                            local ruleX = floor((SCREEN_W - ruleW) / 2)
-                            local ruleY = cursorY + 2
-                            if ruleY < maxH then
-                                gfx.fillRect(ruleX, ruleY, ruleW, 1)
+                            if doDraw then
+                                local ruleW = min(140, max(48, floor(maxDrawnW * 0.65)))
+                                local ruleX = floor((SCREEN_W - ruleW) / 2)
+                                local ruleY = cursorY + 2
+                                if ruleY < maxH then
+                                    gfx.fillRect(ruleX, ruleY, ruleW, 1)
+                                end
                             end
                             cursorY = cursorY + ruleSpace
-                            if #meta.snippet < 36 then
+                            if doDraw and #meta.snippet < 36 then
                                 meta.snippet = meta.snippet .. (#meta.snippet > 0 and " " or "") .. headingBody
                             end
                             cursorX = config.marginX
@@ -1495,6 +1528,7 @@ function renderPageToBuffer(startByte, targetImage)
                             handledBlock = true
                         end
                     elseif sub(rawChunk, bytePos, bytePos + 1) == "> " then
+                        if lineLog then blockStartPos = bytePos end
                         bytePos = bytePos + 2
                         inBlockquote = true
                         inListItem = false
@@ -1503,12 +1537,15 @@ function renderPageToBuffer(startByte, targetImage)
                         cursorX = leftMargin
                         suppressNextIndent = true
                     elseif sub(rawChunk, bytePos, bytePos + 3) == "\226\128\162 " then
+                        if lineLog then blockStartPos = bytePos end
                         bytePos = bytePos + 4
                         inListItem = true
                         inBlockquote = false
                         leftMargin = config.marginX + 16
                         rightLimit = SCREEN_W - config.marginX
-                        readerFont:drawText("\226\128\162", config.marginX + 3, cursorY)
+                        if doDraw then
+                            readerFont:drawText("\226\128\162", config.marginX + 3, cursorY)
+                        end
                         cursorX = leftMargin
                         suppressNextIndent = true
                     end
@@ -1544,18 +1581,24 @@ function renderPageToBuffer(startByte, targetImage)
                     inBold = nextBd
                     bytePos = wEnd + 1
                 else
-                    if #meta.snippet < 36 then
+                    if doDraw and #meta.snippet < 36 then
                         meta.snippet = meta.snippet .. (#meta.snippet > 0 and " " or "") .. cleanWord
                     end
 
                     local activeSpaceW = getFontForInlineStyle(nextIt, nextBd):getTextWidth(" ")
 
                     if cursorX + wordW <= rightLimit then
-                        ensureBlockquoteRule(cursorY)
-                        if isPlain then
-                            readerFont:drawText(cleanWord, cursorX, cursorY)
-                        else
-                            drawStyledSegments(segments, cursorX, cursorY)
+                        if lineLog and not lineStartPos then
+                            lineStartPos = blockStartPos or wStart
+                            blockStartPos = nil
+                        end
+                        if doDraw then
+                            ensureBlockquoteRule(cursorY)
+                            if isPlain then
+                                readerFont:drawText(cleanWord, cursorX, cursorY)
+                            else
+                                drawStyledSegments(segments, cursorX, cursorY)
+                            end
                         end
                         cursorX = cursorX + wordW + activeSpaceW
                         inItalic = nextIt
@@ -1571,26 +1614,46 @@ function renderPageToBuffer(startByte, targetImage)
                         end
 
                         if leftHalf and rightHalf then
-                            ensureBlockquoteRule(cursorY)
-                            uniformFont:drawText(leftHalf, cursorX, cursorY)
+                            if lineLog then
+                                local lStart = lineStartPos or blockStartPos or wStart
+                                insert(lineLog, { startByte = startByte + lStart - 1, height = lineHeight })
+                                lineStartPos = wStart
+                                blockStartPos = nil
+                            end
+                            if doDraw then
+                                ensureBlockquoteRule(cursorY)
+                                uniformFont:drawText(leftHalf, cursorX, cursorY)
+                            end
                             cursorY = cursorY + lineHeight
                             cursorX = leftMargin
-                            ensureBlockquoteRule(cursorY)
                             local rightW = uniformFont:getTextWidth(rightHalf)
-                            uniformFont:drawText(rightHalf, cursorX, cursorY)
+                            if doDraw then
+                                ensureBlockquoteRule(cursorY)
+                                uniformFont:drawText(rightHalf, cursorX, cursorY)
+                            end
                             cursorX = cursorX + rightW + activeSpaceW
                             inItalic = nextIt
                             inBold = nextBd
                             bytePos = wEnd + 1
                         else
+                            if lineLog and lineStartPos then
+                                insert(lineLog, { startByte = startByte + lineStartPos - 1, height = lineHeight })
+                                lineStartPos = nil
+                            end
                             cursorY = cursorY + lineHeight
                             cursorX = leftMargin
                             if cursorY + lineHeight <= maxH then
-                                ensureBlockquoteRule(cursorY)
-                                if isPlain then
-                                    readerFont:drawText(cleanWord, cursorX, cursorY)
-                                else
-                                    drawStyledSegments(segments, cursorX, cursorY)
+                                if lineLog then
+                                    lineStartPos = blockStartPos or wStart
+                                    blockStartPos = nil
+                                end
+                                if doDraw then
+                                    ensureBlockquoteRule(cursorY)
+                                    if isPlain then
+                                        readerFont:drawText(cleanWord, cursorX, cursorY)
+                                    else
+                                        drawStyledSegments(segments, cursorX, cursorY)
+                                    end
                                 end
                                 cursorX = cursorX + wordW + activeSpaceW
                                 inItalic = nextIt
@@ -1606,6 +1669,10 @@ function renderPageToBuffer(startByte, targetImage)
         end
     end
 
+    if lineLog and lineStartPos then
+        insert(lineLog, { startByte = startByte + lineStartPos - 1, height = lineHeight })
+    end
+
     local contentEndY = (cursorX > leftMargin) and (cursorY + lineHeight) or cursorY
     if contentEndY <= config.marginY then
         contentEndY = config.marginY + lineHeight
@@ -1616,9 +1683,15 @@ function renderPageToBuffer(startByte, targetImage)
     contentEndY = min(CONTENT_H, contentEndY)
     meta.contentEndY = contentEndY
     meta.stitchH = max(lineHeight, contentEndY - config.marginY)
-    meta.endByte = min(bookLength, startByte + max(1, bytePos - 2))
+    local consumed = (bytePos > 1) and (bytePos - 2) or 1
+    meta.endByte = min(bookLength, startByte + consumed)
+    if stopBeforeByte and stopBeforeByte > startByte and meta.endByte < stopBeforeByte - 1 then
+        if bytePos > chunkLen or not find(rawChunk, "%S", bytePos) then
+            meta.endByte = min(bookLength, stopBeforeByte - 1)
+        end
+    end
 
-    if state.guideDots then
+    if doDraw and state.guideDots then
         local dotY = config.marginY + floor(lineHeight * 0.5)
         while dotY < maxH do
             gfx.fillRect(2, dotY, 2, 2)
@@ -1627,14 +1700,102 @@ function renderPageToBuffer(startByte, targetImage)
         end
     end
 
-    gfx.popContext()
+    if doDraw then gfx.popContext() end
     return meta
+end
+
+local function hasVisibleBytes(fromByte, toByte)
+    if not bookFile or fromByte > toByte then return false end
+    local chunk = readSafeChunk(fromByte, toByte - fromByte + 1)
+    return find(chunk, "%S") ~= nil
+end
+
+local function findAnchorBefore(targetByte, lookback)
+    local rawStart = max(1, targetByte - lookback)
+    if rawStart <= 1 then return 1 end
+    local scanLen = min(600, rawStart - 1)
+    local scanStart = rawStart - scanLen
+    local probe = readSafeChunk(scanStart, scanLen)
+    for i = #probe, 1, -1 do
+        local b = byte(probe, i)
+        if b == 10 or b == 13 then
+            return scanStart + i
+        end
+    end
+    return (scanStart <= 1) and 1 or alignToWordBoundary(rawStart)
+end
+
+-- Exact backward reflow solver used when stepping backward before the first cached `pageLUT`
+-- entry (e.g. immediately after a chapter, bookmark, or Fast Skim jump). Collects visual lines
+-- from a paragraph-aligned anchor up to `targetByte`, packs backward by exact pixel height,
+-- and verifies with a 1-page dry-run that zero visible bytes are lost before `targetByte`.
+function findPrevPageStartByte(targetByte)
+    if targetByte <= 1 then return nil end
+    local availH = max(lineHeight, getReflowMaxH() - config.marginY)
+    local lineLog = {}
+    local lookbacks = { 1400, 2800, 5200 }
+
+    for li = 1, #lookbacks do
+        local anchor = findAnchorBefore(targetByte, lookbacks[li])
+        lineLog = {}
+        renderPageToBuffer(anchor, nil, targetByte, lineLog)
+        local totalH = 0
+        for i = 1, #lineLog do
+            totalH = totalH + lineLog[i].height + ((i > 1) and (lineLog[i].topPad or 0) or 0)
+        end
+        if anchor <= 1 or totalH > availH + lineHeight then
+            break
+        end
+    end
+
+    if #lineLog == 0 then
+        return 1
+    end
+
+    local lastContentIdx = #lineLog
+    while lastContentIdx > 1 and lineLog[lastContentIdx].isBlank do
+        lastContentIdx = lastContentIdx - 1
+    end
+
+    local usedH = 0
+    local bestIdx = lastContentIdx
+    for idx = lastContentIdx, 1, -1 do
+        local ln = lineLog[idx]
+        if usedH + ln.height <= availH then
+            if not ln.isBlank then
+                bestIdx = idx
+            end
+            usedH = usedH + ln.height + (ln.topPad or 0)
+        else
+            break
+        end
+    end
+
+    -- Verify 1-page dry run reaches targetByte without dropping trailing visible text
+    for _ = 1, 3 do
+        local candStart = lineLog[bestIdx].startByte
+        local check = renderPageToBuffer(candStart, nil, targetByte)
+        if check.endByte >= targetByte - 1 or not hasVisibleBytes(check.endByte + 1, targetByte - 1) then
+            break
+        end
+        local nextIdx = bestIdx + 1
+        while nextIdx <= lastContentIdx and lineLog[nextIdx].isBlank do
+            nextIdx = nextIdx + 1
+        end
+        if nextIdx <= lastContentIdx then
+            bestIdx = nextIdx
+        else
+            break
+        end
+    end
+
+    return max(1, min(targetByte - 1, lineLog[bestIdx].startByte))
 end
 end
 
 -- Resolves the start address of the page immediately preceding `currPageMeta`:
--- uses exact `pageLUT` history when available, or falls back to a ~650-byte
--- word-aligned estimate after a mid-book chapter/skim jump.
+-- uses exact `pageLUT` history when available, or runs exact dry-run backward reflow
+-- (`findPrevPageStartByte`) after a mid-book chapter, bookmark, or skim jump.
 local function getPrevPageTargetByte()
     if isXTC then
         return max(1, currPageMeta.startByte - 1)
@@ -1643,8 +1804,7 @@ local function getPrevPageTargetByte()
         return pageLUT[currentPageIdx - 1]
     end
     if currPageMeta.startByte > 1 then
-        local rawEst = max(1, currPageMeta.startByte - 650)
-        return (rawEst == 1) and 1 or alignToWordBoundary(rawEst)
+        return findPrevPageStartByte(currPageMeta.startByte)
     end
     return nil
 end
@@ -1656,13 +1816,17 @@ executePendingPreRender = function()
     if not pendingPreRender then return end
     if pendingPreRender == "next" or pendingPreRender == "both" then
         if currPageMeta.endByte < bookLength then
-            nextPageMeta = renderPageToBuffer(currPageMeta.endByte + 1, pageBuffers.next)
+            local nextStart = currPageMeta.endByte + 1
+            local nextStop = (not isXTC and pageLUT[currentPageIdx + 2] and pageLUT[currentPageIdx + 2] > nextStart)
+                and pageLUT[currentPageIdx + 2] or nil
+            nextPageMeta = renderPageToBuffer(nextStart, pageBuffers.next, nextStop)
         end
     end
     if pendingPreRender == "prev" or pendingPreRender == "both" then
         local prevByte = getPrevPageTargetByte()
         if prevByte then
-            prevPageMeta = renderPageToBuffer(prevByte, pageBuffers.prev)
+            local prevStop = (not isXTC) and currPageMeta.startByte or nil
+            prevPageMeta = renderPageToBuffer(prevByte, pageBuffers.prev, prevStop)
         end
     end
     pendingPreRender = nil
@@ -1753,7 +1917,10 @@ local function prevPage(keepScrollRemainder)
     elseif currentPageIdx > 1 then
         currentPageIdx = currentPageIdx - 1
     else
-        pageLUT = { prevPageMeta.startByte, currPageMeta.startByte }
+        if #pageLUT == 0 or pageLUT[1] ~= currPageMeta.startByte then
+            pageLUT = { currPageMeta.startByte }
+        end
+        insert(pageLUT, 1, prevPageMeta.startByte)
         currentPageIdx = 1
     end
 

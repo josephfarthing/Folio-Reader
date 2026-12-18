@@ -812,5 +812,33 @@ test('source/main.lua stays strictly under Playdate Lua 220-local chunk limit wi
       `Bare reference to moved ui helper '${tok.val}' at source/main.lua:${tok.line}`
     );
   }
+
+  // Ensure every pd.file.* call uses a valid Playdate Lua SDK playdate.file member (not C-only APIs like unlink)
+  const validPlaydateFileMembers = new Set([
+    'open',
+    'listFiles',
+    'exists',
+    'isdir',
+    'mkdir',
+    'delete',
+    'getSize',
+    'getType',
+    'modtime',
+    'rename',
+    'load',
+    'run',
+    'kFileRead',
+    'kFileWrite',
+    'kFileAppend',
+    'kSeekSet',
+    'kSeekFromCurrent',
+    'kSeekFromEnd',
+  ]);
+  for (const m of luaSrc.matchAll(/\bpd\.file\.([A-Za-z_][A-Za-z0-9_]*)/g)) {
+    assert.ok(
+      validPlaydateFileMembers.has(m[1]),
+      `Invalid Playdate Lua API 'pd.file.${m[1]}' in source/main.lua`
+    );
+  }
 });
 

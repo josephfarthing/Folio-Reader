@@ -2107,8 +2107,12 @@ local function openBook(book, forceReindex)
             openBookStream(book, cachePath)
             return
         end
+        if bookFile then
+            bookFile:close()
+            bookFile = nil
+        end
         if pd.file.exists(cachePath) then
-            pd.file.unlink(cachePath, 0)
+            pd.file.delete(cachePath)
         end
         if folio_c and folio_c.beginEpubIndex then
             local ok, totalOrErr = folio_c.beginEpubIndex("books/" .. book.path, cachePath)

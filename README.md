@@ -61,4 +61,4 @@ For a deep dive into the Playdate Lua engine (`source/main.lua`), native C EPUB/
 
 ## License
 
-Licensed under the Mozilla Public License 2.0 (`LICENSE`).
+Inspired by PlayBook by Idrees *(originally forked from PlayBook and since rewritten from the ground up)*. Licensed under the Mozilla Public License 2.0 (`LICENSE`).

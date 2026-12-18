@@ -1170,6 +1170,14 @@ a {
   color: var(--muted);
 }
 
+.footer-lineage {
+  margin: 6px 0 0;
+  font-size: 0.74rem;
+  line-height: 1.5;
+  color: var(--muted);
+  opacity: 0.85;
+}
+
 .hidden {
   display: none !important;
 }

@@ -7,3 +7,4 @@ c_src/miniz.c
 c_src/miniz.h
 /build-device
 source/pdex.elf
+/Folio_DEVICE.pdx

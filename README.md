@@ -55,6 +55,10 @@ pip install ebooklib beautifulsoup4 pyphen
 python build_pdb.py "book.epub" "book.pdb"
 ```
 
+## Architecture & Developer Guide
+
+For a deep dive into the Playdate Lua engine (`source/main.lua`), native C EPUB/XTC2 extension (`c_src/epub_bridge.c`), binary container formats, memory/battery budgets, and the `folio_c.*` FFI contract, see [`ARCHITECTURE.md`](./ARCHITECTURE.md).
+
 ## License
 
 Licensed under the Mozilla Public License 2.0 (`LICENSE`).

@@ -1,6 +1,11 @@
+# Folio Playdate Native Extension Build (Simulator + ARM Hardware)
+# ----------------------------------------------------------------
+# Simulator: cmake -B build-sim . && cmake --build build-sim
+# Device:    cmake -B build-device -DFOLIO_DEVICE=ON . && cmake --build build-device
 cmake_minimum_required(VERSION 3.14)
 set(CMAKE_C_STANDARD 11)
 
+# Locate Playdate SDK: prefer $PLAYDATE_SDK_PATH, then ~/.Playdate/config, then ~/Developer/PlaydateSDK.
 set(ENVSDK "$ENV{PLAYDATE_SDK_PATH}")
 if (NOT "${ENVSDK}" STREQUAL "")
     file(TO_CMAKE_PATH "${ENVSDK}" SDK)
@@ -22,7 +27,8 @@ if ("${SDK}" STREQUAL "" OR NOT EXISTS "${SDK}")
     return()
 endif()
 
-# Allow -DFOLIO_DEVICE=ON or recover automatically if $PLAYDATE_SDK_PATH was unset in the shell
+# Support `-DFOLIO_DEVICE=ON` directly, and auto-recover if a user passed
+# `-DCMAKE_TOOLCHAIN_FILE="$PLAYDATE_SDK_PATH/C_API/buildsupport/arm.cmake"` with an unset env var.
 if (FOLIO_DEVICE OR (DEFINED CMAKE_TOOLCHAIN_FILE AND NOT EXISTS "${CMAKE_TOOLCHAIN_FILE}" AND "${CMAKE_TOOLCHAIN_FILE}" MATCHES "arm\\.cmake$"))
     set(CMAKE_TOOLCHAIN_FILE "${SDK}/C_API/buildsupport/arm.cmake" CACHE FILEPATH "Playdate ARM toolchain file" FORCE)
 endif()
@@ -38,12 +44,16 @@ set(PLAYDATE_GAME_DEVICE Folio_DEVICE)
 
 project(${PLAYDATE_GAME_NAME} C ASM)
 
+# Native C sources: Folio's EPUB/XTC bridge + single-file miniz (ZIP/zlib).
 # Note: Place single-file miniz.c & miniz.h (https://github.com/richgel999/miniz) in c_src/
 set(C_SOURCES
     c_src/epub_bridge.c
     c_src/miniz.c
 )
 
+# Device builds link as an ARM Cortex-M7 ELF executable with Playdate's `setup.c`;
+# simulator builds produce a host shared library (.dylib / .so / .dll) loaded by Playdate Simulator.
+# MINIZ_USE_UNALIGNED_LOADS_AND_STORES=0 prevents unaligned access faults on ARM hardware.
 if (TOOLCHAIN STREQUAL "armgcc")
     add_executable(${PLAYDATE_GAME_DEVICE} ${SDK}/C_API/buildsupport/setup.c ${C_SOURCES})
     target_compile_options(${PLAYDATE_GAME_DEVICE} PRIVATE
@@ -67,4 +77,5 @@ else()
     )
 endif()
 
+# Invokes `pdc` to compile `source/` Lua + fonts and bundle them with the C binary into Folio.pdx.
 include(${SDK}/C_API/buildsupport/playdate_game.cmake)

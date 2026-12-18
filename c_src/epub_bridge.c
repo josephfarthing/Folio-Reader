@@ -1,10 +1,35 @@
 /**
  * epub_bridge.c — Folio Native C Extension for Panic Playdate
  * ===========================================================
- * 1. Stepped EPUB -> PDB streaming indexer (miniz, 1 spine chapter per frame)
- *    for low-RAM on-device indexing without watchdog stalls.
- * 2. CrossPoint-style XTC2 (Zlib 400x224 1-bit + 8-byte LUT) and XTC1 raw
- *    1-bit page blitter directly into Playdate LCDBitmap*.
+ * Provides two low-level capabilities that would be too slow or memory-heavy in
+ * pure Lua on the Playdate's STM32F746 (ARM Cortex-M7, 16 MB RAM, small stack):
+ *
+ *   1. Stepped EPUB -> PDB streaming indexer (backed by miniz)
+ *      Extracts 1 spine chapter per Playdate frame so the UI progress bar stays
+ *      responsive and the OS watchdog never trips. Outputs a flat UTF-8 `.pdb`
+ *      file with a JSON chapter-offset header that Lua streams in small chunks.
+ *
+ *   2. XTC2 (Zlib-compressed 1-bit + 8-byte LUT) & XTC1 (raw 1-bit) page blitter
+ *      Reads pre-rendered 400x224 / 400x240 monochrome pages directly into a
+ *      Playdate `LCDBitmap*` with zero per-page Lua allocations.
+ *
+ * Exported Lua FFI (`folio_c.*`, registered in `eventHandler` on `kEventInitLua`):
+ *   - folio_c.beginEpubIndex(epubPath, outPdbPath) -> (ok: bool, totalChapters | errStr)
+ *   - folio_c.stepEpubIndex()                      -> (done: bool, current: int, total: int)
+ *   - folio_c.openXtc(path)                        -> (ok: bool, totalPages?: int, jsonMeta?: string)
+ *   - folio_c.readXtcPage(pageIndex, targetBitmap) -> (ok: bool)
+ *   - folio_c.closeXtc()                           -> ()
+ *
+ * Binary Container Formats:
+ *   XTC2: <JSON header>\n---XTC2---\n<XtcPageEntry[pages]><zlib 1-bit frames...>
+ *   XTC1: <JSON header>\n---XTC---\n<raw 1-bit frames...>
+ *   PDB:  {"chapters":[{"title":"...","index":<1-based byte>},...]}\n---PDB---\n<UTF-8 text>
+ *
+ * Hardware & Safety Invariants:
+ *   - Never call stdlib `malloc`/`free`; always route heap through `pd->system->realloc`.
+ *   - Never allocate `tinfl_decompressor` (~34 KB) on the Playdate thread stack; use
+ *     `mz_zip_reader_extract_iter_new` or heap-backed `mz_inflateInit`.
+ *   - Disable unaligned loads/stores in miniz for Cortex-M7 alignment safety.
  */
 
 #include <string.h>
@@ -20,6 +45,7 @@
 #define SEEK_END 2
 #endif
 
+/* Strip stdio/time/write APIs to keep binary small and Playdate-sandbox safe. */
 #ifndef MINIZ_NO_STDIO
 #define MINIZ_NO_STDIO 1
 #endif
@@ -34,12 +60,18 @@
 #endif
 #include "miniz.h"
 
+/* Safety caps to prevent malformed EPUBs from exhausting Playdate's 16 MB RAM. */
 #define MAX_EXTRACTED_FILE_BYTES (2 * 1024 * 1024)
 #define MAX_SPINE_ITEMS          512
 #define MAX_PATH_LEN             256
 #define MAX_TITLE_LEN            96
 
-/* XTC 1-Bit Geometry: 400px wide = 50 bytes/row; content = 224 rows (11,200B), full = 240 rows (12,000B) */
+/*
+ * XTC 1-Bit Frame Geometry (MSB-first, bit 1 = white, bit 0 = black):
+ *   - Width:  400 px = 50 bytes/row (`XTC_ROW_BYTES`)
+ *   - Height: 224 rows (`XTC_CONTENT_H`, 11,200 B) for books with Folio's 16px HUD,
+ *             or 240 rows (`XTC_SCREEN_H`, 12,000 B) for full-screen XTC pages.
+ */
 #define XTC_ROW_BYTES            50
 #define XTC_CONTENT_H            224
 #define XTC_SCREEN_H             240
@@ -49,8 +81,13 @@
 static PlaydateAPI* pd = NULL;
 
 /* ==========================================================================
- * 1. PLAYDATE HEAP ALLOCATOR WRAPPERS
- * ========================================================================== */
+ * 1. PLAYDATE HEAP ALLOCATOR & MINIZ I/O WRAPPERS
+ * ==========================================================================
+ * Playdate OS requires all dynamic memory in C extensions to go through
+ * `pd->system->realloc` (passing NULL allocates; passing size 0 frees).
+ * The miniz callbacks below wire both ZIP parsing and zlib inflation directly
+ * to Playdate's heap and `SDFile*` file API.
+ */
 static void* pd_malloc(size_t size) {
     if (size == 0) return NULL;
     return pd->system->realloc(NULL, size);
@@ -91,6 +128,8 @@ static void* miniz_realloc_cb(void* opaque, void* address, size_t items, size_t 
     return pd->system->realloc(address, items * size);
 }
 
+/* Random-access read callback used by `mz_zip_reader_init` over a Playdate `SDFile*`.
+ * Offsets are bounded to 31-bit signed int to match `pd->file->seek`'s parameter type. */
 static size_t miniz_pd_read_cb(void* opaque, mz_uint64 file_ofs, void* buf, size_t n) {
     SDFile* file = (SDFile*)opaque;
     if (!file || !buf || n == 0 || file_ofs > 0x7FFFFFFFULL) return 0;
@@ -101,7 +140,14 @@ static size_t miniz_pd_read_cb(void* opaque, mz_uint64 file_ofs, void* buf, size
 
 /* ==========================================================================
  * 2. XTC2 (ZLIB 1-BIT) & XTC1 (RAW 1-BIT) BITMAP BLITTER
- * ========================================================================== */
+ * ==========================================================================
+ * Only one XTC book can be open at a time (`active_xtc`). Its page lookup table
+ * and scratch buffers are allocated once in `openXtc` and reused across every
+ * page turn to eliminate heap churn during fast crank scrolling.
+ */
+
+/* Little-endian 8-byte LUT entry stored contiguously right after `\n---XTC2---\n`.
+ * `offset` is relative to `active_xtc.data_start_offset` (not file byte 0). */
 typedef struct {
     uint32_t offset;
     uint32_t length;
@@ -109,13 +155,13 @@ typedef struct {
 
 typedef struct {
     SDFile*       file;
-    bool          is_compressed;     /* true = XTC2 (zlib), false = XTC1 (raw) */
-    uint32_t      data_start_offset;
+    bool          is_compressed;     /* true = XTC2 (zlib + LUT), false = XTC1 (raw frames) */
+    uint32_t      data_start_offset; /* File byte offset where page 1 payload begins */
     int           total_pages;
-    int           page_height;       /* 224 or 240 */
-    XtcPageEntry* page_lut;
-    uint8_t*      comp_scratch_buf;
-    uint8_t*      page_scratch_buf;
+    int           page_height;       /* 224 (HUD-aware) or 240 (full-screen) */
+    XtcPageEntry* page_lut;          /* XTC2 only: `total_pages` entries */
+    uint8_t*      comp_scratch_buf;  /* XTC2 only: compressed frame read buffer (13 KB) */
+    uint8_t*      page_scratch_buf;  /* Uncompressed 1-bit frame buffer (12 KB max) */
 } XtcStream;
 
 static XtcStream active_xtc = { NULL, false, 0, 0, XTC_CONTENT_H, NULL, NULL, NULL };
@@ -143,6 +189,7 @@ static void cleanup_active_xtc(void) {
     active_xtc.page_height = XTC_CONTENT_H;
 }
 
+/* Bounded string/uint append helpers avoid `snprintf` pull-in and guarantee NUL termination. */
 static size_t buf_append_str(char* dst, size_t pos, size_t max_len, const char* src) {
     if (max_len == 0) return 0;
     if (pos >= max_len) pos = max_len - 1;
@@ -169,6 +216,8 @@ static size_t buf_append_uint(char* dst, size_t pos, size_t max_len, uint32_t va
     return pos;
 }
 
+/* Lightweight positive-integer extractor for flat JSON keys (`"pages":`, `"pageH":`).
+ * Full metadata decoding (chapters, title, etc.) is delegated to Playdate's Lua `json.decode`. */
 static int parse_json_int(const char* buf, const char* limit, const char* key, int fallback) {
     const char* p = strstr(buf, key);
     if (!p || p >= limit) return fallback;
@@ -187,7 +236,11 @@ static int parse_json_int(const char* buf, const char* limit, const char* key, i
 }
 
 /**
+ * Opens an `.xtc` (XTC1 or XTC2) file, validates its header (up to 64 KB), loads
+ * the XTC2 page LUT into RAM, and pre-allocates reusable decode scratch buffers.
+ *
  * Lua signature: local ok, totalPages, jsonMetaStr = folio_c.openXtc(path)
+ * Returns `(false)` on failure, or `(true, totalPages, rawJsonHeaderString)` on success.
  */
 static int l_open_xtc(lua_State* L) {
     (void)L;
@@ -316,8 +369,11 @@ static int l_open_xtc(lua_State* L) {
 }
 
 /**
+ * Decodes 1-based `pageIndex` from `active_xtc` and blits its 1-bit pixel rows
+ * directly into `targetBitmap`'s underlying framebuffer.
+ *
  * Lua signature: local ok = folio_c.readXtcPage(pageIndex, targetBitmap)
- * Accepts 400x224 or 400x240 target LCDBitmap*.
+ * Accepts 400x224 or 400x240 target `LCDBitmap*`.
  */
 static int l_read_xtc_page(lua_State* L) {
     (void)L;
@@ -402,6 +458,9 @@ static int l_read_xtc_page(lua_State* L) {
         decoded_rows = active_xtc.page_height;
     }
 
+    /* Blit row-by-row rather than one flat memcpy because Playdate `LCDBitmap`
+     * `rowbytes` is 32-bit aligned (typically 52 B for a 400px bitmap vs 50 B packed).
+     * Any trailing rows below `copy_rows` are cleared to white (`0xFF` in 1-bit Playdate). */
     int copy_rows = (decoded_rows < height) ? decoded_rows : height;
     for (int y = 0; y < copy_rows; y++) {
         memcpy(data + (y * rowbytes), active_xtc.page_scratch_buf + (y * XTC_ROW_BYTES), XTC_ROW_BYTES);
@@ -414,6 +473,10 @@ static int l_read_xtc_page(lua_State* L) {
     return 1;
 }
 
+/**
+ * Releases the open XTC file handle, page LUT, and scratch buffers.
+ * Lua signature: folio_c.closeXtc()
+ */
 static int l_close_xtc(lua_State* L) {
     (void)L;
     cleanup_active_xtc();
@@ -422,7 +485,9 @@ static int l_close_xtc(lua_State* L) {
 
 /* ==========================================================================
  * 3. PATH, URL & XHTML HELPERS (EPUB INDEXER)
- * ========================================================================== */
+ * ==========================================================================
+ * Locale-free ASCII helpers keep the ARM binary tiny and deterministic.
+ */
 static char ascii_tolower(char c) {
     return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
 }
@@ -458,6 +523,8 @@ static bool str_iends_with(const char* str, const char* suffix) {
     return true;
 }
 
+/* Exact tag-name match inside `<...>`, requiring end-of-tag, whitespace, or `/`
+ * immediately after `name` so e.g. `"p"` does not falsely match `<pre>` or `<param>`. */
 static bool tag_name_is(const char* t, size_t tag_len, const char* name) {
     size_t nlen = strlen(name);
     if (tag_len < nlen) return false;
@@ -474,6 +541,7 @@ static int hex_val(char c) {
     return -1;
 }
 
+/* In-place `%XX` URL decoder (safe because output length is always <= input length). */
 static void url_decode_in_place(char* s) {
     char* r = s;
     char* w = s;
@@ -492,6 +560,8 @@ static void url_decode_in_place(char* s) {
     *w = '\0';
 }
 
+/* Resolves an OPF-relative `rel_path` (which may contain `%20`, `.`, `..`, or a
+ * leading `/`) against `base_dir` into a canonical ZIP archive entry path. */
 static void build_normalized_zip_path(const char* base_dir, const char* rel_path, char* out_path, size_t max_len) {
     char combined[MAX_PATH_LEN];
     if (rel_path[0] == '/') {
@@ -537,7 +607,17 @@ static void build_normalized_zip_path(const char* base_dir, const char* rel_path
 
 /* ==========================================================================
  * 4. STEPPED EPUB -> PDB STREAMING INDEXER
- * ========================================================================== */
+ * ==========================================================================
+ * State machine driven one chapter per frame by Lua (`SCENE_INDEXING`):
+ *   1. `beginEpubIndex`: opens ZIP, parses `META-INF/container.xml` -> `.opf`
+ *      manifest & spine, and opens `<out_pdb_path>.tmp` for plain-text output.
+ *   2. `stepEpubIndex` (repeated): extracts 1 XHTML spine document, strips tags
+ *      in place, records its 1-based byte offset as a chapter entry, and appends
+ *      the text to `.tmp`.
+ *   3. Final `stepEpubIndex` call: writes the finalized JSON chapter header +
+ *      `\n---PDB---\n` sentinel to `out_pdb_path`, streams `.tmp` in 16 KB
+ *      chunks behind it, and unlinks `.tmp`.
+ */
 typedef struct { char href[MAX_PATH_LEN]; } SpineItem;
 typedef struct { char title[MAX_TITLE_LEN]; uint32_t byte_index; } ChapterEntry;
 
@@ -546,7 +626,7 @@ typedef struct {
     SDFile*        temp_txt_file;
     char           out_pdb_path[MAX_PATH_LEN];
     char           temp_txt_path[MAX_PATH_LEN];
-    char           opf_dir[MAX_PATH_LEN];
+    char           opf_dir[MAX_PATH_LEN]; /* Directory prefix of the OPF package (e.g. "OEBPS/") */
     mz_zip_archive zip;
     bool           zip_initialised;
     SpineItem      spine[MAX_SPINE_ITEMS];
@@ -554,7 +634,7 @@ typedef struct {
     int            current_spine_idx;
     ChapterEntry   chapters[MAX_SPINE_ITEMS];
     int            chapter_count;
-    uint32_t       total_bytes_written;
+    uint32_t       total_bytes_written;   /* 1-based offset into PDB text body (matches Lua string indices) */
 } EpubJob;
 
 static EpubJob* active_job = NULL;
@@ -580,6 +660,8 @@ static void cleanup_active_job(void) {
     active_job = NULL;
 }
 
+/* Extracts a single XML attribute value (`attr="val"` or `attr='val'`) within `[tag_start, tag_end)`.
+ * Preceding boundary accepts whitespace or `:` to support namespaced attributes (e.g. `opf:href`). */
 static bool extract_xml_attr(const char* tag_start, const char* tag_end, const char* attr_name, char* out_val, size_t max_len) {
     size_t attr_len = strlen(attr_name);
     const char* p = tag_start;
@@ -610,6 +692,8 @@ static bool extract_xml_attr(const char* tag_start, const char* tag_end, const c
     return false;
 }
 
+/* Extracts a ZIP member into a NUL-terminated heap buffer (caller owns and must `pd_free`).
+ * Tries exact case first, then falls back to case-insensitive lookup for quirky EPUBs. */
 static char* extract_zip_file_str(mz_zip_archive* zip, const char* zip_path, size_t* out_size) {
     int file_idx = mz_zip_reader_locate_file(zip, zip_path, NULL, MZ_ZIP_FLAG_CASE_SENSITIVE);
     if (file_idx < 0) file_idx = mz_zip_reader_locate_file(zip, zip_path, NULL, 0);
@@ -650,6 +734,9 @@ static char* extract_zip_file_str(mz_zip_archive* zip, const char* zip_path, siz
     return safe_str;
 }
 
+/* Two-pass OPF parser: builds a temporary heap table of `<manifest><item id href>`,
+ * then walks `<spine><itemref idref>` in reading order and normalizes each href
+ * relative to `job->opf_dir`. Strips `#fragment` suffixes before ZIP lookup. */
 static bool parse_opf_spine(EpubJob* job, const char* opf_xml) {
     typedef struct { char id[128]; char href[MAX_PATH_LEN]; } ManifestEntry;
     int max_manifest = 1024;
@@ -714,6 +801,9 @@ static bool parse_opf_spine(EpubJob* job, const char* opf_xml) {
     return (job->spine_count > 0);
 }
 
+/* Encodes a Unicode codepoint as UTF-8 into `out` (up to 4 bytes).
+ * Normalizes NBSP (U+00A0) to ASCII space for Lua word-wrapping while preserving
+ * soft hyphens (U+00AD -> 0xC2 0xAD) so Lua's hyphenator can break at them. */
 static int encode_utf8(uint32_t cp, char* out) {
     if (cp == 0x00A0) { out[0] = ' '; return 1; }
     if (cp == 0x00AD) { out[0] = (char)0xC2; out[1] = (char)0xAD; return 2; } /* Preserve soft hyphen */
@@ -740,6 +830,10 @@ static int encode_utf8(uint32_t cp, char* out) {
     return 1;
 }
 
+/* Decodes a decimal (`&#8212;`), hex (`&#x2014;`), or common named HTML entity
+ * starting at `src[0] == '&'`. Returns UTF-8 byte count written (0 if unknown)
+ * and sets `*consumed` to bytes read from `src`. Safe for in-place compaction
+ * because every decoded UTF-8 sequence (<=4 B) is no longer than `&...;` (>=4 B). */
 static int decode_html_entity(const char* src, size_t max_avail, char* out_utf8, size_t* consumed) {
     size_t limit = (max_avail < 12) ? max_avail : 12;
     size_t semi = 1;
@@ -817,6 +911,14 @@ static int decode_html_entity(const char* src, size_t max_avail, char* out_utf8,
     return 0;
 }
 
+/*
+ * Rewrites an extracted XHTML spine document into clean plain UTF-8 text *in place*
+ * so no second chapter-sized buffer is ever allocated (preserves the `w <= r` invariant):
+ *   - Skips optional UTF-8 BOM, HTML comments, and `<head>/<style>/<script>/<title>` blocks.
+ *   - Captures the first `<h1>`–`<h3>` text into `out_title` for the PDB chapter table.
+ *   - Emits `\n\n` at paragraph/heading/list/break boundaries and collapses runs of whitespace.
+ * Returns the compacted byte length.
+ */
 static size_t strip_xhtml_in_place(char* xhtml, size_t len, char* out_title, size_t title_max) {
     size_t r = 0, w = 0, title_len = 0;
     bool in_ignored_block = false, in_heading = false, last_was_space = true;
@@ -916,6 +1018,13 @@ static size_t strip_xhtml_in_place(char* xhtml, size_t len, char* out_title, siz
     return w;
 }
 
+/**
+ * Starts an asynchronous EPUB -> PDB indexing job. Parses `META-INF/container.xml`
+ * (with a central-directory `.opf` fallback), builds the spine list, and opens the
+ * temporary plain-text staging file.
+ *
+ * Lua signature: local ok, totalChaptersOrErr = folio_c.beginEpubIndex(epubPath, outPdbPath)
+ */
 static int l_begin_epub_index(lua_State* L) {
     (void)L;
     cleanup_active_job();
@@ -1062,6 +1171,13 @@ static int l_begin_epub_index(lua_State* L) {
     return 2;
 }
 
+/**
+ * Advances the active EPUB indexing job by one spine chapter per call. Once all
+ * spine items are written to `<out>.tmp`, the final call writes the JSON chapter
+ * header + `\n---PDB---\n` + streamed `.tmp` body into `out_pdb_path` and cleans up.
+ *
+ * Lua signature: local done, currentChapter, totalChapters = folio_c.stepEpubIndex()
+ */
 static int l_step_epub_index(lua_State* L) {
     (void)L;
     if (!active_job) {
@@ -1164,7 +1280,13 @@ static int l_step_epub_index(lua_State* L) {
 
 /* ==========================================================================
  * 5. PLAYDATE C ENTRY POINT
- * ========================================================================== */
+ * ==========================================================================
+ * Playdate loads this shared library / device ELF and invokes `eventHandler`
+ * across the app lifecycle:
+ *   - `kEventInit`      : cache `PlaydateAPI*` pointer.
+ *   - `kEventInitLua`   : register `folio_c.*` functions into the Lua VM.
+ *   - `kEventTerminate` : close any open XTC stream or partial EPUB job.
+ */
 #ifdef _WINDLL
 __declspec(dllexport)
 #endif

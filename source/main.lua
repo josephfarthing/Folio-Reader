@@ -1,12 +1,34 @@
 --[[
   Folio — Minimalist, Low-Battery E-Book Reader for Panic Playdate
   ================================================================
-  Pure editorial minimalism tuned for Playdate's 2.7" (173 PPI) 1-bit Sharp LCD:
-  - Hardware-calibrated 20px UI fonts, optional 21px Large HUD, and 5 reading families (24px–46px)
-  - 4-row Library with inline reading progress bars and gliding shelf tabs
-  - Battery-safe 50Hz micro-animations (135–155ms ease-out) that settle straight to 0-SPI idle
-  - 3-buffer LCDBitmap cache (prev / curr / next) for O(1) flips & gapless crank scrolling
-  - Dual-format engine: Reflowable .pdb / .txt, on-device C .epub indexing, and Zlib .xtc2
+  Pure editorial minimalism tuned for Playdate's 2.7" (173 PPI) 1-bit Sharp LCD
+  (400x240 px, STM32F746 ARM Cortex-M7, 16 MB RAM).
+
+  Architecture Overview (Section Index):
+    1. Hardware, Power & Geometry Constants  — display, refresh tiers, crank deadzones
+    2. Typography & Display Presets          — 4 resident UI fonts + 30 lazy-loaded book fonts
+    3. Persistent State & Runtime Variables  — `folio_state` schema, 3-buffer bitmap cache
+   3B. Micro-Animation Engine                — self-expiring 50Hz ease-out tweens (0 idle SPI)
+    4. Typography, HUD & Persistence         — layout signature, pace EMA, debounced saves
+    5. Battery Governor & Crank Filtering    — 50Hz -> 30Hz -> 10Hz -> 4Hz state machine
+    6. Editorial UI Primitives               — cards, scrollbars, keyboard overlay, UTF-8 clean
+    7. Bookmarks, Hyphenator & Reflow Engine — 3-stage hyphenation + editorial page renderer
+    8. O(1) Page Turns & Buffer Rotation     — pointer swap (`prev`/`curr`/`next`) + pre-render
+    9. Streaming PDB Parser & Library        — chapter-only JSON scanner, EPUB/XTC open paths
+   10. Scene & Modal Renderers               — Library, Reader (gapless stitching), Modals
+   11. Main Loop & Input Callbacks           — hold-vs-tap disambiguation, Fast Skim, Crank
+   12. Pause Sleep Card, System Menu & Boot  — left-half 200px pause card, auto-resume
+
+  Key Design Invariants:
+    - Dual-Mode Addressing: In reflowable books (`.pdb`/`.txt`/cached `.epub`), `startByte`,
+      `endByte`, `bookLength`, `chapters[i].index`, and bookmark `.byte` are 1-based UTF-8
+      byte offsets past `textStartOffset`. In `.xtc` books (`isXTC == true`), those same
+      fields hold 1-based page numbers so navigation, bookmarks, and HUD code stay unified.
+    - Zero Idle SPI Writes: The Sharp Memory LCD retains its image statically without CPU
+      refresh. `pd.update()` only draws when `isDirty == true`, stepping refresh down to 4Hz.
+    - Optional C Extension (`folio_c`): Built from `c_src/epub_bridge.c` for stepped EPUB
+      indexing and fast XTC2 zlib blitting. Pure-Lua fallback supports `.txt`, `.pdb`, and
+      uncompressed `.xtc` (XTC1) even without the C binary.
 --]]
 
 import "CoreLibs/graphics"
@@ -68,7 +90,10 @@ local MODAL_ALERT <const>    = 4
 local MODAL_TUTORIAL <const> = 5
 local TUTORIAL_STEP_COUNT <const> = 6
 
--- Precomputed black-pixel runs for pure-Lua uncompressed XTC1 fallback
+-- Precomputed black-pixel horizontal runs for pure-Lua uncompressed XTC1 fallback.
+-- Each byte value (0..254; 255 = all white, skipped via Lua pattern) maps to flat
+-- `{ startBit, runLength, ... }` pairs in MSB-first order so `renderXtcPagePureLua`
+-- draws spans with `fillRect` instead of per-pixel loops.
 local BYTE_BLACK_RUNS <const> = {}
 for b = 0, 254 do
     local runs = {}
@@ -147,6 +172,8 @@ local FONT_SIZES <const> = {
 local DEFAULT_FONT_FAMILY_IDX <const> = 1 -- Literata Bold (slightly bolder editorial serif)
 local DEFAULT_FONT_SIZE_IDX <const>   = 3 -- Large (33px)
 
+-- Lazy-loads a single active reading font (1 of 30 `.fnt` files) on demand so only
+-- the 4 compact UI/HUD fonts plus the active reading size stay resident in RAM.
 local loadedReaderFontPath = nil
 local readerFont = uiRegularFont
 
@@ -201,6 +228,9 @@ local FOLDER_VISIBLE_ROWS <const> = 5
 ----------------------------------------------------------------------
 -- 3. PERSISTENT STATE & RUNTIME VARIABLES
 ----------------------------------------------------------------------
+-- Persisted to `Data/<bundle>/folio_state.json` via `pd.datastore` (debounced on writes).
+-- Migration flags (`fontScaleV3`, `footerV2`) let older save files upgrade cleanly in `loadState()`.
+-- `books[title]` stores `{ byte, pct, bookmarks = { { byte, pct, snippet } }, lutKey, lut }`.
 local state = {
     fontScaleV3 = true,
     footerV2 = true,
@@ -230,7 +260,7 @@ local isDirty = true
 local currentRefreshHz = ACTIVE_REFRESH_HZ
 local lastInputTime = 0
 local stateDirty = false
-local pendingPreRender = nil
+local pendingPreRender = nil -- Deferred off-screen render job: nil | "next" | "prev" | "both"
 
 local keyboardPrompt = { active = false, title = "", hint = "" }
 
@@ -244,21 +274,27 @@ local selectedBookIdx = 1
 local libScrollTop = 1
 local currentTabIdx = 0
 
+-- Active book stream state (`bookLength` = text bytes for reflowable, total pages for XTC).
 local currentBook = nil
 local bookFile = nil
 local isXTC = false
 local usingCBlitter = false
 local bookLength = 0
-local textStartOffset = 0
-local chapters = {}
+local textStartOffset = 0 -- Byte offset where text (PDB) or frame 1 (XTC1) begins in `bookFile`
+local chapters = {}       -- Ordered `{ title, index }` array (1-based byte offset or page number)
 
--- 3-Buffer 1-Bit Page Cache (3 * 11.2KB = ~33.6KB RAM)
+-- 3-Buffer 1-Bit Page Cache (3 * 11.2KB = ~33.6KB RAM).
+-- Turning a page rotates these 3 references in O(1) without allocating new `LCDBitmap`s.
 local pageBuffers = {
     prev = gfx.image.new(SCREEN_W, CONTENT_H, gfx.kColorWhite),
     curr = gfx.image.new(SCREEN_W, CONTENT_H, gfx.kColorWhite),
     next = gfx.image.new(SCREEN_W, CONTENT_H, gfx.kColorWhite)
 }
 
+-- `pageLUT` records visited reflowable page start bytes so stepping backward lands on exact
+-- prior page cuts (invalidated whenever `getLayoutSignature()` changes).
+-- `contentEndY` / `stitchH` measure the actual drawn bottom of each page so smooth crank
+-- scrolling stitches consecutive pages with no awkward whitespace gap at the page break.
 local scrollY = 0
 local pageLUT = { 1 }
 local currentPageIdx = 1
@@ -300,6 +336,11 @@ local indexProgress = { curr = 0, total = 1 }
 ----------------------------------------------------------------------
 -- 3B. SELF-EXPIRING 50Hz MICRO-ANIMATION ENGINE (ZERO IDLE SPI)
 ----------------------------------------------------------------------
+-- All UI transitions (selection pills, shelf tab underline, modal slide-in,
+-- bookmark ribbon) run as short (130–155ms) cubic ease-out tweens. While any
+-- tween is active, `updatePowerGovernor()` holds 50Hz; once the last tween
+-- finishes, `animWasRunning` forces one settled draw at exact target coords
+-- before letting the display drop to zero-SPI idle.
 local function makeTween(initial)
     return { from = initial, to = initial, val = initial, startMs = 0, dur = 1, active = false }
 end
@@ -384,6 +425,8 @@ local function getReflowMaxH()
     return SCREEN_H - getFooterHeight() - 4
 end
 
+-- Cache key for persisted `pageLUT`: any setting that changes how many bytes fit on
+-- a reflowable page invalidates the saved page-start table on next book load.
 local function getLayoutSignature()
     return format("%d_%d_%d_%d_%s_%s",
         state.fontFamilyIdx, state.fontSizeIdx, state.marginIdx, state.spacingIdx,
@@ -445,6 +488,7 @@ local function formatTimeRemaining()
     return format("%dm left", minsLeft)
 end
 
+-- Computes ETA to the next chapter boundary; falls back to book-remaining time on the final chapter.
 local function formatChapterTimeRemaining()
     if bookLength <= 0 then return "" end
     local currPos = currPageMeta.startByte or 1
@@ -473,6 +517,8 @@ local function formatChapterTimeRemaining()
     return format("%dm in ch.", minsLeft)
 end
 
+-- Writes full `state` to flash. Called on pause/sleep/terminate, explicit actions
+-- (bookmarks/folders), or by `updatePowerGovernor()` after `SAVE_DEBOUNCE_MS` idle.
 local function flushStateToDisk()
     if currentBook and state.books[currentBook.title] and currPageMeta.startByte then
         local bEntry = state.books[currentBook.title]
@@ -558,6 +604,9 @@ local function resetCrankAccum()
     lastCrankEventMs = 0
 end
 
+-- Converts noisy Hall-effect crank deltas into discrete +/-1 detent ticks (45 deg/step).
+-- Shared by Library, Modals, and Reader `Page Flip` mode. Filters resting micro-jitter,
+-- decays partial rotation after 350ms, and cancels partial buildup on direction reversal.
 local function consumeMenuCrankTicks(change)
     if pd.isCrankDocked() or abs(change) < CRANK_MENU_DEADZONE then
         return 0
@@ -610,6 +659,11 @@ local function closeModal()
     wakeDisplay()
 end
 
+-- Multi-stage battery governor executed at the start of every `pd.update()` tick:
+--   - Active animation / indexing / hold gesture / pre-render -> 50Hz
+--   - Library or open modal (>2s idle)                        -> 30Hz (zero-lag menus)
+--   - Static Reader (>2s idle -> >8s idle)                    -> 10Hz -> 4Hz (0 SPI writes)
+-- Also flushes debounced `folio_state` writes once the user pauses for >3s.
 local function updatePowerGovernor()
     local now = pd.getCurrentTimeMilliseconds()
     local kbOpen = pd.keyboard.isVisible()
@@ -922,6 +976,11 @@ local function getSyllableBreaks(core)
     return pts
 end
 
+-- Three-stage hyphenation pipeline (returns `leftHalf, rightHalf` or `nil, nil`):
+--   1. Pre-baked UTF-8 soft hyphens (`U+00AD` = `\194\173`) — language-agnostic.
+--   2. Existing ASCII hyphens or em-dashes (`U+2014` = `\226\128\148`) in compounds.
+--   3. English multi-point syllable heuristic (`getSyllableBreaks`) for plain `.txt`/`.epub`.
+-- Always picks the rightmost split whose `leftHalf` fits within `maxPixelWidth`.
 local function tryHyphenateWord(rawWord, maxPixelWidth)
     if not state.hyphenate then return nil, nil end
 
@@ -1066,6 +1125,8 @@ local function isHeadingText(trimmed)
     return sub(trimmed, 1, 1) == "*" and sub(trimmed, -1) == "*"
 end
 
+-- Looks backward up to 8 bytes before `startByte` to determine whether the current
+-- page begins a new paragraph (needed so mid-paragraph continuations do not re-indent).
 local function isStartOfParagraph(startByte)
     if not bookFile or startByte <= 1 then return true end
     local lookback = min(8, startByte - 1)
@@ -1084,6 +1145,9 @@ local function isStartOfParagraph(startByte)
     return (startByte - 1) <= lookback
 end
 
+-- Looks backward up to 160 bytes for the last non-empty line preceding `startByte`.
+-- Ensures that when a `*Chapter Heading*` or scene break lands at the very bottom of
+-- page N, the opening paragraph at the top of page N+1 still renders flush-left.
 local function isStartAfterHeadingOrBreak(startByte)
     if not bookFile or startByte <= 1 then return false end
     local lookback = min(160, startByte - 1)
@@ -1142,6 +1206,12 @@ local function wrapCenteredHeadingLines(text, maxW)
     return lines
 end
 
+-- Renders one page starting at `startByte` (1-based byte offset for reflowable, or
+-- 1-based page number for XTC) into `targetImage` (400x224 `LCDBitmap`).
+-- Returns page metadata `{ startByte, endByte, snippet, contentEndY, stitchH }`:
+--   - `contentEndY`: Y pixel below the last drawn line (plus paragraph break if on cut).
+--   - `stitchH`: `contentEndY - marginY`, used by `drawReader()` to stitch consecutive
+--     pages seamlessly during smooth crank scrolling with no double-margin gap.
 local function renderPageToBuffer(startByte, targetImage)
     if isXTC then
         local pageNum = max(1, min(bookLength, floor(startByte)))
@@ -1354,6 +1424,9 @@ local function renderPageToBuffer(startByte, targetImage)
     return meta
 end
 
+-- Resolves the start address of the page immediately preceding `currPageMeta`:
+-- uses exact `pageLUT` history when available, or falls back to a ~650-byte
+-- word-aligned estimate after a mid-book chapter/skim jump.
 local function getPrevPageTargetByte()
     if isXTC then
         return max(1, currPageMeta.startByte - 1)
@@ -1368,6 +1441,9 @@ local function getPrevPageTargetByte()
     return nil
 end
 
+-- Executes deferred off-screen rendering for `pageBuffers.next` and/or `pageBuffers.prev`.
+-- Normally runs on an idle `pd.update()` frame *after* the visible page has already drawn,
+-- keeping page-turn latency near-zero; called synchronously if the user scrolls/flips faster.
 executePendingPreRender = function()
     if not pendingPreRender then return end
     if pendingPreRender == "next" or pendingPreRender == "both" then
@@ -1384,6 +1460,7 @@ executePendingPreRender = function()
     pendingPreRender = nil
 end
 
+-- Cold-renders `curr` at `targetStartByte` and queues `prev`/`next` for background pre-render.
 rebuildPageCache = function(targetStartByte)
     targetStartByte = max(1, min(bookLength, floor(targetStartByte)))
     if isXTC then
@@ -1401,6 +1478,9 @@ end
 ----------------------------------------------------------------------
 -- 8. O(1) BITMAP PAGE TURNS & GAPLESS 224px CRANK SCROLLING
 ----------------------------------------------------------------------
+-- Rotates the 3 bitmap buffers forward (`prev <- curr <- next <- oldPrev`) in O(1).
+-- When `keepScrollRemainder` is true (smooth crank scrolling across a page seam),
+-- shifts `scrollY` by `stepH` (`stitchH`) so the transition is pixel-continuous.
 local function nextPage(keepScrollRemainder)
     if currPageMeta.endByte >= bookLength then
         scrollY = 0
@@ -1513,6 +1593,11 @@ end
 ----------------------------------------------------------------------
 -- 9. MEMORY-SAFE PDB HEADER PARSER & LIBRARY MANAGEMENT
 ----------------------------------------------------------------------
+-- Streams a `.pdb` header in 64 KB chunks (up to 8 MB) to find `\n---PDB---\n`
+-- while extracting *only* the `"chapters":[...]` JSON array via a bracket-depth
+-- + string-escape scanner. Keeping large optional metadata (e.g. glossaries) out
+-- of `json.decode` prevents OOM spikes on Playdate's 16 MB heap.
+-- Uses a 16-byte `prevTail` overlap so the separator is found even if split across chunks.
 local function parsePdbChaptersOnly(file)
     local extractedChapters = {}
     local sepPos = nil
@@ -1664,6 +1749,10 @@ scanBooks = function()
     refreshVisibleBooks()
 end
 
+-- Opens a `.pdb`, `.txt`, or `.xtc` stream, closing any prior handle and forcing GC.
+-- For `.xtc`, prefers the C extension (`folio_c.openXtc` -> XTC2/XTC1) and falls back
+-- to pure-Lua XTC1 if `folio_c` is absent. Restores `pageLUT` only if `lutKey` matches
+-- the active typography layout signature.
 local function openBookStream(book, filePath)
     if bookFile then
         bookFile:close()
@@ -1765,6 +1854,9 @@ local function openBookStream(book, filePath)
     rebuildPageCache(savedByte)
 end
 
+-- Entry point when selecting a book in the Library. Raw `.epub` files are indexed once
+-- on-device via `folio_c.beginEpubIndex` into `cache/<safeName>.pdb` (1 chapter/frame in
+-- `SCENE_INDEXING`), and reopened directly from cache on subsequent visits.
 local function openBook(book)
     wakeDisplay()
     if lower(sub(book.path, -5)) == ".epub" then
@@ -2197,6 +2289,9 @@ local function drawFolderModal(now)
     setUiFont()
 end
 
+-- Stores an in-memory jump-back anchor before any Chapter, Bookmark, or Fast Skim jump.
+-- Surfaced as the top row of both `MODAL_NAV` tabs (and swapped on return) so accidental
+-- jumps are 1-tap reversible; cleared automatically when opening another book.
 local function recordJumpOrigin(targetByte)
     if not currentBook or not currPageMeta.startByte then return end
     if targetByte == currPageMeta.startByte then return end
@@ -2489,6 +2584,13 @@ local function drawDynamicFooterHud()
     setUiFont()
 end
 
+-- Renders the active reading view:
+--   - `scrollY == 0`: fast 1-blit static frame (`pageBuffers.curr` + ribbon + HUD).
+--   - `scrollY < 0` (scrolling forward): clips `curr` above `seamY = currEndY + scrollY`
+--     and draws `next` immediately underneath at `currStitchH + scrollY`, hiding the unused
+--     bottom margin so lines flow continuously across the page break.
+--   - `scrollY > 0` (scrolling backward): clips `prev` above `seamY = clipMarginY + scrollY`
+--     and draws `curr` below it.
 local function drawReader(now)
     if scrollY == 0 then
         pageBuffers.curr:draw(0, 0)
@@ -2668,6 +2770,12 @@ end
 ----------------------------------------------------------------------
 -- 11. MAIN UPDATE LOOP & HARDWARE INPUT CALLBACKS
 ----------------------------------------------------------------------
+-- Per-frame order:
+--   1. Power governor (sets refresh rate + flushes debounced saves).
+--   2. Hold-gesture timers (Hold [B] >= 500ms = bookmark; Hold [A] >= 600ms = folder modal).
+--   3. Stepped EPUB indexing (1 chapter per frame in `SCENE_INDEXING`).
+--   4. Dirty-gated scene draw (`isDirty == true` only — zero SPI traffic when static).
+--   5. Deferred off-screen pre-render of neighbor page buffers on the next non-dirty frame.
 function pd.update()
     updatePowerGovernor()
     local now = pd.getCurrentTimeMilliseconds()
@@ -2961,6 +3069,12 @@ function pd.crankUndocked()
     resetCrankAccum()
 end
 
+-- Crank dispatcher:
+--   - Library / Modals / Tutorial  : 45-degree filtered detents (`consumeMenuCrankTicks`).
+--   - Reader + Hold [Left]         : Fast Skim scrubber (commits aligned jump on [Left] release).
+--   - Reader (`crankMode == 2`)    : Page Flip mode (45-degree detent per discrete page turn).
+--   - Reader (`crankMode == 1`)    : Smooth gapless scroll (`stepGuard` caps buffer rotations
+--                                    at 4 per crank callback during very fast spins).
 function pd.cranked(change, _)
     if pd.keyboard.isVisible() or pd.isCrankDocked() then
         resetCrankAccum()
@@ -3060,6 +3174,9 @@ end
 ----------------------------------------------------------------------
 -- 12. PAUSE SLEEP CARD, SYSTEM MENU & BOOTSTRAP
 ----------------------------------------------------------------------
+-- Playdate's system menu occupies the right half (x = 200..399) while showing a custom
+-- `menuImage` behind it. When reading, render a dither-backed editorial summary card in
+-- the left 200px column (title, progress/ETA, current chapter, battery, and idle tier).
 function pd.gameWillPause()
     clearHoldStates()
     flushStateToDisk()

@@ -5,10 +5,12 @@ import path from 'node:path';
 import { inflate } from 'pako';
 import {
   CONTENT_HEIGHT,
+  CRANK_MODE_OPTIONS,
   DEFAULT_FONT_FAMILY_ID,
   DEFAULT_FONT_SIZE_ID,
   FONT_FAMILIES,
   FONT_SIZES,
+  FOOTER_MODE_OPTIONS,
   getFooterHeightPx,
   getReflowContentHeight,
   HUD_LARGE_HEIGHT,
@@ -18,12 +20,15 @@ import {
 } from '../types';
 import {
   findCurrentChapter,
+  formatChapterRemainingTime,
   formatRemainingTime,
   parseBookContent,
   updateReadingPaceEma,
 } from './pdbParser';
 import {
   findSuffixHyphenBreak,
+  isHeadingParagraph,
+  isSceneBreakParagraph,
   layoutBackwardLines,
   layoutForwardLines,
   wrapParagraph,
@@ -253,7 +258,12 @@ test('XTC2 1-bit packer, Zlib container, and 4Hz power profile match c_src/epub_
 test('5 reading font families x 6 sizes (24-46px) match Playdate .fnt assets and Large HUD viewport math', () => {
   assert.equal(FONT_FAMILIES.length, 5);
   assert.equal(FONT_SIZES.length, 6);
-  assert.equal(SETTINGS_ROW_COUNT, 9);
+  assert.equal(SETTINGS_ROW_COUNT, 10);
+  assert.ok(FOOTER_MODE_OPTIONS.some((o) => o.id === 'ch-time'));
+  assert.deepEqual(
+    CRANK_MODE_OPTIONS.map((o) => o.id),
+    ['smooth', 'page']
+  );
 
   const defaultFont = resolveReaderFont(DEFAULT_FONT_FAMILY_ID, DEFAULT_FONT_SIZE_ID);
   assert.equal(defaultFont.familyId, 'literata-bold');
@@ -395,4 +405,78 @@ test('all 34 Playdate .fnt files include 272 multilingual glyphs, tracking=0, va
   assert.equal(findSuffixHyphenBreak('enterprise', 56, fixedMeasure), 5);    // enter-prise
   assert.equal(findSuffixHyphenBreak('philosophers', 64, fixedMeasure), 7);  // philoso-phers
   assert.equal(findSuffixHyphenBreak('expedition', 48, fixedMeasure), 4);    // expe-dition
+});
+
+test('editorial headings, scene breaks, flush-left opening paragraphs, and chapter time HUD work consistently', () => {
+  assert.equal(isHeadingParagraph('*Chapter One*'), true);
+  assert.equal(isHeadingParagraph('* * *'), false);
+  assert.equal(isSceneBreakParagraph('* * *'), true);
+  assert.equal(isSceneBreakParagraph('***'), true);
+  assert.equal(isSceneBreakParagraph('---'), true);
+  assert.equal(isSceneBreakParagraph('• • •'), true);
+  assert.equal(isSceneBreakParagraph('Normal prose.'), false);
+
+  const sampleBook = [
+    '*WELCOME TO FOLIO*',
+    '',
+    'First paragraph right after the chapter heading starts flush left.',
+    'Second paragraph restores standard book indentation.',
+    '* * *',
+    'Opening paragraph after a scene break is also flush left.',
+    'Following paragraph is indented again.',
+  ].join('\n');
+
+  const cfg = {
+    maxWidth: 320,
+    lineHeight: 28,
+    paraIndent: 14,
+    hyphenationEnabled: true,
+    measureText: fixedMeasure,
+  };
+
+  const lines = layoutForwardLines(sampleBook, 0, 20, cfg);
+
+  // Heading line is centered with hairline divider and no paragraph indent
+  const headingLine = lines.find((l) => l.text === 'WELCOME TO FOLIO');
+  assert.ok(headingLine);
+  assert.equal(headingLine.isHeading, true);
+  assert.equal(headingLine.hasHeadingRule, true);
+  assert.equal(headingLine.isParagraphStart, false);
+
+  // Opening paragraph immediately after heading is flush-left (no indent)
+  const firstParaLine = lines.find((l) => l.text.startsWith('First paragraph'));
+  assert.ok(firstParaLine);
+  assert.equal(firstParaLine.isParagraphStart, false);
+
+  // Subsequent prose paragraph keeps standard indent
+  const secondParaLine = lines.find((l) => l.text.startsWith('Second paragraph'));
+  assert.ok(secondParaLine);
+  assert.equal(secondParaLine.isParagraphStart, true);
+
+  // Scene break renders as dedicated ornament line
+  const sceneBreakLine = lines.find((l) => l.isSceneBreak);
+  assert.ok(sceneBreakLine);
+  assert.equal(sceneBreakLine.text, '');
+
+  // Paragraph immediately after scene break is flush-left; next paragraph indents
+  const afterBreakLine = lines.find((l) => l.text.startsWith('Opening paragraph'));
+  assert.ok(afterBreakLine);
+  assert.equal(afterBreakLine.isParagraphStart, false);
+
+  const afterAfterBreakLine = lines.find((l) => l.text.startsWith('Following paragraph'));
+  assert.ok(afterAfterBreakLine);
+  assert.equal(afterAfterBreakLine.isParagraphStart, true);
+
+  // Time left in chapter HUD calculations + fallback
+  const chapters = [
+    { title: 'Ch 1', index: 0, rawByteIndex: 1 },
+    { title: 'Ch 2', index: 6750, rawByteIndex: 6751 },
+    { title: 'Ch 3', index: 135000, rawByteIndex: 135001 },
+  ];
+  assert.equal(formatChapterRemainingTime(chapters, 0, 200000, 1350), '5m in ch.');
+  assert.equal(formatChapterRemainingTime(chapters, 6750, 200000, 1350), '1h 35m in ch.');
+  // Final chapter falls back gracefully to book time remaining
+  assert.equal(formatChapterRemainingTime(chapters, 135000, 148500, 1350), '10m left');
+  // Chapterless .txt falls back gracefully to book time remaining
+  assert.equal(formatChapterRemainingTime([], 0, 13500, 1350), '10m left');
 });

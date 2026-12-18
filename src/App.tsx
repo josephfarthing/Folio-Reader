@@ -12,6 +12,7 @@ import {
   SPACING_PRESET_MAP,
   type BookEntry,
   type FolioSettings,
+  type JumpOrigin,
   type LayoutLine,
   type MarginPreset,
   type ParsedBook,
@@ -21,6 +22,7 @@ import {
 } from './types';
 import {
   findCurrentChapter,
+  formatChapterRemainingTime,
   formatRemainingTime,
   parseBookContent,
   updateReadingPaceEma,
@@ -79,6 +81,7 @@ export function App() {
   const [charIndex, setCharIndex] = useState<number>(0);
   const [scrollYOffset, setScrollYOffset] = useState<number>(0);
   const [crankAngle, setCrankAngle] = useState<number>(0);
+  const [lastJumpOrigin, setLastJumpOrigin] = useState<JumpOrigin | null>(null);
 
   // Fast Skim state (Hold Left + Crank)
   const [isSkimming, setIsSkimming] = useState(false);
@@ -157,6 +160,7 @@ export function App() {
       hudLarge: persisted.hudLarge,
       hyphenationEnabled: persisted.hyphenationEnabled,
       guideDots: persisted.guideDots,
+      crankMode: persisted.crankMode,
       charsPerMin: persisted.charsPerMin,
       pagesPerMin: persisted.pagesPerMin,
       renderMode: persisted.renderMode,
@@ -299,6 +303,16 @@ export function App() {
     return formatRemainingTime(progress, parsedBook.totalChars, persisted.charsPerMin);
   }, [parsedBook, progress, persisted.charsPerMin]);
 
+  const chapterTimeLabel = useMemo(() => {
+    if (!parsedBook) return '';
+    return formatChapterRemainingTime(
+      parsedBook.chapters,
+      pageStartChar,
+      parsedBook.totalChars,
+      persisted.charsPerMin
+    );
+  }, [parsedBook, pageStartChar, persisted.charsPerMin]);
+
   const activeBookmarks = useMemo(
     () => (activeBook ? persisted.books[activeBook.name]?.bookmarks ?? [] : []),
     [activeBook, persisted.books]
@@ -337,6 +351,7 @@ export function App() {
       setActiveModal('none');
       setIsLoadingBook(true);
       setScrollYOffset(0);
+      setLastJumpOrigin(null);
 
       try {
         let rawText = book.customContent;
@@ -430,12 +445,20 @@ export function App() {
     (targetIdx: number) => {
       if (!parsedBook || !activeBook) return;
       const clamped = Math.max(0, Math.min(Math.max(0, parsedBook.totalChars - 1), targetIdx));
+      if (clamped !== charIndex) {
+        const originPct = Math.min(100, Math.max(0, Math.floor(progress * 100)));
+        setLastJumpOrigin({
+          charIndex,
+          progress,
+          label: `← Back to previous spot (${originPct}%)`,
+        });
+      }
       pageEnteredAtRef.current = Date.now();
       setScrollYOffset(0);
       setCharIndex(clamped);
       saveProgressForBook(activeBook.name, clamped, parsedBook.totalChars);
     },
-    [parsedBook, activeBook, saveProgressForBook]
+    [parsedBook, activeBook, charIndex, progress, saveProgressForBook]
   );
 
   // Toggle bookmark on current page with snippet capture
@@ -557,6 +580,8 @@ export function App() {
       } else if (rowIdx === 7) {
         updateSettings({ guideDots: !persisted.guideDots });
       } else if (rowIdx === 8) {
+        updateSettings({ crankMode: persisted.crankMode === 'smooth' ? 'page' : 'smooth' });
+      } else if (rowIdx === 9) {
         updateSettings({ darkMode: !persisted.darkMode });
       }
     },
@@ -612,8 +637,9 @@ export function App() {
         if (Math.abs(crankAccumRef.current) >= 42) {
           const dir = crankAccumRef.current > 0 ? 1 : -1;
           crankAccumRef.current = 0;
-          const activeLen =
+          const baseLen =
             navTab === 'bookmarks' ? activeBookmarks.length : parsedBook?.chapters.length ?? 0;
+          const activeLen = baseLen + (lastJumpOrigin ? 1 : 0);
           setModalSelectedIdx((idx) =>
             Math.max(0, Math.min(Math.max(0, activeLen - 1), idx + dir))
           );
@@ -645,7 +671,28 @@ export function App() {
           return;
         }
 
-        // Gapless crank scroll across viewport
+        // Optional Page Flip mode: crisp 45-degree detent per full page turn
+        if (persisted.crankMode === 'page') {
+          if (
+            (crankAccumRef.current > 0 && deltaDeg < 0) ||
+            (crankAccumRef.current < 0 && deltaDeg > 0)
+          ) {
+            crankAccumRef.current = 0;
+          }
+          crankAccumRef.current += deltaDeg;
+          if (Math.abs(crankAccumRef.current) >= 45) {
+            const dir = crankAccumRef.current > 0 ? 1 : -1;
+            crankAccumRef.current = 0;
+            if (dir > 0) {
+              goToNextPage();
+            } else {
+              goToPrevPage();
+            }
+          }
+          return;
+        }
+
+        // Default Smooth mode: gapless crank scroll across viewport
         setScrollYOffset((prev) => {
           const next = prev + deltaDeg * 0.85;
           if (next >= effectiveLineHeight * 2) {
@@ -664,7 +711,9 @@ export function App() {
       activeModal,
       navTab,
       activeBookmarks.length,
+      lastJumpOrigin,
       persisted.folders.length,
+      persisted.crankMode,
       scene,
       visibleBooks.length,
       parsedBook,
@@ -710,8 +759,9 @@ export function App() {
       return;
     }
     if (activeModal === 'nav') {
-      const activeLen =
+      const baseLen =
         navTab === 'bookmarks' ? activeBookmarks.length : parsedBook?.chapters.length ?? 0;
+      const activeLen = baseLen + (lastJumpOrigin ? 1 : 0);
       setModalSelectedIdx((i) => Math.min(Math.max(0, activeLen - 1), i + 1));
       return;
     }
@@ -721,7 +771,7 @@ export function App() {
     } else {
       goToNextPage();
     }
-  }, [activeModal, navTab, persisted.folders.length, activeBookmarks.length, parsedBook?.chapters.length, scene, visibleBooks.length, goToNextPage]);
+  }, [activeModal, navTab, persisted.folders.length, activeBookmarks.length, lastJumpOrigin, parsedBook?.chapters.length, scene, visibleBooks.length, goToNextPage]);
 
   const handleLeftDown = useCallback(() => {
     if (activeModal === 'tutorial') {
@@ -808,14 +858,20 @@ export function App() {
       return;
     }
     if (activeModal === 'nav') {
+      if (lastJumpOrigin && modalSelectedIdx === 0) {
+        jumpToCharIndex(lastJumpOrigin.charIndex);
+        setActiveModal('none');
+        return;
+      }
+      const listIdx = lastJumpOrigin ? modalSelectedIdx - 1 : modalSelectedIdx;
       if (navTab === 'bookmarks') {
-        const bm = activeBookmarks[modalSelectedIdx];
+        const bm = activeBookmarks[listIdx];
         if (bm) {
           jumpToCharIndex(bm.index);
           setActiveModal('none');
         }
       } else {
-        const ch = parsedBook?.chapters[modalSelectedIdx];
+        const ch = parsedBook?.chapters[listIdx];
         if (ch) {
           jumpToCharIndex(ch.index);
           setActiveModal('none');
@@ -853,6 +909,7 @@ export function App() {
     persisted.folders,
     handleAssignFolder,
     navTab,
+    lastJumpOrigin,
     activeBookmarks,
     parsedBook,
     jumpToCharIndex,
@@ -1015,6 +1072,7 @@ export function App() {
           setParsedBook(parsed);
           setCharIndex(0);
           setScrollYOffset(0);
+          setLastJumpOrigin(null);
           setScene('READER');
           setActiveModal('none');
           saveProgressForBook(baseName, 0, parsed.totalChars);
@@ -1049,6 +1107,7 @@ export function App() {
           setParsedBook(parsed);
           setCharIndex(0);
           setScrollYOffset(0);
+          setLastJumpOrigin(null);
           setScene('READER');
           setActiveModal('none');
           saveProgressForBook(baseName, 0, parsed.totalChars);
@@ -1127,10 +1186,32 @@ export function App() {
         let drawY = marginCfg.y;
         const baseWeight = activeFont.fontWeight ?? 400;
         for (const l of pageFit) {
-          if (l.text.trim().length > 0) {
-            const drawX = marginCfg.x + (l.isParagraphStart ? marginCfg.indent : 0);
+          if (l.isSceneBreak) {
+            const cx = Math.floor(XTC_SCREEN_W / 2);
+            const midY = drawY + Math.floor(l.height * 0.5);
+            for (const dx of [-18, 0, 18]) {
+              ctx.beginPath();
+              ctx.arc(cx + dx, midY, 2, 0, Math.PI * 2);
+              ctx.fill();
+            }
+          } else if (l.text.trim().length > 0) {
             ctx.font = `${l.isBoldLine ? 700 : baseWeight} ${activeFont.fontSizePx}px ${activeFont.fontFamily}`;
-            ctx.fillText(l.text, drawX, drawY);
+            if (l.isHeading) {
+              const w = ctx.measureText(l.text).width;
+              const drawX = Math.max(marginCfg.x, Math.floor((XTC_SCREEN_W - w) / 2));
+              ctx.fillText(l.text, drawX, drawY);
+              if (l.hasHeadingRule) {
+                const ruleW = Math.min(140, Math.max(48, Math.floor(w * 0.65)));
+                const ruleX = Math.floor((XTC_SCREEN_W - ruleW) / 2);
+                const ruleY = drawY + effectiveLineHeight + 2;
+                if (ruleY < XTC_PAGE_H) {
+                  ctx.fillRect(ruleX, ruleY, ruleW, 1);
+                }
+              }
+            } else {
+              const drawX = marginCfg.x + (l.isParagraphStart ? marginCfg.indent : 0);
+              ctx.fillText(l.text, drawX, drawY);
+            }
           }
           drawY += l.height;
         }
@@ -1173,7 +1254,7 @@ export function App() {
     } finally {
       setIsExportingXtc(false);
     }
-  }, [parsedBook, activeBook, isExportingXtc, linesPerScreen, layoutConfig, marginCfg, activeFont, persisted.xtcThreshold]);
+  }, [parsedBook, activeBook, isExportingXtc, linesPerScreen, layoutConfig, marginCfg, activeFont, effectiveLineHeight, persisted.xtcThreshold]);
 
   // Export clean Playdate-ready .pdb (chapters only, zero glossary bloat)
   const handleExportPdb = useCallback(() => {
@@ -1375,6 +1456,7 @@ export function App() {
                   totalPagesEstimate={totalPagesEstimate}
                   currentChapter={currentChapter}
                   remainingTimeLabel={remainingTimeLabel}
+                  chapterTimeLabel={chapterTimeLabel}
                   isBookmarked={isCurrentPageBookmarked}
                   isSkimming={isSkimming}
                   skimProgress={skimProgress}
@@ -1397,6 +1479,7 @@ export function App() {
                 remainingTimeLabel={remainingTimeLabel}
                 chapters={parsedBook?.chapters ?? []}
                 bookmarks={activeBookmarks}
+                lastJumpOrigin={lastJumpOrigin}
                 settings={settings}
                 folders={persisted.folders}
                 currentTabIndex={currentTabIdx}

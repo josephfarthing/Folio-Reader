@@ -37,6 +37,7 @@ export interface ReaderScreenProps {
   totalPagesEstimate: number;
   currentChapter: string | null;
   remainingTimeLabel: string;
+  chapterTimeLabel: string;
   isBookmarked: boolean;
   isSkimming: boolean;
   skimProgress: number;
@@ -62,6 +63,7 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
   totalPagesEstimate,
   currentChapter,
   remainingTimeLabel,
+  chapterTimeLabel,
   isBookmarked,
   isSkimming,
   skimProgress,
@@ -93,10 +95,34 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
     const weight = font.fontWeight ?? 400;
     for (const line of visibleLines) {
       if (y > XTC_PAGE_H) break;
-      if (y + line.height >= 0 && line.text.trim().length > 0) {
-        const x = margin.x + (line.isParagraphStart ? margin.indent : 0);
-        ctx.font = `${line.isBoldLine ? 700 : weight} ${font.fontSizePx}px ${font.fontFamily}`;
-        ctx.fillText(line.text, x, y);
+      if (y + line.height >= 0) {
+        if (line.isSceneBreak) {
+          const cx = Math.floor(XTC_SCREEN_W / 2);
+          const midY = y + Math.floor(line.height * 0.5);
+          for (const dx of [-18, 0, 18]) {
+            ctx.beginPath();
+            ctx.arc(cx + dx, midY, 2, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        } else if (line.text.trim().length > 0) {
+          ctx.font = `${line.isBoldLine ? 700 : weight} ${font.fontSizePx}px ${font.fontFamily}`;
+          if (line.isHeading) {
+            const w = ctx.measureText(line.text).width;
+            const x = Math.max(margin.x, Math.floor((XTC_SCREEN_W - w) / 2));
+            ctx.fillText(line.text, x, y);
+            if (line.hasHeadingRule) {
+              const ruleW = Math.min(140, Math.max(48, Math.floor(w * 0.65)));
+              const ruleX = Math.floor((XTC_SCREEN_W - ruleW) / 2);
+              const ruleY = y + effectiveLineHeight + 2;
+              if (ruleY < XTC_PAGE_H) {
+                ctx.fillRect(ruleX, ruleY, ruleW, 1);
+              }
+            }
+          } else {
+            const x = margin.x + (line.isParagraphStart ? margin.indent : 0);
+            ctx.fillText(line.text, x, y);
+          }
+        }
       }
       y += line.height;
     }
@@ -126,6 +152,7 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
     margin.x,
     margin.y,
     margin.indent,
+    effectiveLineHeight,
     xtcThreshold,
     darkMode,
     onXtcSampleMetrics,
@@ -135,6 +162,8 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
   let footerRight = '';
   if (footerMode === 'pct-time') {
     footerRight = `${pct}% · ${remainingTimeLabel}`;
+  } else if (footerMode === 'ch-time') {
+    footerRight = `${pct}% · ${chapterTimeLabel}`;
   } else if (footerMode === 'page-pct') {
     footerRight = `p.${pageNumber}/${totalPagesEstimate} · ${pct}%`;
   } else if (footerMode === 'pct') {
@@ -181,19 +210,57 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
               fontWeight: font.fontWeight ?? 400,
             }}
           >
-            {visibleLines.map((line, idx) => (
-              <div
-                key={`${line.start}-${idx}`}
-                style={{
-                  height: `${line.height}px`,
-                  lineHeight: `${line.height}px`,
-                  paddingLeft: line.isParagraphStart ? `${margin.indent}px` : '0px',
-                }}
-                className={`whitespace-pre overflow-hidden ${line.isBoldLine ? 'font-bold' : ''}`}
-              >
-                {line.text || '\u00A0'}
-              </div>
-            ))}
+            {visibleLines.map((line, idx) =>
+              line.isSceneBreak ? (
+                <div
+                  key={`${line.start}-${idx}`}
+                  style={{ height: `${line.height}px` }}
+                  className="flex items-center justify-center gap-[14px]"
+                  aria-label="Scene break"
+                  data-testid="scene-break-line"
+                >
+                  <span className="w-[4px] h-[4px] rounded-full bg-current" />
+                  <span className="w-[4px] h-[4px] rounded-full bg-current" />
+                  <span className="w-[4px] h-[4px] rounded-full bg-current" />
+                </div>
+              ) : line.isHeading ? (
+                <div
+                  key={`${line.start}-${idx}`}
+                  style={{ height: `${line.height}px` }}
+                  className="flex flex-col items-center justify-start overflow-hidden"
+                  data-testid="chapter-heading-line"
+                >
+                  <div
+                    style={{
+                      height: `${effectiveLineHeight}px`,
+                      lineHeight: `${effectiveLineHeight}px`,
+                    }}
+                    className="whitespace-pre text-center font-bold"
+                  >
+                    {line.text}
+                  </div>
+                  {line.hasHeadingRule && (
+                    <div
+                      className="w-[96px] h-[1px] bg-current mt-[2px]"
+                      aria-hidden="true"
+                      data-testid="chapter-heading-rule"
+                    />
+                  )}
+                </div>
+              ) : (
+                <div
+                  key={`${line.start}-${idx}`}
+                  style={{
+                    height: `${line.height}px`,
+                    lineHeight: `${line.height}px`,
+                    paddingLeft: line.isParagraphStart ? `${margin.indent}px` : '0px',
+                  }}
+                  className={`whitespace-pre overflow-hidden ${line.isBoldLine ? 'font-bold' : ''}`}
+                >
+                  {line.text || '\u00A0'}
+                </div>
+              )
+            )}
           </div>
         )}
 

@@ -181,12 +181,18 @@ local SPACING_PRESETS <const> = {
 
 local FOOTER_MODES <const> = {
     "% + Time Left",
+    "Ch. Time + %",
     "Page + %",
     "Minimal %",
     "Hidden"
 }
 
-local SETTINGS_ROW_COUNT <const> = 9
+local CRANK_MODES <const> = {
+    "Smooth",
+    "Page Flip"
+}
+
+local SETTINGS_ROW_COUNT <const> = 10
 local SETTINGS_VISIBLE_ROWS <const> = 5
 local LIB_VISIBLE_ROWS <const> = 4
 local NAV_VISIBLE_ROWS <const> = 4
@@ -197,6 +203,7 @@ local FOLDER_VISIBLE_ROWS <const> = 5
 ----------------------------------------------------------------------
 local state = {
     fontScaleV3 = true,
+    footerV2 = true,
     darkMode = false,
     fontFamilyIdx = DEFAULT_FONT_FAMILY_IDX,
     fontSizeIdx = DEFAULT_FONT_SIZE_IDX,
@@ -206,6 +213,7 @@ local state = {
     hudLarge = false,
     hyphenate = true,
     guideDots = false,
+    crankMode = 1,      -- 1 = Smooth scroll, 2 = Page Flip (45 deg detent)
     charsPerMin = 1350, -- Adaptive EMA reading pace for reflowable books
     pagesPerMin = 1.4,  -- Adaptive EMA reading pace for XTC2 books
     lastBookPath = nil,
@@ -279,6 +287,7 @@ local lastCrankEventMs = 0
 local navTab = 1 -- 1 = Bookmarks, 2 = Chapters
 local navSelectedRow = 1
 local navScrollTop = 1
+local lastJumpPos = nil -- In-memory jump-back safety: { byte = N, pct = P, label = "..." }
 local folderSelectedRow = 1
 local folderScrollTop = 1
 local settingsSelectedRow = 1
@@ -366,19 +375,19 @@ local setupMenus, rebuildPageCache, refreshVisibleBooks, executePendingPreRender
 -- 4. TYPOGRAPHY, DYNAMIC HUD & DEBOUNCED PERSISTENCE
 ----------------------------------------------------------------------
 local function getFooterHeight()
-    if state.footerMode == 4 then return 0 end
+    if state.footerMode == 5 then return 0 end
     return state.hudLarge and HUD_LARGE_H or HUD_STD_H
 end
 
 local function getReflowMaxH()
-    if state.footerMode == 4 then return CONTENT_H - 4 end
+    if state.footerMode == 5 then return CONTENT_H - 4 end
     return SCREEN_H - getFooterHeight() - 4
 end
 
 local function getLayoutSignature()
     return format("%d_%d_%d_%d_%s_%s",
         state.fontFamilyIdx, state.fontSizeIdx, state.marginIdx, state.spacingIdx,
-        tostring(state.hyphenate), tostring(state.hudLarge and (state.footerMode ~= 4)))
+        tostring(state.hyphenate), tostring(state.hudLarge and (state.footerMode ~= 5)))
 end
 
 local function applyTypographyMetrics()
@@ -387,6 +396,7 @@ local function applyTypographyMetrics()
     state.marginIdx = max(1, min(#MARGIN_PRESETS, state.marginIdx or 2))
     state.spacingIdx = max(1, min(#SPACING_PRESETS, state.spacingIdx or 2))
     state.footerMode = max(1, min(#FOOTER_MODES, state.footerMode or 1))
+    state.crankMode = max(1, min(#CRANK_MODES, state.crankMode or 1))
 
     readerFont = loadReaderFont(state.fontFamilyIdx, state.fontSizeIdx)
     local mp = MARGIN_PRESETS[state.marginIdx]
@@ -435,6 +445,34 @@ local function formatTimeRemaining()
     return format("%dm left", minsLeft)
 end
 
+local function formatChapterTimeRemaining()
+    if bookLength <= 0 then return "" end
+    local currPos = currPageMeta.startByte or 1
+    local nextChapIdx = nil
+    for i = 1, #chapters do
+        if chapters[i].index and chapters[i].index > currPos then
+            nextChapIdx = chapters[i].index
+            break
+        end
+    end
+    if not nextChapIdx then
+        return formatTimeRemaining()
+    end
+
+    local remainingUnits = max(1, nextChapIdx - currPos)
+    local minsLeft = 1
+    if isXTC then
+        minsLeft = max(1, ceil(remainingUnits / max(0.3, state.pagesPerMin or 1.4)))
+    else
+        minsLeft = max(1, ceil(remainingUnits / max(350, state.charsPerMin or 1350)))
+    end
+
+    if minsLeft >= 60 then
+        return format("%dh %dm in ch.", floor(minsLeft / 60), minsLeft % 60)
+    end
+    return format("%dm in ch.", minsLeft)
+end
+
 local function flushStateToDisk()
     if currentBook and state.books[currentBook.title] and currPageMeta.startByte then
         local bEntry = state.books[currentBook.title]
@@ -476,10 +514,17 @@ local function loadState()
         state.fontScaleV3 = true
         state.marginIdx = loaded.marginIdx or 2
         state.spacingIdx = loaded.spacingIdx or 2
-        state.footerMode = loaded.footerMode or 1
+        if loaded.footerV2 then
+            state.footerMode = loaded.footerMode or 1
+        else
+            local oldMode = loaded.footerMode or 1
+            state.footerMode = (oldMode >= 2) and (oldMode + 1) or 1
+        end
+        state.footerV2 = true
         state.hudLarge = loaded.hudLarge or false
         if loaded.hyphenate ~= nil then state.hyphenate = loaded.hyphenate end
         if loaded.guideDots ~= nil then state.guideDots = loaded.guideDots end
+        if loaded.crankMode then state.crankMode = loaded.crankMode end
         if loaded.charsPerMin then state.charsPerMin = loaded.charsPerMin end
         if loaded.pagesPerMin then state.pagesPerMin = loaded.pagesPerMin end
         state.lastBookPath = loaded.lastBookPath
@@ -1006,6 +1051,21 @@ local function renderXtcPagePureLua(pageNum, targetImage)
     gfx.popContext()
 end
 
+local function isSceneBreakText(trimmed)
+    if not trimmed or #trimmed == 0 then return false end
+    if find(trimmed, "^%*%s*%*%s*%*$") then return true end
+    if find(trimmed, "^%-%-%-+$") then return true end
+    if find(trimmed, "^%_%_%_+$") then return true end
+    if find(trimmed, "^\226\128\162%s*\226\128\162%s*\226\128\162$") then return true end
+    return false
+end
+
+local function isHeadingText(trimmed)
+    if not trimmed or #trimmed < 3 then return false end
+    if isSceneBreakText(trimmed) then return false end
+    return sub(trimmed, 1, 1) == "*" and sub(trimmed, -1) == "*"
+end
+
 local function isStartOfParagraph(startByte)
     if not bookFile or startByte <= 1 then return true end
     local lookback = min(8, startByte - 1)
@@ -1022,6 +1082,64 @@ local function isStartOfParagraph(startByte)
         end
     end
     return (startByte - 1) <= lookback
+end
+
+local function isStartAfterHeadingOrBreak(startByte)
+    if not bookFile or startByte <= 1 then return false end
+    local lookback = min(160, startByte - 1)
+    bookFile:seek(textStartOffset + (startByte - 1) - lookback)
+    local prev = bookFile:read(lookback)
+    if not prev or #prev == 0 then return false end
+
+    local endIdx = #prev
+    while endIdx >= 1 do
+        local b = byte(prev, endIdx)
+        if b == 10 or b == 13 or b == 32 or b == 9 then
+            endIdx = endIdx - 1
+        else
+            break
+        end
+    end
+    if endIdx < 1 then return false end
+
+    local startIdx = endIdx
+    while startIdx >= 1 do
+        local b = byte(prev, startIdx)
+        if b == 10 or b == 13 then
+            startIdx = startIdx + 1
+            break
+        end
+        startIdx = startIdx - 1
+    end
+    if startIdx < 1 then startIdx = 1 end
+
+    local prevLine = match(sub(prev, startIdx, endIdx), "^%s*(.-)%s*$")
+    return isHeadingText(prevLine) or isSceneBreakText(prevLine)
+end
+
+local function wrapCenteredHeadingLines(text, maxW)
+    local lines = {}
+    local cur = ""
+    local spaceW = readerFont:getTextWidth(" ")
+    local curW = 0
+    for word in string.gmatch(text, "[^%s]+") do
+        local ww = readerFont:getTextWidth(word)
+        if cur == "" then
+            cur = word
+            curW = ww
+        elseif curW + spaceW + ww <= maxW then
+            cur = cur .. " " .. word
+            curW = curW + spaceW + ww
+        else
+            insert(lines, cur)
+            cur = word
+            curW = ww
+        end
+    end
+    if cur ~= "" then
+        insert(lines, cur)
+    end
+    return lines
 end
 
 local function renderPageToBuffer(startByte, targetImage)
@@ -1067,8 +1185,10 @@ local function renderPageToBuffer(startByte, targetImage)
     end
 
     local isNewParagraph = isStartOfParagraph(startByte)
+    local suppressNextIndent = isNewParagraph and isStartAfterHeadingOrBreak(startByte)
     local rawChunk = readSafeChunk(startByte, 3600)
     local maxH = getReflowMaxH()
+    local maxLineW = SCREEN_W - (config.marginX * 2)
 
     local cursorX = config.marginX
     local cursorY = config.marginY
@@ -1083,7 +1203,7 @@ local function renderPageToBuffer(startByte, targetImage)
             if cursorX > config.marginX then
                 cursorY = cursorY + lineHeight
                 cursorX = config.marginX
-            elseif cursorY > config.marginY then
+            elseif cursorY > config.marginY and not suppressNextIndent then
                 cursorY = cursorY + floor(lineHeight * 0.35)
             end
             isNewParagraph = true
@@ -1091,53 +1211,118 @@ local function renderPageToBuffer(startByte, targetImage)
             local spStart, spEnd = find(rawChunk, "^[ \t]+", bytePos)
             if spStart then bytePos = spEnd + 1 end
 
-            local wStart, wEnd, rawWord = find(rawChunk, "^([^ \t\r\n]+)", bytePos)
-            if not wStart then break end
-
-            if isNewParagraph then
-                if sub(rawWord, 1, 1) ~= "*" then
-                    cursorX = config.marginX + config.paraIndent
+            -- Editorial typography check at paragraph start: scene breaks & centered chapter headings
+            local handledBlock = false
+            if isNewParagraph and cursorX == config.marginX then
+                local _, lineEnd, rawLine = find(rawChunk, "^([^\r\n]+)", bytePos)
+                if rawLine then
+                    local trimmed = match(rawLine, "^%s*(.-)%s*$")
+                    if isSceneBreakText(trimmed) then
+                        local cx = floor(SCREEN_W / 2)
+                        local midY = cursorY + floor(lineHeight * 0.5)
+                        gfx.fillCircleAtPoint(cx - 18, midY, 2)
+                        gfx.fillCircleAtPoint(cx, midY, 2)
+                        gfx.fillCircleAtPoint(cx + 18, midY, 2)
+                        cursorY = cursorY + lineHeight
+                        cursorX = config.marginX
+                        bytePos = lineEnd + 1
+                        local _, afterNl = find(rawChunk, "^\r?\n", bytePos)
+                        if afterNl then bytePos = afterNl + 1 end
+                        isNewParagraph = true
+                        suppressNextIndent = true
+                        handledBlock = true
+                    elseif isHeadingText(trimmed) then
+                        local headingBody = match(sanitizeDisplayText(sub(trimmed, 2, -2)), "^%s*(.-)%s*$")
+                        local hLines = wrapCenteredHeadingLines(headingBody, maxLineW)
+                        if #hLines > 0 then
+                            local topPad = (cursorY > config.marginY) and floor(lineHeight * 0.25) or 0
+                            local ruleSpace = 8
+                            local neededH = topPad + (#hLines * lineHeight) + ruleSpace
+                            if cursorY > config.marginY and (cursorY + neededH > maxH) then
+                                break
+                            end
+                            cursorY = cursorY + topPad
+                            local maxDrawnW = 0
+                            for hi = 1, #hLines do
+                                if cursorY + lineHeight > maxH then break end
+                                local hl = hLines[hi]
+                                local hw = readerFont:getTextWidth(hl)
+                                if hw > maxDrawnW then maxDrawnW = hw end
+                                readerFont:drawText(hl, floor((SCREEN_W - hw) / 2), cursorY)
+                                cursorY = cursorY + lineHeight
+                            end
+                            local ruleW = min(140, max(48, floor(maxDrawnW * 0.65)))
+                            local ruleX = floor((SCREEN_W - ruleW) / 2)
+                            local ruleY = cursorY + 2
+                            if ruleY < maxH then
+                                gfx.fillRect(ruleX, ruleY, ruleW, 1)
+                            end
+                            cursorY = cursorY + ruleSpace
+                            if #meta.snippet < 36 then
+                                meta.snippet = meta.snippet .. (#meta.snippet > 0 and " " or "") .. headingBody
+                            end
+                            cursorX = config.marginX
+                            bytePos = lineEnd + 1
+                            local _, afterNl = find(rawChunk, "^\r?\n", bytePos)
+                            if afterNl then bytePos = afterNl + 1 end
+                            isNewParagraph = true
+                            suppressNextIndent = true
+                            handledBlock = true
+                        end
+                    end
                 end
-                isNewParagraph = false
             end
 
-            local cleanWord = sanitizeDisplayText(rawWord)
-            local wordW = readerFont:getTextWidth(cleanWord)
+            if not handledBlock then
+                local wStart, wEnd, rawWord = find(rawChunk, "^([^ \t\r\n]+)", bytePos)
+                if not wStart then break end
 
-            if #meta.snippet < 36 then
-                meta.snippet = meta.snippet .. (#meta.snippet > 0 and " " or "") .. cleanWord
-            end
-
-            if cursorX + wordW <= SCREEN_W - config.marginX then
-                readerFont:drawText(cleanWord, cursorX, cursorY)
-                cursorX = cursorX + wordW + spaceW
-                bytePos = wEnd + 1
-            else
-                -- Only hyphenate when a second line fits on this page; never split a word across a page break
-                local canFitSecondLine = (cursorY + (lineHeight * 2) <= maxH)
-                local leftHalf, rightHalf = nil, nil
-                if canFitSecondLine then
-                    local availW = (SCREEN_W - config.marginX) - cursorX
-                    leftHalf, rightHalf = tryHyphenateWord(rawWord, availW)
+                if isNewParagraph then
+                    if not suppressNextIndent and sub(rawWord, 1, 1) ~= "*" then
+                        cursorX = config.marginX + config.paraIndent
+                    end
+                    suppressNextIndent = false
+                    isNewParagraph = false
                 end
 
-                if leftHalf and rightHalf then
-                    readerFont:drawText(leftHalf, cursorX, cursorY)
-                    cursorY = cursorY + lineHeight
-                    cursorX = config.marginX
-                    local rightW = readerFont:getTextWidth(rightHalf)
-                    readerFont:drawText(rightHalf, cursorX, cursorY)
-                    cursorX = cursorX + rightW + spaceW
+                local cleanWord = sanitizeDisplayText(rawWord)
+                local wordW = readerFont:getTextWidth(cleanWord)
+
+                if #meta.snippet < 36 then
+                    meta.snippet = meta.snippet .. (#meta.snippet > 0 and " " or "") .. cleanWord
+                end
+
+                if cursorX + wordW <= SCREEN_W - config.marginX then
+                    readerFont:drawText(cleanWord, cursorX, cursorY)
+                    cursorX = cursorX + wordW + spaceW
                     bytePos = wEnd + 1
                 else
-                    cursorY = cursorY + lineHeight
-                    cursorX = config.marginX
-                    if cursorY + lineHeight <= maxH then
-                        readerFont:drawText(cleanWord, cursorX, cursorY)
-                        cursorX = cursorX + wordW + spaceW
+                    -- Only hyphenate when a second line fits on this page; never split a word across a page break
+                    local canFitSecondLine = (cursorY + (lineHeight * 2) <= maxH)
+                    local leftHalf, rightHalf = nil, nil
+                    if canFitSecondLine then
+                        local availW = (SCREEN_W - config.marginX) - cursorX
+                        leftHalf, rightHalf = tryHyphenateWord(rawWord, availW)
+                    end
+
+                    if leftHalf and rightHalf then
+                        readerFont:drawText(leftHalf, cursorX, cursorY)
+                        cursorY = cursorY + lineHeight
+                        cursorX = config.marginX
+                        local rightW = readerFont:getTextWidth(rightHalf)
+                        readerFont:drawText(rightHalf, cursorX, cursorY)
+                        cursorX = cursorX + rightW + spaceW
                         bytePos = wEnd + 1
                     else
-                        break
+                        cursorY = cursorY + lineHeight
+                        cursorX = config.marginX
+                        if cursorY + lineHeight <= maxH then
+                            readerFont:drawText(cleanWord, cursorX, cursorY)
+                            cursorX = cursorX + wordW + spaceW
+                            bytePos = wEnd + 1
+                        else
+                            break
+                        end
                     end
                 end
             end
@@ -1493,6 +1678,7 @@ local function openBookStream(book, filePath)
     state.lastBookPath = book.path
     textStartOffset = 0
     chapters = {}
+    lastJumpPos = nil
     isXTC = (lower(sub(filePath, -4)) == ".xtc")
     usingCBlitter = false
 
@@ -1904,13 +2090,14 @@ local function drawSettingsModal(now)
 
     local rows = {
         { label = "Footer HUD",   val = FOOTER_MODES[state.footerMode],        disabled = false },
-        { label = "HUD Size",     val = state.hudLarge and "Large" or "Standard", disabled = (state.footerMode == 4) },
+        { label = "HUD Size",     val = state.hudLarge and "Large" or "Standard", disabled = (state.footerMode == 5) },
         { label = "Font Family",  val = isXTC and "Fixed (XTC2)" or FONT_FAMILIES[state.fontFamilyIdx].name, disabled = isXTC },
         { label = "Font Size",    val = isXTC and "Fixed (XTC2)" or FONT_SIZES[state.fontSizeIdx].name, disabled = isXTC },
         { label = "Margins",      val = isXTC and "Fixed (XTC2)" or MARGIN_PRESETS[state.marginIdx].name, disabled = isXTC },
         { label = "Line Spacing", val = isXTC and "Fixed (XTC2)" or SPACING_PRESETS[state.spacingIdx].name, disabled = isXTC },
         { label = "Hyphenation",  val = isXTC and "Baked (XTC2)" or (state.hyphenate and "On" or "Off"), disabled = isXTC },
         { label = "Guide Dots",   val = state.guideDots and "On" or "Off",     disabled = false },
+        { label = "Crank Mode",   val = CRANK_MODES[state.crankMode],          disabled = false },
         { label = "Dark Mode",    val = state.darkMode and "Inverted" or "Paper", disabled = false },
     }
 
@@ -2010,6 +2197,39 @@ local function drawFolderModal(now)
     setUiFont()
 end
 
+local function recordJumpOrigin(targetByte)
+    if not currentBook or not currPageMeta.startByte then return end
+    if targetByte == currPageMeta.startByte then return end
+    local pct = floor((currPageMeta.startByte / max(1, bookLength)) * 100)
+    lastJumpPos = {
+        byte = currPageMeta.startByte,
+        pct = pct,
+        label = "<- Back to previous spot (" .. pct .. "%)"
+    }
+end
+
+local function getNavModalItems()
+    local items = {}
+    if lastJumpPos then
+        insert(items, {
+            isJumpBack = true,
+            byte = lastJumpPos.byte,
+            label = lastJumpPos.label
+        })
+    end
+    local rawList = (navTab == 1) and (currentBook and state.books[currentBook.title].bookmarks or {}) or chapters
+    for i = 1, #rawList do
+        local item = rawList[i]
+        local rawLabel = (navTab == 1) and (item.pct .. "% · " .. item.snippet) or item.title
+        insert(items, {
+            isJumpBack = false,
+            byte = item.byte or item.index,
+            label = rawLabel
+        })
+    end
+    return items
+end
+
 local function drawNavModal(now)
     local my = floor(evalTween(anim.modalY, now))
     drawCard(18, 12 + my, 364, 214)
@@ -2037,7 +2257,7 @@ local function drawNavModal(now)
     setUiFont()
     gfx.drawLine(28, 45 + my, 372, 45 + my)
 
-    local list = (navTab == 1) and (state.books[currentBook.title].bookmarks) or chapters
+    local list = getNavModalItems()
     if #list == 0 then
         local emptyMsg = (navTab == 1)
             and "No bookmarks yet.\nHold [B] while reading to mark."
@@ -2066,8 +2286,10 @@ local function drawNavModal(now)
             local item = list[idx]
             if item then
                 local ry = yStart + vis * rowPitch + my
-                local rawLabel = (navTab == 1) and (item.pct .. "% · " .. item.snippet) or item.title
-                local label = sanitizeDisplayText(rawLabel)
+                local label = sanitizeDisplayText(item.label)
+                if item.isJumpBack then
+                    label = "*" .. label .. "*"
+                end
                 local ty = ry + floor((rowH - UI_FONT_H) / 2)
                 gfx.drawTextInRect(label, 36, ty, 322, UI_FONT_H + 2, nil, "...", kTextAlignment.left)
                 if vis < NAV_VISIBLE_ROWS - 1 and idx < #list then
@@ -2237,8 +2459,10 @@ local function drawDynamicFooterHud()
     if state.footerMode == 1 then
         rightStr = pct .. "% · " .. formatTimeRemaining()
     elseif state.footerMode == 2 then
-        rightStr = "p." .. currentPageIdx .. " · " .. pct .. "%"
+        rightStr = pct .. "% · " .. formatChapterTimeRemaining()
     elseif state.footerMode == 3 then
+        rightStr = "p." .. currentPageIdx .. " · " .. pct .. "%"
+    elseif state.footerMode == 4 then
         rightStr = pct .. "%"
     end
 
@@ -2354,7 +2578,7 @@ end
 local function adjustSettingOption(delta)
     if settingsSelectedRow == 1 then
         state.footerMode = ((state.footerMode - 1 + delta) % #FOOTER_MODES) + 1
-    elseif settingsSelectedRow == 2 and state.footerMode ~= 4 then
+    elseif settingsSelectedRow == 2 and state.footerMode ~= 5 then
         state.hudLarge = not state.hudLarge
     elseif settingsSelectedRow == 3 and not isXTC then
         state.fontFamilyIdx = ((state.fontFamilyIdx - 1 + delta) % #FONT_FAMILIES) + 1
@@ -2369,6 +2593,9 @@ local function adjustSettingOption(delta)
     elseif settingsSelectedRow == 8 then
         state.guideDots = not state.guideDots
     elseif settingsSelectedRow == 9 then
+        state.crankMode = ((state.crankMode - 1 + delta) % #CRANK_MODES) + 1
+        resetCrankAccum()
+    elseif settingsSelectedRow == 10 then
         state.darkMode = not state.darkMode
         disp.setInverted(state.darkMode)
     end
@@ -2549,9 +2776,11 @@ function pd.AButtonDown()
         aHoldTriggered = false
     elseif scene == SCENE_READER then
         if activeModal == MODAL_NAV then
-            local list = (navTab == 1) and state.books[currentBook.title].bookmarks or chapters
-            if list[navSelectedRow] then
-                local targetByte = list[navSelectedRow].byte or list[navSelectedRow].index
+            local list = getNavModalItems()
+            local chosen = list[navSelectedRow]
+            if chosen and chosen.byte then
+                local targetByte = chosen.byte
+                recordJumpOrigin(targetByte)
                 closeModal()
                 pageLUT = { targetByte }
                 currentPageIdx = isXTC and targetByte or 1
@@ -2619,7 +2848,7 @@ function pd.upButtonDown()
         end
     elseif scene == SCENE_READER then
         if activeModal == MODAL_NAV then
-            local list = (navTab == 1) and (currentBook and state.books[currentBook.title].bookmarks or {}) or chapters
+            local list = getNavModalItems()
             moveNavSelection(navSelectedRow - 1, #list)
         elseif activeModal == MODAL_NONE and not isSkimming then
             prevPage(false)
@@ -2644,7 +2873,7 @@ function pd.downButtonDown()
         end
     elseif scene == SCENE_READER then
         if activeModal == MODAL_NAV then
-            local list = (navTab == 1) and (currentBook and state.books[currentBook.title].bookmarks or {}) or chapters
+            local list = getNavModalItems()
             moveNavSelection(navSelectedRow + 1, #list)
         elseif activeModal == MODAL_NONE and not isSkimming then
             nextPage(false)
@@ -2688,6 +2917,7 @@ function pd.leftButtonUp()
             isSkimming = false
             local rawTarget = max(1, floor(skimRatio * bookLength + 0.5))
             local alignedTarget = isXTC and rawTarget or ((rawTarget <= 10) and 1 or alignToWordBoundary(rawTarget))
+            recordJumpOrigin(alignedTarget)
             pageLUT = { alignedTarget }
             currentPageIdx = isXTC and alignedTarget or 1
             rebuildPageCache(alignedTarget)
@@ -2771,7 +3001,7 @@ function pd.cranked(change, _)
             local ticks = consumeMenuCrankTicks(change)
             if ticks ~= 0 then
                 wakeDisplay()
-                local list = (navTab == 1) and (currentBook and state.books[currentBook.title].bookmarks or {}) or chapters
+                local list = getNavModalItems()
                 moveNavSelection(navSelectedRow + ticks, #list)
             end
         elseif isHoldingLeft and activeModal == MODAL_NONE then
@@ -2783,6 +3013,17 @@ function pd.cranked(change, _)
             end
             skimRatio = max(0, min(1, skimRatio + (change / 360) * 0.08))
         elseif activeModal == MODAL_NONE then
+            if state.crankMode == 2 then
+                local ticks = consumeMenuCrankTicks(change)
+                if ticks > 0 then
+                    wakeDisplay()
+                    nextPage(false)
+                elseif ticks < 0 then
+                    wakeDisplay()
+                    prevPage(false)
+                end
+                return
+            end
             if abs(change) < CRANK_READ_DEADZONE then return end
             wakeDisplay()
             if pendingPreRender then

@@ -20,6 +20,7 @@ export const DEFAULT_PERSISTED_STATE: PersistedState = {
   hudLarge: false,
   hyphenationEnabled: true,
   guideDots: false,
+  crankMode: 'smooth',
   charsPerMin: 1350,
   pagesPerMin: 1.4,
   renderMode: 'reflow',
@@ -52,6 +53,7 @@ export function loadPersistedState(): PersistedState {
       fontFamilyId: validFamily,
       fontSizeId: validSize,
       hudLarge: Boolean(parsed.hudLarge),
+      crankMode: parsed.crankMode === 'page' ? 'page' : 'smooth',
       books: parsed.books && typeof parsed.books === 'object' ? parsed.books : {},
       folders: Array.isArray(parsed.folders) ? parsed.folders : DEFAULT_PERSISTED_STATE.folders,
       folderMap:

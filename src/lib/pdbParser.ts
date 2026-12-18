@@ -134,6 +134,40 @@ export function formatRemainingTime(
   return `${minsRemaining}m left`;
 }
 
+export function formatChapterRemainingTime(
+  chapters: Chapter[],
+  charIndex: number,
+  totalChars: number,
+  charsPerMin = 1350
+): string {
+  if (totalChars <= 0) return '';
+  let nextChapterIndex: number | null = null;
+  for (let i = 0; i < chapters.length; i++) {
+    if (chapters[i].index > charIndex) {
+      nextChapterIndex = chapters[i].index;
+      break;
+    }
+  }
+  if (nextChapterIndex === null) {
+    const progress = charIndex / Math.max(1, totalChars);
+    if (progress >= 0.995) return 'Done';
+    const remainingChars = Math.max(1, totalChars - charIndex);
+    const safeSpeed = Math.max(350, charsPerMin);
+    const minsRemaining = Math.max(1, Math.ceil(remainingChars / safeSpeed));
+    if (minsRemaining >= 60) {
+      return `${Math.floor(minsRemaining / 60)}h ${minsRemaining % 60}m left`;
+    }
+    return `${minsRemaining}m left`;
+  }
+  const remainingChars = Math.max(1, nextChapterIndex - charIndex);
+  const safeSpeed = Math.max(350, charsPerMin);
+  const minsRemaining = Math.max(1, Math.ceil(remainingChars / safeSpeed));
+  if (minsRemaining >= 60) {
+    return `${Math.floor(minsRemaining / 60)}h ${minsRemaining % 60}m in ch.`;
+  }
+  return `${minsRemaining}m in ch.`;
+}
+
 export function findCurrentChapter(chapters: Chapter[], charIndex: number): string | null {
   if (chapters.length === 0) return null;
   let current = chapters[0].title;

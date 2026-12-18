@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  CRANK_MODE_OPTIONS,
   FONT_FAMILIES,
   FONT_SIZES,
   FOOTER_MODE_OPTIONS,
@@ -8,6 +9,7 @@ import {
   type Bookmark,
   type Chapter,
   type FolioSettings,
+  type JumpOrigin,
   type MarginPreset,
   type Scene,
   type SpacingPreset,
@@ -36,6 +38,7 @@ export interface ScreenModalsProps {
   remainingTimeLabel: string;
   chapters: Chapter[];
   bookmarks: Bookmark[];
+  lastJumpOrigin: JumpOrigin | null;
   settings: FolioSettings;
   folders: string[];
   currentTabIndex: number;
@@ -185,6 +188,7 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
   remainingTimeLabel,
   chapters,
   bookmarks,
+  lastJumpOrigin,
   settings,
   folders,
   currentTabIndex,
@@ -328,13 +332,27 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
     );
   }
 
-  // 2. Bookmarks & Chapters Navigation Modal (4 roomy rows + gliding highlight)
+  // 2. Bookmarks & Chapters Navigation Modal (4 roomy rows + jump-back safety + gliding highlight)
   if (modal === 'nav') {
-    const activeItems = navTab === 'bookmarks' ? bookmarks : chapters;
-    const clampedSel = Math.max(0, Math.min(Math.max(0, activeItems.length - 1), selectedIndex));
+    type NavRow =
+      | { kind: 'jump-back'; origin: JumpOrigin }
+      | { kind: 'bookmark'; bm: Bookmark; bmIdx: number }
+      | { kind: 'chapter'; ch: Chapter };
+
+    const navRows: NavRow[] = [];
+    if (lastJumpOrigin) {
+      navRows.push({ kind: 'jump-back', origin: lastJumpOrigin });
+    }
+    if (navTab === 'bookmarks') {
+      bookmarks.forEach((bm, bmIdx) => navRows.push({ kind: 'bookmark', bm, bmIdx }));
+    } else {
+      chapters.forEach((ch) => navRows.push({ kind: 'chapter', ch }));
+    }
+
+    const clampedSel = Math.max(0, Math.min(Math.max(0, navRows.length - 1), selectedIndex));
     const startIdx = Math.max(
       0,
-      Math.min(clampedSel - 1, Math.max(0, activeItems.length - NAV_VISIBLE_ROWS))
+      Math.min(clampedSel - 1, Math.max(0, navRows.length - NAV_VISIBLE_ROWS))
     );
     const localSel = Math.max(0, clampedSel - startIdx);
     const rowH = 32;
@@ -387,7 +405,7 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
           </div>
 
           <div className="relative flex-1 overflow-hidden mt-1.5">
-            {activeItems.length === 0 ? (
+            {navRows.length === 0 ? (
               <div className="h-full flex flex-col items-center justify-center text-center text-[13px] opacity-85 px-4">
                 {navTab === 'bookmarks' ? (
                   <>
@@ -408,73 +426,94 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
                     transform: `translateY(${localSel * rowPitch}px)`,
                   }}
                 />
-                {navTab === 'bookmarks'
-                  ? bookmarks.slice(startIdx, startIdx + NAV_VISIBLE_ROWS).map((bm, localIdx) => {
-                      const absIdx = startIdx + localIdx;
-                      const isSel = absIdx === clampedSel;
-                      return (
-                        <div
-                          key={`${bm.index}-${absIdx}`}
-                          style={{ height: `${rowH}px`, marginBottom: '3px' }}
-                          className="relative z-10 flex items-center gap-1.5 px-2"
-                        >
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onJumpToIndex(bm.index);
-                              onClose();
-                            }}
-                            className={`flex-1 min-w-0 text-left text-[13px] truncate cursor-pointer ${
-                              isSel
-                                ? 'font-bold text-[#B7B5AD] [.playdate-lcd-inverted_&]:text-[#1A1918]'
-                                : 'font-medium'
-                            }`}
-                          >
-                            <span className="font-mono-tabular font-bold mr-1">
-                              {Math.round(bm.progress * 100)}%
-                            </span>
-                            · {bm.snippet}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onDeleteBookmark(absIdx)}
-                            aria-label={`Remove bookmark ${absIdx + 1}`}
-                            className={`text-[12px] font-bold px-1 cursor-pointer ${
-                              isSel
-                                ? 'text-[#B7B5AD] [.playdate-lcd-inverted_&]:text-[#1A1918]'
-                                : 'opacity-75 hover:opacity-100'
-                            }`}
-                          >
-                            ×
-                          </button>
-                        </div>
-                      );
-                    })
-                  : chapters.slice(startIdx, startIdx + NAV_VISIBLE_ROWS).map((ch, localIdx) => {
-                      const absIdx = startIdx + localIdx;
-                      const isSel = absIdx === clampedSel;
-                      return (
+                {navRows.slice(startIdx, startIdx + NAV_VISIBLE_ROWS).map((row, localIdx) => {
+                  const absIdx = startIdx + localIdx;
+                  const isSel = absIdx === clampedSel;
+
+                  if (row.kind === 'jump-back') {
+                    return (
+                      <button
+                        key="jump-back-origin"
+                        type="button"
+                        style={{ height: `${rowH}px`, marginBottom: '3px' }}
+                        onClick={() => {
+                          onJumpToIndex(row.origin.charIndex);
+                          onClose();
+                        }}
+                        data-testid="jump-back-row"
+                        className={`relative z-10 w-full text-left px-2 text-[12.5px] font-bold truncate cursor-pointer flex items-center ${
+                          isSel
+                            ? 'text-[#B7B5AD] [.playdate-lcd-inverted_&]:text-[#1A1918]'
+                            : 'border-b border-current/25'
+                        }`}
+                      >
+                        {row.origin.label}
+                      </button>
+                    );
+                  }
+
+                  if (row.kind === 'bookmark') {
+                    return (
+                      <div
+                        key={`bm-${row.bm.index}-${row.bmIdx}`}
+                        style={{ height: `${rowH}px`, marginBottom: '3px' }}
+                        className="relative z-10 flex items-center gap-1.5 px-2"
+                      >
                         <button
-                          key={`${ch.title}-${absIdx}`}
                           type="button"
-                          style={{ height: `${rowH}px`, marginBottom: '3px' }}
                           onClick={() => {
-                            onJumpToIndex(ch.index);
+                            onJumpToIndex(row.bm.index);
                             onClose();
                           }}
-                          className={`relative z-10 w-full text-left px-2 text-[13px] truncate cursor-pointer flex items-center ${
+                          className={`flex-1 min-w-0 text-left text-[13px] truncate cursor-pointer ${
                             isSel
                               ? 'font-bold text-[#B7B5AD] [.playdate-lcd-inverted_&]:text-[#1A1918]'
-                              : 'font-medium border-b border-current/20'
+                              : 'font-medium'
                           }`}
                         >
-                          {ch.title}
+                          <span className="font-mono-tabular font-bold mr-1">
+                            {Math.round(row.bm.progress * 100)}%
+                          </span>
+                          · {row.bm.snippet}
                         </button>
-                      );
-                    })}
+                        <button
+                          type="button"
+                          onClick={() => onDeleteBookmark(row.bmIdx)}
+                          aria-label={`Remove bookmark ${row.bmIdx + 1}`}
+                          className={`text-[12px] font-bold px-1 cursor-pointer ${
+                            isSel
+                              ? 'text-[#B7B5AD] [.playdate-lcd-inverted_&]:text-[#1A1918]'
+                              : 'opacity-75 hover:opacity-100'
+                          }`}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <button
+                      key={`ch-${row.ch.title}-${absIdx}`}
+                      type="button"
+                      style={{ height: `${rowH}px`, marginBottom: '3px' }}
+                      onClick={() => {
+                        onJumpToIndex(row.ch.index);
+                        onClose();
+                      }}
+                      className={`relative z-10 w-full text-left px-2 text-[13px] truncate cursor-pointer flex items-center ${
+                        isSel
+                          ? 'font-bold text-[#B7B5AD] [.playdate-lcd-inverted_&]:text-[#1A1918]'
+                          : 'font-medium border-b border-current/20'
+                      }`}
+                    >
+                      {row.ch.title}
+                    </button>
+                  );
+                })}
 
                 {/* Scrollbar when > 4 items */}
-                {activeItems.length > NAV_VISIBLE_ROWS && (
+                {navRows.length > NAV_VISIBLE_ROWS && (
                   <div
                     aria-hidden="true"
                     className="pointer-events-none absolute top-0 right-0 w-[3px] h-[136px]"
@@ -483,10 +522,10 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
                     <div
                       className="absolute left-0 w-[3px] rounded-full bg-current folio-glide"
                       style={{
-                        height: `${Math.max(16, Math.floor((NAV_VISIBLE_ROWS / activeItems.length) * 136))}px`,
+                        height: `${Math.max(16, Math.floor((NAV_VISIBLE_ROWS / navRows.length) * 136))}px`,
                         transform: `translateY(${Math.floor(
-                          (startIdx / Math.max(1, activeItems.length - NAV_VISIBLE_ROWS)) *
-                            (136 - Math.max(16, Math.floor((NAV_VISIBLE_ROWS / activeItems.length) * 136)))
+                          (startIdx / Math.max(1, navRows.length - NAV_VISIBLE_ROWS)) *
+                            (136 - Math.max(16, Math.floor((NAV_VISIBLE_ROWS / navRows.length) * 136)))
                         )}px)`,
                       }}
                     />
@@ -587,6 +626,16 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
         value: settings.guideDots ? 'On' : 'Off',
         disabled: false,
         onClick: () => onUpdateSettings({ guideDots: !settings.guideDots }),
+      },
+      {
+        label: 'Crank Mode',
+        value:
+          CRANK_MODE_OPTIONS.find((c) => c.id === settings.crankMode)?.label ?? 'Smooth',
+        disabled: false,
+        onClick: () =>
+          onUpdateSettings({
+            crankMode: settings.crankMode === 'smooth' ? 'page' : 'smooth',
+          }),
       },
       {
         label: 'Dark Mode',

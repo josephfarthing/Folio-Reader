@@ -182,11 +182,27 @@ export interface LayoutConfig {
   measureText: MeasureTextFn;
 }
 
-export function stripPlaydateBold(line: string): { display: string; isBoldLine: boolean } {
+export function isSceneBreakParagraph(line: string): boolean {
   const trimmed = line.trim();
-  if (trimmed.length >= 2 && trimmed.startsWith('*') && trimmed.endsWith('*')) {
+  if (!trimmed) return false;
+  return (
+    /^\*\s*\*\s*\*$/.test(trimmed) ||
+    /^---+$/.test(trimmed) ||
+    /^___+$/.test(trimmed) ||
+    /^•\s*•\s*•$/.test(trimmed)
+  );
+}
+
+export function isHeadingParagraph(line: string): boolean {
+  const trimmed = line.trim();
+  if (trimmed.length < 3 || isSceneBreakParagraph(trimmed)) return false;
+  return trimmed.startsWith('*') && trimmed.endsWith('*');
+}
+
+export function stripPlaydateBold(line: string): { display: string; isBoldLine: boolean } {
+  if (isHeadingParagraph(line)) {
     return {
-      display: line.replace(/^\s*\*/, '').replace(/\*\s*$/, ''),
+      display: line.replace(/^\s*\*/, '').replace(/\*\s*$/, '').trim(),
       isBoldLine: true,
     };
   }
@@ -198,6 +214,18 @@ export function findParagraphStart(body: string, charIndex: number): number {
   if (clamped === 0) return 0;
   const prevNl = body.lastIndexOf('\n', clamped - 1);
   return prevNl === -1 ? 0 : prevNl + 1;
+}
+
+function isPrecededByHeadingOrBreak(body: string, paraStart: number): boolean {
+  if (paraStart <= 0) return false;
+  let end = paraStart - 1;
+  while (end >= 0 && (body[end] === '\n' || body[end] === '\r' || body[end] === ' ' || body[end] === '\t')) {
+    end--;
+  }
+  if (end < 0) return false;
+  const prevNl = body.lastIndexOf('\n', end);
+  const prevLine = body.slice(prevNl === -1 ? 0 : prevNl + 1, end + 1);
+  return isHeadingParagraph(prevLine) || isSceneBreakParagraph(prevLine);
 }
 
 /**
@@ -224,16 +252,24 @@ export function findSuffixHyphenBreak(
   return -1;
 }
 
+export interface WrapParagraphOptions {
+  suppressIndent?: boolean;
+}
+
 /**
  * Wraps a single paragraph into exact LayoutLine entries, honoring Folio soft hyphens (\u00AD)
- * first and falling back cleanly to suffix hyphenation when enabled.
+ * first and falling back cleanly to syllable hyphenation when enabled.
+ * Detects centered chapter headings (`*Heading*`), editorial scene breaks (`* * *`, `---`, `• • •`),
+ * and suppresses opening-paragraph indents right after a heading or scene break.
  */
 export function wrapParagraph(
   paragraph: string,
   paragraphStartOffset: number,
-  config: LayoutConfig
+  config: LayoutConfig,
+  options: WrapParagraphOptions = {}
 ): LayoutLine[] {
   const { maxWidth, lineHeight, paraIndent = 0, hyphenationEnabled, measureText } = config;
+  const { suppressIndent = false } = options;
 
   if (paragraph.length === 0) {
     return [
@@ -241,15 +277,30 @@ export function wrapParagraph(
         text: '',
         start: paragraphStartOffset,
         stop: paragraphStartOffset,
-        height: Math.round(lineHeight * 0.4),
+        height: Math.round(lineHeight * 0.35),
         isBoldLine: false,
         isParagraphStart: false,
       },
     ];
   }
 
+  if (isSceneBreakParagraph(paragraph)) {
+    return [
+      {
+        text: '',
+        start: paragraphStartOffset,
+        stop: paragraphStartOffset + Math.max(0, paragraph.length - 1),
+        height: lineHeight,
+        isBoldLine: false,
+        isParagraphStart: false,
+        isSceneBreak: true,
+      },
+    ];
+  }
+
   const { display: rawPara, isBoldLine } = stripPlaydateBold(paragraph);
-  const boldOffsetShift = isBoldLine ? paragraph.indexOf('*') + 1 : 0;
+  const isHeading = isBoldLine;
+  const boldOffsetShift = isHeading ? paragraph.indexOf('*') + 1 : 0;
 
   const lines: LayoutLine[] = [];
   let visibleLine = '';
@@ -261,8 +312,10 @@ export function wrapParagraph(
   let lastHyphenRawIdx = -1;
   let lastHyphenIsSoft = false;
 
+  const shouldIndentFirstLine = !isHeading && !suppressIndent;
+
   const currentLineMaxWidth = () =>
-    lines.length === 0 && !isBoldLine ? Math.max(40, maxWidth - paraIndent) : maxWidth;
+    lines.length === 0 && shouldIndentFirstLine ? Math.max(40, maxWidth - paraIndent) : maxWidth;
 
   const commitLine = (text: string, rawStart: number, rawStop: number) => {
     const cleanText = text.replace(/\s+$/, '');
@@ -272,7 +325,8 @@ export function wrapParagraph(
       stop: paragraphStartOffset + boldOffsetShift + Math.max(rawStart, rawStop),
       height: lineHeight,
       isBoldLine,
-      isParagraphStart: lines.length === 0 && !isBoldLine,
+      isParagraphStart: lines.length === 0 && shouldIndentFirstLine,
+      ...(isHeading ? { isHeading: true } : {}),
     });
   };
 
@@ -306,9 +360,9 @@ export function wrapParagraph(
         while (i < rawPara.length && rawPara[i] === ' ') i++;
         lineStartInPara = i;
       } else if (lastSpaceVisIdx > 0) {
-        // Optional suffix-hyphenation fallback if current word has no soft hyphens
+        // Optional syllable-hyphenation fallback if current word has no soft hyphens
         let splitHandled = false;
-        if (hyphenationEnabled) {
+        if (hyphenationEnabled && !isHeading) {
           let wordEnd = i;
           while (wordEnd < rawPara.length && rawPara[wordEnd] !== ' ' && rawPara[wordEnd] !== SOFT_HYPHEN) {
             wordEnd++;
@@ -367,6 +421,12 @@ export function wrapParagraph(
     commitLine(visibleLine, lineStartInPara, Math.max(lineStartInPara, rawPara.length - 1));
   }
 
+  if (isHeading && lines.length > 0) {
+    const lastLine = lines[lines.length - 1];
+    lastLine.hasHeadingRule = true;
+    lastLine.height = lineHeight + 8;
+  }
+
   return lines;
 }
 
@@ -383,12 +443,29 @@ export function layoutForwardLines(
   const result: LayoutLine[] = [];
   let cursor = paraStart;
   let firstPara = true;
+  let suppressNextIndent = isPrecededByHeadingOrBreak(body, paraStart);
 
   while (cursor <= body.length && result.length < targetLineCount) {
     const nextNl = body.indexOf('\n', cursor);
     const paraEnd = nextNl === -1 ? body.length : nextNl;
     const paraText = body.slice(cursor, paraEnd);
-    const paraLines = wrapParagraph(paraText, cursor, config);
+
+    if (paraText.length === 0 && suppressNextIndent) {
+      if (nextNl === -1) break;
+      cursor = nextNl + 1;
+      continue;
+    }
+
+    const isBlock = isHeadingParagraph(paraText) || isSceneBreakParagraph(paraText);
+    const paraLines = wrapParagraph(paraText, cursor, config, {
+      suppressIndent: suppressNextIndent,
+    });
+
+    if (isBlock) {
+      suppressNextIndent = true;
+    } else if (paraText.trim().length > 0) {
+      suppressNextIndent = false;
+    }
 
     if (firstPara) {
       firstPara = false;
@@ -439,7 +516,16 @@ export function layoutBackwardLines(
     const fullParaEnd = body.indexOf('\n', paraStart);
     const actualEnd = fullParaEnd === -1 ? body.length : fullParaEnd;
     const paraText = body.slice(paraStart, actualEnd);
-    const paraLines = wrapParagraph(paraText, paraStart, config);
+    const precededByBlock = isPrecededByHeadingOrBreak(body, paraStart);
+
+    if (paraText.length === 0 && precededByBlock) {
+      if (paraStart === 0) break;
+      continue;
+    }
+
+    const paraLines = wrapParagraph(paraText, paraStart, config, {
+      suppressIndent: precededByBlock,
+    });
     const validLines = paraLines.filter((l) => l.start < sliceEnd);
 
     collected.unshift(...validLines);

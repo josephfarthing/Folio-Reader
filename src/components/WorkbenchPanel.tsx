@@ -1,5 +1,6 @@
 import React, { useRef, useState } from 'react';
 import {
+  CRANK_MODE_OPTIONS,
   FONT_FAMILIES,
   FONT_SIZES,
   FOOTER_MODE_OPTIONS,
@@ -348,6 +349,28 @@ export const WorkbenchPanel: React.FC<WorkbenchPanelProps> = ({
                 className="w-4 h-4 accent-[#1C1917] cursor-pointer"
               />
             </label>
+          </div>
+
+          {/* Crank Mode (Smooth Scroll vs. Page Flip Detent) */}
+          <div className="flex flex-col gap-1.5">
+            <span className="text-xs font-semibold text-[#1C1917]">Crank Behavior</span>
+            <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#F2EEE6] rounded-lg">
+              {CRANK_MODE_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => onUpdateSettings({ crankMode: opt.id })}
+                  data-testid={`crank-mode-${opt.id}`}
+                  className={`py-1.5 px-3 text-xs font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                    settings.crankMode === opt.id
+                      ? 'bg-white text-[#1C1917] shadow-xs'
+                      : 'text-[#666159] hover:text-[#1C1917]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
           </div>
 
           <hr className="border-[#EBE6DC]" />

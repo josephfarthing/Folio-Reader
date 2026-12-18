@@ -1,9 +1,16 @@
 export type Scene = 'LIBRARY' | 'READER';
 
-export type FooterMode = 'pct-time' | 'page-pct' | 'pct' | 'hidden';
+export type FooterMode = 'pct-time' | 'ch-time' | 'page-pct' | 'pct' | 'hidden';
+export type CrankMode = 'smooth' | 'page';
 export type MarginPreset = 'compact' | 'normal' | 'wide';
 export type SpacingPreset = 'tight' | 'normal' | 'relaxed';
 export type RenderFormat = 'reflow' | 'xtc2';
+
+export interface JumpOrigin {
+  charIndex: number;
+  progress: number;
+  label: string;
+}
 
 export type FontFamilyId = 'literata-bold' | 'literata' | 'bitter' | 'merriweather' | 'atkinson';
 export type FontSizeId = 'small' | 'medium' | 'large' | 'xlarge' | 'jumbo' | 'max';
@@ -79,6 +86,7 @@ export interface FolioSettings {
   hudLarge: boolean;
   hyphenationEnabled: boolean;
   guideDots: boolean;
+  crankMode: CrankMode;
   charsPerMin: number;
   pagesPerMin: number;
   renderMode: RenderFormat;
@@ -108,6 +116,9 @@ export interface LayoutLine {
   height: number;
   isBoldLine: boolean;
   isParagraphStart: boolean;
+  isHeading?: boolean;
+  isSceneBreak?: boolean;
+  hasHeadingRule?: boolean;
 }
 
 export const DEVICE_WIDTH = 400;
@@ -115,7 +126,7 @@ export const DEVICE_HEIGHT = 240;
 export const CONTENT_HEIGHT = 224; // Standard 400x224 XTC2 & base reflowable viewport
 export const HUD_STANDARD_HEIGHT = 18;
 export const HUD_LARGE_HEIGHT = 24;
-export const SETTINGS_ROW_COUNT = 9;
+export const SETTINGS_ROW_COUNT = 10;
 export const DEFAULT_FONT_FAMILY_ID: FontFamilyId = 'literata-bold';
 export const DEFAULT_FONT_SIZE_ID: FontSizeId = 'large';
 
@@ -146,9 +157,15 @@ export const SPACING_PRESET_MAP: Record<SpacingPreset, { label: string; px: numb
 
 export const FOOTER_MODE_OPTIONS: Array<{ id: FooterMode; label: string }> = [
   { id: 'pct-time', label: '% + Time Left' },
+  { id: 'ch-time', label: 'Ch. Time + %' },
   { id: 'page-pct', label: 'Page + %' },
   { id: 'pct', label: 'Minimal %' },
   { id: 'hidden', label: 'Hidden' },
+];
+
+export const CRANK_MODE_OPTIONS: Array<{ id: CrankMode; label: string }> = [
+  { id: 'smooth', label: 'Smooth' },
+  { id: 'page', label: 'Page Flip' },
 ];
 
 export const FONT_FAMILIES: FontFamilyOption[] = [

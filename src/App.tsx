@@ -1446,7 +1446,7 @@ export function App() {
               </button>
             ))}
             <a
-              href="/site/"
+              href="/site/index.html"
               className="py-1 transition-colors whitespace-nowrap shrink-0 border-b-2 border-transparent hover:text-[#1C1917] hover:border-[#1C1917]"
             >
               Website

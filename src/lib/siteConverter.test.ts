@@ -6,6 +6,7 @@ import { parseBookContent } from './pdbParser';
 
 const require = createRequire(import.meta.url);
 const FC = require('../../public/site/converter.js');
+const FR = require('../../public/site/releases.js');
 
 function crc32(buf: Uint8Array): number {
   let c = 0xffffffff;
@@ -194,3 +195,165 @@ test('static converter parses Markdown/Text sample and encodes roundtrip-valid X
   assert.equal(inflated[5 * 50], 0x00);
   assert.equal(inflated[5 * 50 + 2], 0xff);
 });
+
+test('GitHub release resolver prefers .pdx.zip bundles over other assets and formats metadata', () => {
+  const versioned = FR.resolveGitHubReleaseDownload(
+    {
+      tag_name: 'v1.0.15',
+      html_url: 'https://github.com/josephfarthing/Folio-Reader/releases/tag/v1.0.15',
+      published_at: '2026-12-18T12:00:00Z',
+      assets: [
+        {
+          name: 'notes.zip',
+          size: 4200,
+          browser_download_url:
+            'https://github.com/josephfarthing/Folio-Reader/releases/download/v1.0.15/notes.zip',
+        },
+        {
+          name: 'Folio-1.0.15.pdx.zip',
+          size: 2516582,
+          browser_download_url:
+            'https://github.com/josephfarthing/Folio-Reader/releases/download/v1.0.15/Folio-1.0.15.pdx.zip',
+        },
+      ],
+    },
+    'josephfarthing/Folio-Reader'
+  );
+
+  assert.equal(versioned.hasDirectAsset, true);
+  assert.equal(versioned.version, 'v1.0.15');
+  assert.equal(versioned.assetName, 'Folio-1.0.15.pdx.zip');
+  assert.equal(versioned.assetSizeLabel, '2.4 MB');
+  assert.equal(
+    versioned.downloadUrl,
+    'https://github.com/josephfarthing/Folio-Reader/releases/download/v1.0.15/Folio-1.0.15.pdx.zip'
+  );
+  assert.equal(
+    versioned.releaseUrl,
+    'https://github.com/josephfarthing/Folio-Reader/releases/tag/v1.0.15'
+  );
+
+  // Exact Folio.pdx.zip wins even if another .pdx.zip appears first
+  const exactPreferred = FR.resolveGitHubReleaseDownload(
+    {
+      tag_name: 'v1.0.16',
+      html_url: 'https://github.com/josephfarthing/Folio-Reader/releases/tag/v1.0.16',
+      assets: [
+        {
+          name: 'Folio-debug.pdx.zip',
+          size: 1000,
+          browser_download_url:
+            'https://github.com/josephfarthing/Folio-Reader/releases/download/v1.0.16/Folio-debug.pdx.zip',
+        },
+        {
+          name: 'Folio.pdx.zip',
+          size: 1200,
+          browser_download_url:
+            'https://github.com/josephfarthing/Folio-Reader/releases/download/v1.0.16/Folio.pdx.zip',
+        },
+      ],
+    },
+    'josephfarthing/Folio-Reader'
+  );
+  assert.equal(exactPreferred.assetName, 'Folio.pdx.zip');
+});
+
+test('GitHub release resolver rejects untrusted URLs and falls back cleanly on drafts or missing assets', () => {
+  const noAssets = FR.resolveGitHubReleaseDownload(
+    {
+      tag_name: 'v1.0.15',
+      html_url: 'https://github.com/josephfarthing/Folio-Reader/releases/tag/v1.0.15',
+      assets: [
+        {
+          name: 'Folio.pdx.zip',
+          size: 1024,
+          browser_download_url: 'https://evil.example.com/Folio.pdx.zip',
+        },
+        {
+          name: 'README.txt',
+          size: 200,
+          browser_download_url:
+            'https://github.com/josephfarthing/Folio-Reader/releases/download/v1.0.15/README.txt',
+        },
+      ],
+    },
+    'josephfarthing/Folio-Reader'
+  );
+  assert.equal(noAssets.hasDirectAsset, false);
+  assert.equal(
+    noAssets.downloadUrl,
+    'https://github.com/josephfarthing/Folio-Reader/releases/tag/v1.0.15'
+  );
+
+  const draft = FR.resolveGitHubReleaseDownload(
+    {
+      draft: true,
+      tag_name: 'v2.0.0-draft',
+      html_url: 'https://github.com/josephfarthing/Folio-Reader/releases/tag/v2.0.0-draft',
+    },
+    'josephfarthing/Folio-Reader'
+  );
+  assert.equal(draft.hasDirectAsset, false);
+  assert.equal(draft.version, '');
+  assert.equal(
+    draft.downloadUrl,
+    'https://github.com/josephfarthing/Folio-Reader/releases/latest'
+  );
+});
+
+test('fetchLatestGitHubRelease caches responses and falls back to recent releases on 404', async () => {
+  const store = new Map<string, string>();
+  const mockStorage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      store.set(k, v);
+    },
+  };
+
+  let fetchCount = 0;
+  const mockFetch = async (url: string) => {
+    fetchCount++;
+    if (url.endsWith('/releases/latest')) {
+      return { ok: false, status: 404, json: async () => ({ message: 'Not Found' }) };
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => [
+        { draft: true, tag_name: 'v9.9.9' },
+        {
+          draft: false,
+          prerelease: true,
+          tag_name: 'v1.0.15-beta',
+          html_url: 'https://github.com/josephfarthing/Folio-Reader/releases/tag/v1.0.15-beta',
+          assets: [
+            {
+              name: 'Folio.pdx.zip',
+              size: 860160,
+              browser_download_url:
+                'https://github.com/josephfarthing/Folio-Reader/releases/download/v1.0.15-beta/Folio.pdx.zip',
+            },
+          ],
+        },
+      ],
+    };
+  };
+
+  const first = await FR.fetchLatestGitHubRelease('josephfarthing/Folio-Reader', {
+    fetch: mockFetch,
+    storage: mockStorage,
+  });
+  assert.equal(first.version, 'v1.0.15-beta');
+  assert.equal(first.hasDirectAsset, true);
+  assert.equal(first.assetSizeLabel, '840.0 KB');
+  assert.equal(fetchCount, 2);
+
+  // Second call hits session cache with zero extra network calls
+  const second = await FR.fetchLatestGitHubRelease('josephfarthing/Folio-Reader', {
+    fetch: mockFetch,
+    storage: mockStorage,
+  });
+  assert.equal(second.downloadUrl, first.downloadUrl);
+  assert.equal(fetchCount, 2);
+});
+

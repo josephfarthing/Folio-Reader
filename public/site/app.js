@@ -514,6 +514,92 @@
     applyControlHighlight(pinnedControl);
   }
 
+  // Sync website download links with the latest published GitHub Release
+  function renderReleaseMetadata(metaEl, info) {
+    if (!metaEl || !info) return;
+    metaEl.textContent = '';
+
+    const hasDetails = Boolean(info.version || info.assetSizeLabel);
+    if (!hasDetails) {
+      metaEl.appendChild(document.createTextNode('Latest release via '));
+      const fallbackLink = document.createElement('a');
+      fallbackLink.href = info.releaseUrl;
+      fallbackLink.target = '_blank';
+      fallbackLink.rel = 'noopener noreferrer';
+      fallbackLink.className = 'release-notes-link';
+      fallbackLink.textContent = 'GitHub Releases';
+      metaEl.appendChild(fallbackLink);
+      return;
+    }
+
+    const parts = [];
+    if (info.version) {
+      const verSpan = document.createElement('span');
+      verSpan.className = 'tabular';
+      verSpan.textContent = info.version;
+      parts.push(verSpan);
+    }
+    if (info.assetSizeLabel) {
+      const sizeSpan = document.createElement('span');
+      sizeSpan.className = 'tabular';
+      sizeSpan.textContent = info.assetSizeLabel;
+      parts.push(sizeSpan);
+    }
+
+    const notesLink = document.createElement('a');
+    notesLink.href = info.releaseUrl;
+    notesLink.target = '_blank';
+    notesLink.rel = 'noopener noreferrer';
+    notesLink.className = 'release-notes-link';
+    notesLink.textContent = 'Release notes';
+    parts.push(notesLink);
+
+    parts.forEach(function (node, idx) {
+      if (idx > 0) {
+        metaEl.appendChild(document.createTextNode(' · '));
+      }
+      metaEl.appendChild(node);
+    });
+  }
+
+  function syncGitHubRelease() {
+    const FR = window.FolioReleases;
+    if (!FR) return;
+
+    const repoSlug =
+      (document.body && document.body.dataset && document.body.dataset.githubRepo) ||
+      FR.DEFAULT_REPO;
+    const downloadLinks = Array.from(document.querySelectorAll('[data-release-download]'));
+    const heroBtn = document.getElementById('hero-download-btn');
+    const releaseMeta = document.getElementById('release-meta');
+
+    FR.fetchLatestGitHubRelease(repoSlug).then(function (info) {
+      if (!info) return;
+
+      downloadLinks.forEach(function (link) {
+        link.href = info.downloadUrl;
+        if (info.hasDirectAsset) {
+          link.removeAttribute('target');
+          link.removeAttribute('rel');
+        } else {
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+        }
+      });
+
+      if (heroBtn) {
+        if (info.hasDirectAsset && info.assetName && info.assetName.length <= 28) {
+          heroBtn.textContent = 'Download ' + info.assetName;
+        } else if (info.version) {
+          heroBtn.textContent = 'Download ' + info.version;
+        }
+      }
+
+      renderReleaseMetadata(releaseMeta, info);
+    });
+  }
+
   // Initial render with sample book so preview is immediately alive
   loadSampleBook();
+  syncGitHubRelease();
 })();

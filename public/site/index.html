@@ -10,7 +10,7 @@
     />
     <link rel="stylesheet" href="./style.css" />
   </head>
-  <body>
+  <body data-github-repo="josephfarthing/Folio-Reader">
     <header class="site-header">
       <div class="container header-inner">
         <a href="#top" class="brand-wordmark">Folio</a>
@@ -29,8 +29,9 @@
         </nav>
 
         <a
-          href="./downloads/Folio.pdx.zip"
-          download="Folio.pdx.zip"
+          href="https://github.com/josephfarthing/Folio-Reader/releases/latest"
+          id="header-download-btn"
+          data-release-download
           class="header-cta"
         >
           Download
@@ -56,15 +57,25 @@
 
               <div class="hero-actions">
                 <a
-                  href="./downloads/Folio.pdx.zip"
-                  download="Folio.pdx.zip"
+                  href="https://github.com/josephfarthing/Folio-Reader/releases/latest"
                   class="btn-primary"
                   id="hero-download-btn"
+                  data-release-download
                 >
                   Download Folio.pdx.zip
                 </a>
                 <a href="#converter" class="btn-secondary">Book Converter</a>
               </div>
+
+              <p class="hero-footnote" id="release-meta">
+                Latest release via
+                <a
+                  href="https://github.com/josephfarthing/Folio-Reader/releases/latest"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="release-notes-link"
+                >GitHub Releases</a>
+              </p>
             </div>
 
             <!-- Real 400x240 Playdate Recording -->
@@ -320,7 +331,7 @@
               <li class="step-row">
                 <h3 class="step-heading">1. Download</h3>
                 <p class="step-body">
-                  Download <span class="tabular">Folio.pdx.zip</span> at the top of this page.
+                  Download <span class="tabular">Folio.pdx.zip</span> from the latest release at the top of this page.
                 </p>
               </li>
               <li class="step-row">
@@ -692,6 +703,7 @@
       </div>
     </footer>
 
+    <script src="./releases.js"></script>
     <script src="./converter.js"></script>
     <script src="./app.js"></script>
   </body>

@@ -1,7 +1,7 @@
-Place your compiled Playdate bundle here as:
+No manual upload needed here!
 
-  Folio.pdx.zip
+The website's Download buttons now sync automatically with the latest GitHub
+Release on https://github.com/josephfarthing/Folio-Reader/releases.
 
-Overwrite the placeholder Folio.pdx.zip in this folder with your zipped
-Folio.pdx bundle (zip -r Folio.pdx.zip Folio.pdx). The Download button on
-index.html links directly to ./downloads/Folio.pdx.zip.
+Just attach Folio.pdx.zip (or Folio-<version>.pdx.zip) to your GitHub Release
+and the site updates itself automatically.

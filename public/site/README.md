@@ -24,5 +24,5 @@ Upload the contents of this folder (`index.html`, `style.css`, `releases.js`, `c
 
 - **App Download**: Direct download synced from GitHub Releases plus step-by-step Playdate sideloading instructions.
 - **Local Book Converter**: Converts `.epub`, `.txt`, `.md`, and `.html` files entirely inside the visitor's browser using native browser APIs (`DecompressionStream` / `CompressionStream` + HTML5 `<canvas>`). No files are ever uploaded to a server.
-  - **Reflowable `.pdb`**: Preserves chapters and optional soft hyphens for adjustable fonts and bookmarks on Playdate.
-  - **1-Bit Bitmap `.xtc` (XTC2)**: Pre-renders `400×224` Zlib-compressed 1-bit pages with a live Playdate screen preview.
+  - **Reflowable `.pdb`** *(recommended for standard Latin-script books alongside native `.epub`)*: Preserves chapters and optional soft hyphens so you can change fonts, sizes, and margins on Playdate.
+  - **1-Bit Bitmap `.xtc` (XTC2)** *(intended for non-Latin scripts & complex books)*: Pre-renders `400×224` Zlib-compressed 1-bit pages with built-in script presets (Japanese, Chinese, Korean, Arabic/Persian RTL, Hebrew RTL, Cyrillic/Greek, Devanagari, Thai), CJK-aware line wrapping, and local `.ttf`/`.otf`/`.woff2` font loading.

@@ -538,6 +538,21 @@ a {
   gap: 14px;
 }
 
+.custom-font-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 12px;
+}
+
+.custom-font-name {
+  font-size: 0.8rem;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .summary-bar {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

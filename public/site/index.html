@@ -8,7 +8,7 @@
       name="description"
       content="Folio is a native EPUB e-reader for Panic Playdate, with an optional in-browser converter for TXT, Markdown, HTML, and custom Folio formats."
     />
-    <link rel="stylesheet" href="./style.css?v=3" />
+    <link rel="stylesheet" href="./style.css?v=4" />
   </head>
   <body data-github-repo="josephfarthing/Folio-Reader">
     <header class="site-header">
@@ -104,9 +104,11 @@
           <div class="section-header">
             <h2 class="section-title">Book Converter</h2>
             <p class="section-desc">
-              Folio reads EPUB files directly on Playdate. Use this optional tool to pack
-              TXT, Markdown, HTML, or EPUB books into Folio’s custom formats for instant
-              opening or desktop fonts — nothing is uploaded.
+              Most books work best as native <strong>.epub</strong> or reflowable
+              <strong>.pdb</strong> so you can adjust fonts and sizes on Playdate. Use
+              <strong>1-Bit Pages (.xtc)</strong> specifically for non-Latin scripts
+              (Japanese, Chinese, Korean, Arabic, Hebrew, Cyrillic, Greek, Indic) or complex
+              custom-font books — everything runs locally in your browser.
             </p>
           </div>
 
@@ -172,8 +174,8 @@
                   </button>
                 </div>
                 <p id="format-caption" class="format-caption">
-                  Folio’s pre-indexed text format — opens instantly while letting you change
-                  fonts and sizes on Playdate.
+                  Recommended for most books — opens instantly while letting you change fonts,
+                  sizes, and margins on Playdate.
                 </p>
               </div>
 
@@ -193,12 +195,26 @@
               <div id="xtc-options" class="options-stack hidden">
                 <div class="two-col-fields">
                   <div>
-                    <label class="field-label" for="xtc-font-select">Typeface</label>
+                    <label class="field-label" for="xtc-font-select">Typeface &amp; Script</label>
                     <select id="xtc-font-select" class="select-input">
-                      <option value="serif-bold" selected>Literata Bold</option>
-                      <option value="serif-regular">Editorial Serif</option>
-                      <option value="slab-serif">Slab Serif</option>
-                      <option value="clean-sans">Clean Sans</option>
+                      <optgroup label="Non-Latin &amp; Global Scripts">
+                        <option value="ja-mincho">Japanese Serif (Mincho)</option>
+                        <option value="ja-gothic">Japanese Sans (Gothic)</option>
+                        <option value="zh-song">Chinese Serif (Songti)</option>
+                        <option value="zh-hei">Chinese Sans (Heiti)</option>
+                        <option value="ko-serif">Korean (Myungjo / Gothic)</option>
+                        <option value="arabic-naskh">Arabic / Persian (RTL)</option>
+                        <option value="hebrew-serif">Hebrew (RTL)</option>
+                        <option value="cyrillic-greek">Cyrillic &amp; Greek Serif</option>
+                        <option value="devanagari-sans">Devanagari / Indic</option>
+                        <option value="thai-sans">Thai</option>
+                      </optgroup>
+                      <optgroup label="Latin / Editorial">
+                        <option value="serif-bold" selected>Literata Bold</option>
+                        <option value="serif-regular">Editorial Serif</option>
+                        <option value="slab-serif">Slab Serif</option>
+                        <option value="clean-sans">Clean Sans</option>
+                      </optgroup>
                     </select>
                   </div>
                   <div>
@@ -218,18 +234,49 @@
                   </div>
                 </div>
 
-                <div>
-                  <span class="field-label">Spacing</span>
-                  <div class="segmented-control three-col" role="group" aria-label="Line spacing">
-                    <button type="button" class="segment-btn spacing-btn" data-spacing="tight" aria-pressed="false">
-                      Tight
-                    </button>
-                    <button type="button" class="segment-btn spacing-btn" data-spacing="normal" aria-pressed="true">
-                      Normal
-                    </button>
-                    <button type="button" class="segment-btn spacing-btn" data-spacing="airy" aria-pressed="false">
-                      Airy
-                    </button>
+                <div class="custom-font-row">
+                  <button type="button" id="xtc-custom-font-btn" class="btn-subtle">
+                    Load Local Font (.ttf / .otf)
+                  </button>
+                  <input
+                    id="xtc-custom-font-input"
+                    type="file"
+                    accept=".ttf,.otf,.woff,.woff2"
+                    hidden
+                  />
+                  <span class="field-hint custom-font-name" id="xtc-custom-font-name">
+                    Optional — uses OS script fonts by default
+                  </span>
+                </div>
+
+                <div class="two-col-fields">
+                  <div>
+                    <span class="field-label">Spacing</span>
+                    <div class="segmented-control three-col" role="group" aria-label="Line spacing">
+                      <button type="button" class="segment-btn spacing-btn" data-spacing="tight" aria-pressed="false">
+                        Tight
+                      </button>
+                      <button type="button" class="segment-btn spacing-btn" data-spacing="normal" aria-pressed="true">
+                        Normal
+                      </button>
+                      <button type="button" class="segment-btn spacing-btn" data-spacing="airy" aria-pressed="false">
+                        Airy
+                      </button>
+                    </div>
+                  </div>
+                  <div>
+                    <span class="field-label">Direction</span>
+                    <div class="segmented-control three-col" role="group" aria-label="Text direction">
+                      <button type="button" class="segment-btn dir-btn" data-dir="auto" aria-pressed="true">
+                        Auto
+                      </button>
+                      <button type="button" class="segment-btn dir-btn" data-dir="ltr" aria-pressed="false">
+                        LTR
+                      </button>
+                      <button type="button" class="segment-btn dir-btn" data-dir="rtl" aria-pressed="false">
+                        RTL
+                      </button>
+                    </div>
                   </div>
                 </div>
 
@@ -670,7 +717,7 @@
               </div>
               <div class="format-item">
                 <dt class="tabular">.xtc</dt>
-                <dd>Folio’s custom 1-bit bitmap format. Pre-rendered 400×224 page images made by the converter when you want desktop fonts or fixed layouts.</dd>
+                <dd>Specialized 1-bit bitmap format (400×224 pages). Intended for non-Latin scripts (Japanese, Chinese, Korean, Arabic, Hebrew, Cyrillic, Greek, Indic), custom desktop fonts, or fixed-layout books that go beyond Playdate’s built-in bitmap fonts.</dd>
               </div>
             </dl>
           </div>
@@ -706,8 +753,8 @@
       </div>
     </footer>
 
-    <script src="./releases.js?v=2"></script>
-    <script src="./converter.js?v=2"></script>
-    <script src="./app.js?v=2"></script>
+    <script src="./releases.js?v=4"></script>
+    <script src="./converter.js?v=4"></script>
+    <script src="./app.js?v=4"></script>
   </body>
 </html>

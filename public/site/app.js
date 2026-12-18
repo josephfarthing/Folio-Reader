@@ -20,10 +20,12 @@
     collapseNewlines: true,
     xtcStyle: {
       fontPreset: 'serif-bold',
+      customFontFamily: '',
       fontSize: 20,
       spacing: 'normal',
       margins: 'standard',
       indent: true,
+      direction: 'auto',
       threshold: 148,
     },
     pages: [],
@@ -50,9 +52,13 @@
     optSoftHyphens: document.getElementById('opt-soft-hyphens'),
     optCollapseLines: document.getElementById('opt-collapse-lines'),
     xtcFontSelect: document.getElementById('xtc-font-select'),
+    xtcCustomFontBtn: document.getElementById('xtc-custom-font-btn'),
+    xtcCustomFontInput: document.getElementById('xtc-custom-font-input'),
+    xtcCustomFontName: document.getElementById('xtc-custom-font-name'),
     xtcSizeRange: document.getElementById('xtc-size-range'),
     xtcSizeValue: document.getElementById('xtc-size-value'),
     spacingBtns: Array.from(document.querySelectorAll('.spacing-btn')),
+    dirBtns: Array.from(document.querySelectorAll('.dir-btn')),
     xtcThresholdRange: document.getElementById('xtc-threshold-range'),
     xtcThresholdValue: document.getElementById('xtc-threshold-value'),
     statChapters: document.getElementById('stat-chapters'),
@@ -196,7 +202,7 @@
     }
   }
 
-  function setFormat(nextFormat) {
+  function setFormat(nextFormat, skipReparse) {
     state.format = nextFormat;
     const isPdb = nextFormat === 'pdb';
     el.fmtPdbBtn.setAttribute('aria-pressed', String(isPdb));
@@ -204,12 +210,14 @@
     el.pdbOptions.classList.toggle('hidden', !isPdb);
     el.xtcOptions.classList.toggle('hidden', isPdb);
     el.formatCaption.textContent = isPdb
-      ? 'Folio’s pre-indexed text format — opens instantly while letting you change fonts and sizes on Playdate.'
-      : 'Folio’s pre-rendered 1-bit bitmap format — bakes your chosen desktop font into fixed 400×224 pages.';
+      ? 'Recommended for most books — opens instantly while letting you change fonts, sizes, and margins on Playdate.'
+      : 'Intended for non-Latin scripts (Japanese, Chinese, Korean, Arabic, Hebrew, Cyrillic, Greek, Indic) or complex custom-font books — bakes fixed 400×224 1-bit pages.';
 
-    reparseCurrentSource().catch(function (err) {
-      setStatus('Error: ' + err.message, 'error');
-    });
+    if (!skipReparse) {
+      reparseCurrentSource().catch(function (err) {
+        setStatus('Error: ' + err.message, 'error');
+      });
+    }
   }
 
   async function handleFileSelection(file) {
@@ -244,6 +252,9 @@
 
       await reparseCurrentSource();
 
+      const detected = FC.detectDocumentScript ? FC.detectDocumentScript(state.book.body) : null;
+      state.book.detectedScript = detected;
+
       el.titleInput.value = state.book.title;
       el.dropzoneTitle.textContent = file.name;
       el.dropzoneSub.textContent =
@@ -252,8 +263,31 @@
         state.book.chapters.length +
         ' chapter' +
         (state.book.chapters.length === 1 ? '' : 's');
-      el.sourceFormatLabel.textContent = state.book.sourceFormat.toUpperCase();
-      setStatus('Loaded "' + state.book.title + '".', 'success');
+      el.sourceFormatLabel.textContent =
+        detected && detected.isNonLatin
+          ? state.book.sourceFormat.toUpperCase() + ' · ' + detected.label
+          : state.book.sourceFormat.toUpperCase();
+
+      if (detected && detected.isNonLatin) {
+        state.xtcStyle.fontPreset = detected.recommendedFont;
+        if (el.xtcFontSelect) el.xtcFontSelect.value = detected.recommendedFont;
+        setFormat('xtc', true);
+        await reparseCurrentSource();
+        const presetLabel =
+          (FC.FONT_PRESETS[detected.recommendedFont] &&
+            FC.FONT_PRESETS[detected.recommendedFont].label) ||
+          detected.label;
+        setStatus(
+          'Detected ' +
+            detected.label +
+            ' text — switched to .xtc (' +
+            presetLabel +
+            ').',
+          'success'
+        );
+      } else {
+        setStatus('Loaded "' + state.book.title + '".', 'success');
+      }
     } catch (err) {
       setStatus(err && err.message ? err.message : 'Could not read that file.', 'error');
     }
@@ -380,6 +414,55 @@
     repaginateAndRender(false);
   });
 
+  if (el.xtcCustomFontBtn && el.xtcCustomFontInput) {
+    el.xtcCustomFontBtn.addEventListener('click', function () {
+      el.xtcCustomFontInput.click();
+    });
+
+    el.xtcCustomFontInput.addEventListener('change', async function (e) {
+      const file = e.target.files && e.target.files[0];
+      e.target.value = '';
+      if (!file) return;
+
+      if (typeof FontFace !== 'function' || !document.fonts) {
+        setStatus('Custom font loading is not supported in this browser.', 'error');
+        return;
+      }
+
+      try {
+        setStatus('Loading font ' + file.name + '…', 'idle');
+        const buf = await file.arrayBuffer();
+        const familyName = 'FolioCustom_' + Date.now();
+        const face = new FontFace(familyName, buf);
+        await face.load();
+        document.fonts.add(face);
+
+        state.xtcStyle.customFontFamily = familyName;
+        state.xtcStyle.fontPreset = 'custom';
+
+        let customOpt = el.xtcFontSelect.querySelector('option[value="custom"]');
+        const cleanLabel = file.name.replace(/\.(ttf|otf|woff2?)$/i, '').slice(0, 28);
+        if (!customOpt) {
+          customOpt = document.createElement('option');
+          customOpt.value = 'custom';
+          el.xtcFontSelect.insertBefore(customOpt, el.xtcFontSelect.firstChild);
+        }
+        customOpt.textContent = 'Custom: ' + cleanLabel;
+        el.xtcFontSelect.value = 'custom';
+        if (el.xtcCustomFontName) {
+          el.xtcCustomFontName.textContent = file.name;
+        }
+        repaginateAndRender(false);
+        setStatus('Loaded custom font "' + cleanLabel + '".', 'success');
+      } catch (err) {
+        setStatus(
+          'Could not load font: ' + (err && err.message ? err.message : 'Invalid font file'),
+          'error'
+        );
+      }
+    });
+  }
+
   el.xtcSizeRange.addEventListener('input', function () {
     state.xtcStyle.fontSize = Number(el.xtcSizeRange.value);
     el.xtcSizeValue.textContent = state.xtcStyle.fontSize + ' px';
@@ -392,6 +475,17 @@
       state.xtcStyle.spacing = next;
       el.spacingBtns.forEach(function (b) {
         b.setAttribute('aria-pressed', String(b.dataset.spacing === next));
+      });
+      repaginateAndRender(false);
+    });
+  });
+
+  el.dirBtns.forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      const next = btn.dataset.dir || 'auto';
+      state.xtcStyle.direction = next;
+      el.dirBtns.forEach(function (b) {
+        b.setAttribute('aria-pressed', String(b.dataset.dir === next));
       });
       repaginateAndRender(false);
     });

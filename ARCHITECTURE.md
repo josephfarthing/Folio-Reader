@@ -81,6 +81,9 @@ Registered in `eventHandler()` on `kEventInitLua`; cleaned up automatically on `
   - Pre-baked UTF-8 soft hyphens (`U+00AD`, `\xC2\xAD`) are preserved by `c_src/epub_bridge.c` and prioritized by `tryHyphenateWord()`.
 
 ### `.xtc` (Pre-Rendered 1-Bit Pages — XTC2 & XTC1)
+
+Intended specifically for **non-Latin scripts** (Japanese, Chinese, Korean, Arabic/Persian RTL, Hebrew RTL, Cyrillic, Greek, Devanagari, Thai), **custom desktop fonts**, and **complex or fixed-layout books** that cannot be rendered with Playdate's built-in 272-glyph bitmap `.fnt` tables. Standard Latin-script prose should use native `.epub` or reflowable `.pdb`.
+
 ```text
 XTC2: <JSON metadata>\n---XTC2---\n<uint32 offset, uint32 length>[pages]<zlib 1-bit frames...>
 XTC1: <JSON metadata>\n---XTC---\n<raw uncompressed 1-bit frames...>

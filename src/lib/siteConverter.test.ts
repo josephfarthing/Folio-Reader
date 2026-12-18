@@ -378,4 +378,79 @@ test('preview footer HUD places 2px progress bar flush at bottom edge below chap
   assert.equal(hud.progressBarW, 100);
 });
 
+test('detectDocumentScript identifies non-Latin scripts and recommends matching XTC font presets', () => {
+  const ja = FC.detectDocumentScript('吾輩は猫である。名前はまだ無い。どこで生れたかとんと見当がつかぬ。');
+  assert.equal(ja.script, 'ja');
+  assert.equal(ja.isNonLatin, true);
+  assert.equal(ja.isRtl, false);
+  assert.equal(ja.recommendedFont, 'ja-mincho');
+
+  const zh = FC.detectDocumentScript('天地玄黄，宇宙洪荒。日月盈昃，辰宿列张。寒来暑往，秋收冬藏。');
+  assert.equal(zh.script, 'zh');
+  assert.equal(zh.recommendedFont, 'zh-song');
+
+  const ko = FC.detectDocumentScript('하늘을 우러러 한 점 부끄럼이 없기를 잎새에 이는 바람에도 나는 괴로워했다.');
+  assert.equal(ko.script, 'ko');
+  assert.equal(ko.recommendedFont, 'ko-serif');
+
+  const ar = FC.detectDocumentScript('كان يا ما كان في قديم الزمان مدينة هادئة على ضفاف البحر الأبيض.');
+  assert.equal(ar.script, 'ar');
+  assert.equal(ar.isRtl, true);
+  assert.equal(ar.recommendedFont, 'arabic-naskh');
+
+  const he = FC.detectDocumentScript('בראשית ברא אלהים את השמים ואת הארץ והארץ היתה תהו ובהו.');
+  assert.equal(he.script, 'he');
+  assert.equal(he.isRtl, true);
+  assert.equal(he.recommendedFont, 'hebrew-serif');
+
+  const cyrl = FC.detectDocumentScript('Все счастливые семьи похожи друг на друга, каждая несчастливая семья несчастлива по-своему.');
+  assert.equal(cyrl.script, 'cyrl');
+  assert.equal(cyrl.recommendedFont, 'cyrillic-greek');
+
+  const latin = FC.detectDocumentScript('Call me Ishmael. Some years ago—never mind how long precisely.');
+  assert.equal(latin.script, 'latin');
+  assert.equal(latin.isNonLatin, false);
+});
+
+test('XTC typesetter wraps CJK without artificial spaces, respects kinsoku punctuation, and lays out Arabic RTL', () => {
+  // Deterministic monospace stub ctx: each character is 16px wide
+  const stubCtx = {
+    font: '',
+    measureText: (s: string) => ({ width: s.length * 16 }),
+  };
+
+  const jaLines = FC.wrapParagraphForCtx(
+    stubCtx,
+    '吾輩は猫である。名前はまだ無い。どこで生れたか見当がつかぬ。',
+    112, // 7 chars per line
+    0
+  );
+  assert.ok(jaLines.length >= 3);
+  for (const line of jaLines) {
+    assert.ok(!line.text.includes(' '), 'CJK lines must not gain artificial ASCII spaces');
+    assert.ok(
+      !/^[。、！？）」』]/.test(line.text),
+      `Line must not start with closing CJK punctuation: ${line.text}`
+    );
+  }
+
+  const arBook = FC.parseTextDocument(
+    '# الفصل الأول\n\nكان يا ما كان في قديم الزمان مدينة هادئة على ضفاف البحر.',
+    'arabic_story.txt',
+    { softHyphens: false, collapseNewlines: true }
+  );
+  const arLayout = FC.paginateBookForCanvas(
+    arBook,
+    { fontPreset: 'arabic-naskh', fontSize: 20, spacing: 'normal', margins: 'standard', direction: 'auto' },
+    stubCtx
+  );
+  assert.equal(arLayout.dir, 'rtl');
+  const bodyLine = arLayout.pages[0].lines.find((l: { isHeading: boolean }) => !l.isHeading);
+  assert.ok(bodyLine);
+  assert.equal(bodyLine.align, 'right');
+  assert.equal(bodyLine.dir, 'rtl');
+  assert.equal(bodyLine.x, FC.XTC_SCREEN_W - 16);
+});
+
+
 

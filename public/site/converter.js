@@ -23,26 +23,211 @@
 
   const FONT_PRESETS = {
     'serif-bold': {
-      label: 'Literata Bold (Default)',
+      label: 'Literata Bold (Latin)',
       weight: '600',
       family: '"Iowan Old Style", "Palatino Linotype", Georgia, serif',
+      dir: 'ltr',
     },
     'serif-regular': {
-      label: 'Editorial Serif',
+      label: 'Editorial Serif (Latin)',
       weight: '400',
       family: '"Iowan Old Style", "Palatino Linotype", Georgia, serif',
+      dir: 'ltr',
     },
     'slab-serif': {
-      label: 'Slab Serif',
+      label: 'Slab Serif (Latin)',
       weight: '500',
       family: 'Rockwell, "Courier Prime", Georgia, serif',
+      dir: 'ltr',
     },
     'clean-sans': {
-      label: 'Clean Sans',
+      label: 'Clean Sans (Latin)',
       weight: '500',
       family: '-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif',
+      dir: 'ltr',
+    },
+    'ja-mincho': {
+      label: 'Japanese Serif (Mincho)',
+      weight: '500',
+      family: '"Hiragino Mincho ProN", "Yu Mincho", "YuMincho", "Noto Serif CJK JP", "IPAexMincho", "MS PMincho", serif',
+      dir: 'ltr',
+    },
+    'ja-gothic': {
+      label: 'Japanese Sans (Gothic)',
+      weight: '500',
+      family: '"Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic", "Noto Sans CJK JP", "IPAexGothic", "Meiryo", sans-serif',
+      dir: 'ltr',
+    },
+    'zh-song': {
+      label: 'Chinese Serif (Songti)',
+      weight: '500',
+      family: '"Songti SC", "Songti TC", "STSong", "Noto Serif CJK SC", "SimSun", "PMingLiU", serif',
+      dir: 'ltr',
+    },
+    'zh-hei': {
+      label: 'Chinese Sans (Heiti)',
+      weight: '500',
+      family: '"PingFang SC", "PingFang TC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif',
+      dir: 'ltr',
+    },
+    'ko-serif': {
+      label: 'Korean (Myungjo / Gothic)',
+      weight: '500',
+      family: '"AppleMyungjo", "Batang", "Malgun Gothic", "Apple SD Gothic Neo", "Noto Serif CJK KR", "Noto Sans CJK KR", serif',
+      dir: 'ltr',
+    },
+    'arabic-naskh': {
+      label: 'Arabic / Persian (RTL)',
+      weight: '500',
+      family: '"Geeza Pro", "SF Arabic", "Noto Naskh Arabic", "Amiri", "Traditional Arabic", "Tahoma", serif',
+      dir: 'rtl',
+    },
+    'hebrew-serif': {
+      label: 'Hebrew (RTL)',
+      weight: '500',
+      family: '"New Peninim MT", "Arial Hebrew", "David", "Frank Ruhl Libre", "Noto Serif Hebrew", serif',
+      dir: 'rtl',
+    },
+    'cyrillic-greek': {
+      label: 'Cyrillic & Greek Serif',
+      weight: '500',
+      family: '"PT Serif", Georgia, "Times New Roman", "Noto Serif", "Liberation Serif", serif',
+      dir: 'ltr',
+    },
+    'devanagari-sans': {
+      label: 'Devanagari / Indic',
+      weight: '500',
+      family: '"Kohinoor Devanagari", "Devanagari Sangam MN", "Nirmala UI", "Noto Sans Devanagari", sans-serif',
+      dir: 'ltr',
+    },
+    'thai-sans': {
+      label: 'Thai',
+      weight: '500',
+      family: '"Thonburi", "Leelawadee UI", "Tahoma", "Noto Sans Thai", sans-serif',
+      dir: 'ltr',
     },
   };
+
+  const SCRIPT_TO_FONT = {
+    ja: 'ja-mincho',
+    zh: 'zh-song',
+    ko: 'ko-serif',
+    ar: 'arabic-naskh',
+    he: 'hebrew-serif',
+    cyrl: 'cyrillic-greek',
+    grek: 'cyrillic-greek',
+    deva: 'devanagari-sans',
+    thai: 'thai-sans',
+    latin: 'serif-bold',
+  };
+
+  const SCRIPT_LABELS = {
+    ja: 'Japanese',
+    zh: 'Chinese',
+    ko: 'Korean',
+    ar: 'Arabic / Persian',
+    he: 'Hebrew',
+    cyrl: 'Cyrillic',
+    grek: 'Greek',
+    deva: 'Devanagari',
+    thai: 'Thai',
+    latin: 'Latin',
+  };
+
+  /**
+   * Samples a document's text to detect non-Latin scripts and recommend an XTC font preset + direction.
+   */
+  function detectDocumentScript(text) {
+    const sample = (text || '').slice(0, 12000);
+    const counts = {
+      kana: 0,
+      han: 0,
+      hangul: 0,
+      arabic: 0,
+      hebrew: 0,
+      cyrillic: 0,
+      greek: 0,
+      devanagari: 0,
+      thai: 0,
+      latin: 0,
+    };
+
+    for (let i = 0; i < sample.length; i++) {
+      const cp = sample.charCodeAt(i);
+      if ((cp >= 0x3040 && cp <= 0x30ff) || (cp >= 0x31f0 && cp <= 0x31ff)) {
+        counts.kana++;
+      } else if ((cp >= 0x4e00 && cp <= 0x9fff) || (cp >= 0x3400 && cp <= 0x4dbf)) {
+        counts.han++;
+      } else if ((cp >= 0xac00 && cp <= 0xd7af) || (cp >= 0x1100 && cp <= 0x11ff)) {
+        counts.hangul++;
+      } else if (
+        (cp >= 0x0600 && cp <= 0x06ff) ||
+        (cp >= 0x0750 && cp <= 0x077f) ||
+        (cp >= 0xfb50 && cp <= 0xfdff) ||
+        (cp >= 0xfe70 && cp <= 0xfeff)
+      ) {
+        counts.arabic++;
+      } else if (cp >= 0x0590 && cp <= 0x05ff) {
+        counts.hebrew++;
+      } else if (cp >= 0x0400 && cp <= 0x04ff) {
+        counts.cyrillic++;
+      } else if (cp >= 0x0370 && cp <= 0x03ff) {
+        counts.greek++;
+      } else if (cp >= 0x0900 && cp <= 0x097f) {
+        counts.devanagari++;
+      } else if (cp >= 0x0e00 && cp <= 0x0e7f) {
+        counts.thai++;
+      } else if ((cp >= 0x0041 && cp <= 0x007a) || (cp >= 0x00c0 && cp <= 0x024f)) {
+        counts.latin++;
+      }
+    }
+
+    const cjkTotal = counts.kana + counts.han + counts.hangul;
+    const nonLatinCandidates = [
+      { id: 'ja', score: counts.kana > 3 ? counts.kana * 2 + counts.han : 0 },
+      { id: 'ko', score: counts.hangul },
+      { id: 'zh', score: counts.kana <= 3 && counts.hangul <= 3 ? counts.han : 0 },
+      { id: 'ar', score: counts.arabic },
+      { id: 'he', score: counts.hebrew },
+      { id: 'cyrl', score: counts.cyrillic },
+      { id: 'grek', score: counts.greek },
+      { id: 'deva', score: counts.devanagari },
+      { id: 'thai', score: counts.thai },
+    ];
+
+    let best = { id: 'latin', score: 0 };
+    for (let i = 0; i < nonLatinCandidates.length; i++) {
+      if (nonLatinCandidates[i].score > best.score) {
+        best = nonLatinCandidates[i];
+      }
+    }
+
+    const totalLetters =
+      counts.latin +
+      cjkTotal +
+      counts.arabic +
+      counts.hebrew +
+      counts.cyrillic +
+      counts.greek +
+      counts.devanagari +
+      counts.thai;
+    const isNonLatin =
+      best.id !== 'latin' &&
+      best.score >= 8 &&
+      (best.score >= counts.latin * 0.2 || totalLetters === best.score);
+
+    const script = isNonLatin ? best.id : 'latin';
+    const recommendedFont = SCRIPT_TO_FONT[script] || 'serif-bold';
+    const isRtl = script === 'ar' || script === 'he';
+
+    return {
+      script,
+      label: SCRIPT_LABELS[script] || 'Latin',
+      isNonLatin,
+      isRtl,
+      recommendedFont,
+    };
+  }
 
   const SPACING_MULT = {
     tight: 1.24,
@@ -693,46 +878,124 @@
    * 6. 400x224 TYPESETTER & LIVE 400x240 PLAYDATE 1-BIT SCREEN RENDERER
    * ========================================================================= */
   function getCanvasFontString(style, isHeading) {
-    const preset = FONT_PRESETS[style.fontPreset] || FONT_PRESETS['serif-bold'];
     const size = Math.max(15, Math.min(34, Math.round(style.fontSize || 20)));
-    const weight = isHeading ? '700' : preset.weight;
     const scaledSize = isHeading ? Math.min(36, Math.round(size * 1.12)) : size;
+    if (style && style.fontPreset === 'custom' && style.customFontFamily) {
+      const weight = isHeading ? '700' : '500';
+      return (
+        weight +
+        ' ' +
+        scaledSize +
+        'px "' +
+        style.customFontFamily.replace(/"/g, '') +
+        '", "Noto Serif CJK JP", "Noto Sans", serif'
+      );
+    }
+    const preset = FONT_PRESETS[(style && style.fontPreset) || 'serif-bold'] || FONT_PRESETS['serif-bold'];
+    const weight = isHeading ? '700' : preset.weight;
     return weight + ' ' + scaledSize + 'px ' + preset.family;
   }
 
+  function isCjkOrNoSpaceChar(cp) {
+    return (
+      (cp >= 0x3000 && cp <= 0x30ff) || // CJK punctuation, Hiragana, Katakana
+      (cp >= 0x3400 && cp <= 0x4dbf) || // CJK Ext A
+      (cp >= 0x4e00 && cp <= 0x9fff) || // CJK Unified Ideographs
+      (cp >= 0xf900 && cp <= 0xfaff) || // CJK Compatibility
+      (cp >= 0xff00 && cp <= 0xffef) || // Fullwidth forms
+      (cp >= 0x0e00 && cp <= 0x0e7f)    // Thai
+    );
+  }
+
+  // Characters that must stay attached to the preceding glyph (basic kinsoku shori)
+  const NO_LINE_START_RE = /^[。、．，！？：；」』）】》〉・ー〜….,!?;:)\]]$/;
+  // Opening brackets that should stay attached to the following glyph
+  const NO_LINE_END_RE = /^[（「『（【《〈([]$/;
+
+  /**
+   * Tokenizes a paragraph into breakable runs supporting both space-delimited scripts
+   * (Latin, Cyrillic, Greek, Arabic, Hebrew, Korean, Devanagari) and no-space scripts
+   * (Japanese, Chinese, Thai) without inserting artificial spaces between CJK glyphs.
+   */
+  function tokenizeForWrap(clean) {
+    const tokens = [];
+    let i = 0;
+    while (i < clean.length) {
+      const ch = clean[i];
+      if (/\s/.test(ch)) {
+        i++;
+        continue;
+      }
+
+      const cp = clean.charCodeAt(i);
+      if (isCjkOrNoSpaceChar(cp)) {
+        let cluster = ch;
+        i++;
+        // Attach opening bracket to the next character so it doesn't strand at line end
+        if (NO_LINE_END_RE.test(ch) && i < clean.length && !/\s/.test(clean[i])) {
+          cluster += clean[i];
+          i++;
+        }
+        // Attach trailing closing punctuation (kinsoku) to this glyph
+        while (i < clean.length && NO_LINE_START_RE.test(clean[i])) {
+          cluster += clean[i];
+          i++;
+        }
+        tokens.push({ text: cluster, spaceBefore: false });
+      } else {
+        const hadSpaceBefore = i > 0 && /\s/.test(clean[i - 1]);
+        let word = '';
+        while (i < clean.length && !/\s/.test(clean[i]) && !isCjkOrNoSpaceChar(clean.charCodeAt(i))) {
+          word += clean[i];
+          i++;
+        }
+        // Attach immediate CJK closing punctuation if a Latin word precedes it
+        while (i < clean.length && NO_LINE_START_RE.test(clean[i])) {
+          word += clean[i];
+          i++;
+        }
+        tokens.push({ text: word, spaceBefore: tokens.length > 0 && hadSpaceBefore });
+      }
+    }
+    return tokens;
+  }
+
   function wrapParagraphForCtx(ctx, text, maxWidth, firstLineIndent) {
-    const clean = text.replace(/\u00AD/g, '');
-    const words = clean.split(/\s+/).filter(Boolean);
-    if (words.length === 0) return [];
+    const clean = text.replace(/\u00AD/g, '').trim();
+    if (!clean) return [];
+
+    const tokens = tokenizeForWrap(clean);
+    if (tokens.length === 0) return [];
 
     const lines = [];
     let currentLine = '';
     let isFirst = true;
 
-    for (let i = 0; i < words.length; i++) {
-      const word = words[i];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
       const availWidth = isFirst ? maxWidth - firstLineIndent : maxWidth;
-      const candidate = currentLine ? currentLine + ' ' + word : word;
+      const sep = currentLine && tok.spaceBefore ? ' ' : '';
+      const candidate = currentLine ? currentLine + sep + tok.text : tok.text;
 
       if (ctx.measureText(candidate).width <= availWidth) {
         currentLine = candidate;
       } else if (!currentLine) {
-        // Hard-break an oversized word cleanly
+        // Hard-break an oversized single token cleanly
         let chunk = '';
-        for (let c = 0; c < word.length; c++) {
-          if (ctx.measureText(chunk + word[c]).width > availWidth && chunk.length > 0) {
+        for (let c = 0; c < tok.text.length; c++) {
+          if (ctx.measureText(chunk + tok.text[c]).width > availWidth && chunk.length > 0) {
             lines.push({ text: chunk, indent: isFirst ? firstLineIndent : 0 });
             isFirst = false;
-            chunk = word[c];
+            chunk = tok.text[c];
           } else {
-            chunk += word[c];
+            chunk += tok.text[c];
           }
         }
         currentLine = chunk;
       } else {
         lines.push({ text: currentLine, indent: isFirst ? firstLineIndent : 0 });
         isFirst = false;
-        currentLine = word;
+        currentLine = tok.text;
       }
     }
 
@@ -740,6 +1003,17 @@
       lines.push({ text: currentLine, indent: isFirst ? firstLineIndent : 0 });
     }
     return lines;
+  }
+
+  function resolveTextDirection(book, style) {
+    if (style && (style.direction === 'rtl' || style.direction === 'ltr')) {
+      return style.direction;
+    }
+    const preset = style && FONT_PRESETS[style.fontPreset];
+    if (preset && preset.dir === 'rtl') return 'rtl';
+    if (book && book.detectedScript && book.detectedScript.isRtl) return 'rtl';
+    if (book && book.body && detectDocumentScript(book.body).isRtl) return 'rtl';
+    return 'ltr';
   }
 
   function paginateBookForCanvas(book, style, measureCtx) {
@@ -752,6 +1026,7 @@
     const maxY = XTC_PAGE_H - marginBottom;
     const paraGap = Math.max(6, Math.round(lineHeight * 0.34));
     const indentPx = style.indent !== false ? Math.round(fontSize * 0.7) : 0;
+    const dir = resolveTextDirection(book, style);
 
     const rawParas = book.body
       .split(/\n{2,}/)
@@ -772,6 +1047,7 @@
         pages.push({
           lines: currentLines,
           chapterTitle: activeChapterTitle,
+          dir: dir,
         });
         currentLines = [];
       }
@@ -805,17 +1081,24 @@
         if (y + lineHeight > maxY && currentLines.length > 0) {
           pushPage();
         }
-        let lineX = marginX + wrapped[l].indent;
+        let lineX =
+          dir === 'rtl'
+            ? XTC_SCREEN_W - marginX - wrapped[l].indent
+            : marginX + wrapped[l].indent;
+        let align = dir === 'rtl' ? 'right' : 'left';
         if (isHeading) {
           const w = measureCtx.measureText(wrapped[l].text).width;
           if (w > headingMaxW) headingMaxW = w;
-          lineX = Math.max(marginX, Math.floor((XTC_SCREEN_W - w) / 2));
+          lineX = Math.floor(XTC_SCREEN_W / 2);
+          align = 'center';
         }
         const entry = {
           text: wrapped[l].text,
           x: lineX,
           y: y,
           isHeading: isHeading,
+          align: align,
+          dir: dir,
         };
         currentLines.push(entry);
         if (isHeading) headingLines.push(entry);
@@ -844,7 +1127,7 @@
     }
 
     if (pages.length === 0) {
-      pages.push({ lines: [], chapterTitle: book.title });
+      pages.push({ lines: [], chapterTitle: book.title, dir: dir });
     }
     if (pageChapters.length === 0) {
       pageChapters.push({ title: book.title, index: 1 });
@@ -854,6 +1137,7 @@
       pages,
       pageChapters,
       lineHeight,
+      dir,
     };
   }
 
@@ -869,11 +1153,15 @@
     for (let i = 0; i < page.lines.length; i++) {
       const line = page.lines[i];
       ctx.font = getCanvasFontString(style, line.isHeading);
+      ctx.direction = line.dir === 'rtl' ? 'rtl' : 'ltr';
+      ctx.textAlign = line.align || (line.dir === 'rtl' ? 'right' : 'left');
       ctx.fillText(line.text, line.x, line.y);
       if (line.rule) {
         ctx.fillRect(line.rule.x, line.rule.y, line.rule.w, 1);
       }
     }
+    ctx.direction = 'ltr';
+    ctx.textAlign = 'left';
 
     const imageData = ctx.getImageData(0, 0, XTC_SCREEN_W, XTC_PAGE_H);
     const packed = packRgbaTo1Bit(imageData.data, XTC_SCREEN_W, XTC_PAGE_H, style.threshold || 148, true);
@@ -1019,7 +1307,9 @@
     XTC_ROW_BYTES,
     XTC_PAGE_BYTES,
     FONT_PRESETS,
+    SCRIPT_TO_FONT,
     SAMPLE_BOOK,
+    detectDocumentScript,
     normalizeZipPath,
     parseZipCentralDirectory,
     readZipEntryBytes,
@@ -1034,6 +1324,8 @@
     compressZlibBytes,
     decompressZlibBytes,
     encodeXtc2Container,
+    wrapParagraphForCtx,
+    resolveTextDirection,
     paginateBookForCanvas,
     renderPageTo1BitData,
     computePreviewFooterLayout,

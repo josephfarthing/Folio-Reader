@@ -663,3 +663,154 @@ test('Library Recent sort, Mark Finished/Unread, and Reset Progress behave consi
   assert.equal(state['The Great Gatsby'].lastReadAt, 0);
   assert.equal(getBooksForTab(TAB_READING, library, state, [], {}, 'az').length, 0);
 });
+
+test('source/main.lua stays strictly under Playdate Lua 220-local chunk limit with balanced blocks and valid ui.* calls', () => {
+  const luaSrc = fs.readFileSync(path.resolve(process.cwd(), 'source/main.lua'), 'utf-8');
+
+  // Tokenize Lua identifiers/symbols while skipping comments and emitting placeholder string tokens
+  const tokens: { type: 'ident' | 'sym' | 'str'; val: string; line: number }[] = [];
+  let i = 0;
+  let line = 1;
+  while (i < luaSrc.length) {
+    const ch = luaSrc[i];
+    if (ch === '\n') {
+      line++;
+      i++;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t' || ch === '\r') {
+      i++;
+      continue;
+    }
+    // Comments: --[[ ... ]] or -- ...
+    if (ch === '-' && luaSrc[i + 1] === '-') {
+      if (luaSrc[i + 2] === '[' && luaSrc[i + 3] === '[') {
+        const endIdx = luaSrc.indexOf(']]', i + 4);
+        const stop = endIdx === -1 ? luaSrc.length : endIdx + 2;
+        for (let k = i; k < stop; k++) if (luaSrc[k] === '\n') line++;
+        i = stop;
+      } else {
+        while (i < luaSrc.length && luaSrc[i] !== '\n') i++;
+      }
+      continue;
+    }
+    // Quoted strings
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      const startLine = line;
+      i++;
+      while (i < luaSrc.length && luaSrc[i] !== quote) {
+        if (luaSrc[i] === '\\') i++;
+        else if (luaSrc[i] === '\n') line++;
+        i++;
+      }
+      i++;
+      tokens.push({ type: 'str', val: '', line: startLine });
+      continue;
+    }
+    // Long bracket strings [[ ... ]]
+    if (ch === '[' && luaSrc[i + 1] === '[') {
+      const startLine = line;
+      const endIdx = luaSrc.indexOf(']]', i + 2);
+      const stop = endIdx === -1 ? luaSrc.length : endIdx + 2;
+      for (let k = i; k < stop; k++) if (luaSrc[k] === '\n') line++;
+      i = stop;
+      tokens.push({ type: 'str', val: '', line: startLine });
+      continue;
+    }
+    // Identifiers / keywords
+    if (/[A-Za-z_]/.test(ch)) {
+      let j = i + 1;
+      while (j < luaSrc.length && /[A-Za-z0-9_]/.test(luaSrc[j])) j++;
+      tokens.push({ type: 'ident', val: luaSrc.slice(i, j), line });
+      i = j;
+      continue;
+    }
+    tokens.push({ type: 'sym', val: ch, line });
+    i++;
+  }
+
+  let depth = 0;
+  let topLevelLocals = 0;
+  const uiMethods = new Set<string>();
+  let forOrWhileExpectsDo = false;
+
+  for (let t = 0; t < tokens.length; t++) {
+    const tok = tokens[t];
+    const prev = t > 0 ? tokens[t - 1] : null;
+    const isFieldAccess = prev?.type === 'sym' && (prev.val === '.' || prev.val === ':');
+
+    // Collect `function ui.<name>` definitions
+    if (
+      tok.type === 'ident' &&
+      tok.val === 'function' &&
+      !isFieldAccess &&
+      tokens[t + 1]?.val === 'ui' &&
+      tokens[t + 2]?.val === '.' &&
+      tokens[t + 3]?.type === 'ident'
+    ) {
+      uiMethods.add(tokens[t + 3].val);
+    }
+
+    if (tok.type !== 'ident' || isFieldAccess) continue;
+
+    if (tok.val === 'local' && depth === 0) {
+      if (tokens[t + 1]?.type === 'ident' && tokens[t + 1].val === 'function') {
+        topLevelLocals += 1;
+      } else {
+        // Count comma-separated names before `=` or end of declaration
+        let k = t + 1;
+        while (k < tokens.length) {
+          if (tokens[k].type === 'ident') {
+            topLevelLocals += 1;
+            k++;
+            // Skip optional Lua 5.4 attribute like <const> or <close>
+            if (tokens[k]?.val === '<' && tokens[k + 2]?.val === '>') {
+              k += 3;
+            }
+          }
+          if (tokens[k]?.val === ',') {
+            k++;
+          } else {
+            break;
+          }
+        }
+      }
+    }
+
+    if (tok.val === 'for' || tok.val === 'while') {
+      depth += 1;
+      forOrWhileExpectsDo = true;
+    } else if (tok.val === 'do') {
+      if (forOrWhileExpectsDo) {
+        forOrWhileExpectsDo = false;
+      } else {
+        depth += 1;
+      }
+    } else if (tok.val === 'function' || tok.val === 'if' || tok.val === 'repeat') {
+      depth += 1;
+    } else if (tok.val === 'end' || tok.val === 'until') {
+      depth -= 1;
+      assert.ok(depth >= 0, `Unmatched '${tok.val}' at source/main.lua:${tok.line}`);
+    }
+  }
+
+  assert.equal(depth, 0, `Unbalanced block depth at EOF in source/main.lua (depth=${depth})`);
+  assert.ok(
+    topLevelLocals <= 195,
+    `source/main.lua has ${topLevelLocals} top-level locals (must stay <= 195, well below Playdate's 220 limit)`
+  );
+  assert.ok(uiMethods.size >= 20, `Expected >= 20 ui.* helpers, found ${uiMethods.size}`);
+
+  // Ensure none of the moved ui.* helpers are still called as bare globals/locals
+  for (let t = 0; t < tokens.length; t++) {
+    const tok = tokens[t];
+    if (tok.type !== 'ident' || !uiMethods.has(tok.val)) continue;
+    const prev = t > 0 ? tokens[t - 1] : null;
+    assert.ok(
+      prev?.type === 'sym' && prev.val === '.',
+      `Bare reference to moved ui helper '${tok.val}' at source/main.lua:${tok.line}`
+    );
+  }
+});
+

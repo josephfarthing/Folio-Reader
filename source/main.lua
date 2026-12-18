@@ -93,42 +93,11 @@ local EPUB_CACHE_VERSION <const> = 2
 local LIB_SORT_AZ <const> = 1
 local LIB_SORT_RECENT <const> = 2
 
--- Precomputed black-pixel horizontal runs for pure-Lua uncompressed XTC1 fallback.
--- Each byte value (0..254; 255 = all white, skipped via Lua pattern) maps to flat
--- `{ startBit, runLength, ... }` pairs in MSB-first order so `renderXtcPagePureLua`
--- draws spans with `fillRect` instead of per-pixel loops.
-local BYTE_BLACK_RUNS <const> = {}
-for b = 0, 254 do
-    local runs = {}
-    local inRun = false
-    local runStart = 0
-    for bitPos = 0, 7 do
-        local mask = 128 >> bitPos
-        local isBlack = ((b & mask) == 0)
-        if isBlack and not inRun then
-            inRun = true
-            runStart = bitPos
-        elseif not isBlack and inRun then
-            insert(runs, runStart)
-            insert(runs, bitPos - runStart)
-            inRun = false
-        end
-    end
-    if inRun then
-        insert(runs, runStart)
-        insert(runs, 8 - runStart)
-    end
-    BYTE_BLACK_RUNS[b] = runs
-end
-
 ----------------------------------------------------------------------
 -- 2. TYPOGRAPHY & DISPLAY PRESETS (173 PPI HARDWARE-CALIBRATED)
 ----------------------------------------------------------------------
-local sysNormalFont <const> = gfx.getSystemFont(gfx.font.kVariantNormal)
-local sysBoldFont <const>   = gfx.getSystemFont(gfx.font.kVariantBold)
-
-local uiRegularFont <const>  = gfx.font.new("fonts/folio/Folio-UI-Regular") or sysNormalFont
-local uiBoldFont <const>     = gfx.font.new("fonts/folio/Folio-UI-Bold") or sysBoldFont
+local uiRegularFont <const>  = gfx.font.new("fonts/folio/Folio-UI-Regular") or gfx.getSystemFont(gfx.font.kVariantNormal)
+local uiBoldFont <const>     = gfx.font.new("fonts/folio/Folio-UI-Bold") or gfx.getSystemFont(gfx.font.kVariantBold)
 local uiMetaFont <const>     = gfx.font.new("fonts/folio/Folio-UI-Meta") or uiRegularFont
 local uiHudLargeFont <const> = gfx.font.new("fonts/folio/Folio-HUD-Large") or uiBoldFont
 
@@ -352,26 +321,24 @@ local indexProgress = { curr = 0, total = 1 }
 -- tween is active, `updatePowerGovernor()` holds 50Hz; once the last tween
 -- finishes, `animWasRunning` forces one settled draw at exact target coords
 -- before letting the display drop to zero-SPI idle.
-local function makeTween(initial)
-    return { from = initial, to = initial, val = initial, startMs = 0, dur = 1, active = false }
-end
+local anim
+do
+    local function makeTween(initial)
+        return { from = initial, to = initial, val = initial, startMs = 0, dur = 1, active = false }
+    end
 
-local anim = {
-    libSelY   = makeTween(35),
-    tabX      = makeTween(0),
-    tabW      = makeTween(0),
-    tabInit   = false,
-    modalY    = makeTween(0),
-    listSelY  = makeTween(0),
-    listInit  = false,
-    bookmarkH = makeTween(0),
-}
+    anim = {
+        libSelY   = makeTween(35),
+        tabX      = makeTween(0),
+        tabW      = makeTween(0),
+        tabInit   = false,
+        modalY    = makeTween(0),
+        listSelY  = makeTween(0),
+        listInit  = false,
+        bookmarkH = makeTween(0),
+    }
+end
 local animWasRunning = false
-
-local function easeOutCubic(t)
-    local inv = 1 - t
-    return 1 - (inv * inv * inv)
-end
 
 local function evalTween(tw, now)
     if not tw.active then return tw.val end
@@ -382,7 +349,8 @@ local function evalTween(tw, now)
         return tw.val
     end
     local t = max(0, min(1, elapsed / tw.dur))
-    tw.val = tw.from + (tw.to - tw.from) * easeOutCubic(t)
+    local inv = 1 - t
+    tw.val = tw.from + (tw.to - tw.from) * (1 - (inv * inv * inv))
     return tw.val
 end
 
@@ -740,7 +708,10 @@ end
 ----------------------------------------------------------------------
 -- 6. EDITORIAL UI PRIMITIVES, SCROLLBAR & KEYBOARD OVERLAY
 ----------------------------------------------------------------------
-local function drawCard(x, y, w, h)
+-- UI / modal / scene render namespace (keeps top-level chunk locals well below Playdate's 220 limit).
+local ui = {}
+
+function ui.drawCard(x, y, w, h)
     gfx.setColor(gfx.kColorBlack)
     gfx.fillRoundRect(x + 3, y + 3, w, h, 5)
     gfx.setColor(gfx.kColorWhite)
@@ -751,7 +722,7 @@ local function drawCard(x, y, w, h)
     gfx.setLineWidth(1)
 end
 
-local function drawScrollBar(x, y, trackH, totalCount, visibleCount, scrollTop)
+function ui.drawScrollBar(x, y, trackH, totalCount, visibleCount, scrollTop)
     if totalCount <= visibleCount then return end
     gfx.setColor(gfx.kColorBlack)
     gfx.drawLine(x + 1, y, x + 1, y + trackH)
@@ -762,12 +733,12 @@ local function drawScrollBar(x, y, trackH, totalCount, visibleCount, scrollTop)
     gfx.fillRoundRect(x, thumbY, 3, thumbH, 1)
 end
 
-local function drawRowText(text, x, rowY, rowH)
+function ui.drawRowText(text, x, rowY, rowH)
     local ty = rowY + floor((rowH - UI_FONT_H) / 2)
     gfx.drawText(text, x, ty)
 end
 
-local function drawBottomHint(label)
+function ui.drawBottomHint(label)
     gfx.setColor(gfx.kColorWhite)
     gfx.fillRect(0, SCREEN_H - 24, SCREEN_W, 24)
     gfx.setColor(gfx.kColorBlack)
@@ -777,11 +748,11 @@ local function drawBottomHint(label)
     setUiFont()
 end
 
-local function drawKeyboardOverlay()
+function ui.drawKeyboardOverlay()
     if not pd.keyboard.isVisible() then return end
     setUiFont()
     local kx, ky, kw, kh = 8, 36, 204, 134
-    drawCard(kx, ky, kw, kh)
+    ui.drawCard(kx, ky, kw, kh)
 
     local title = keyboardPrompt.title ~= "" and keyboardPrompt.title or "New Folder"
     gfx.drawTextAligned("*" .. title .. "*", kx + floor(kw / 2), ky + 10, kTextAlignment.center)
@@ -846,7 +817,7 @@ local function isByteBookmarked(startByte, endByte)
     return false, nil
 end
 
-local function drawBookmarkRibbon(topY, ribbonH)
+function ui.drawBookmarkRibbon(topY, ribbonH)
     if ribbonH <= 1 then return end
     local notch = min(6, floor(ribbonH * 0.28))
     gfx.setColor(gfx.kColorBlack)
@@ -859,6 +830,8 @@ local function drawBookmarkRibbon(topY, ribbonH)
     )
 end
 
+local tryHyphenateWord
+do
 local COMMON_SUFFIXES <const> = {
     "tions", "sions", "ments", "nesses", "fuls", "less", "ship", "ward",
     "hood", "some", "like", "wise", "tion", "sion", "ment", "ness",
@@ -1005,7 +978,7 @@ end
 --   2. Existing ASCII hyphens or em-dashes (`U+2014` = `\226\128\148`) in compounds.
 --   3. English multi-point syllable heuristic (`getSyllableBreaks`) for plain `.txt`/`.epub`.
 -- Always picks the rightmost split whose `leftHalf` fits within `maxPixelWidth`.
-local function tryHyphenateWord(rawWord, maxPixelWidth, activeFont)
+function tryHyphenateWord(rawWord, maxPixelWidth, activeFont)
     if not state.hyphenate then return nil, nil end
     local measureFont = activeFont or readerFont
 
@@ -1078,6 +1051,7 @@ local function tryHyphenateWord(rawWord, maxPixelWidth, activeFont)
 
     return nil, nil
 end
+end
 
 local function readSafeChunk(startByte, length)
     if not bookFile or startByte > bookLength then return "" end
@@ -1102,39 +1076,70 @@ local function alignToWordBoundary(rawByte)
     return rawByte
 end
 
-local function renderXtcPagePureLua(pageNum, targetImage)
-    if not bookFile then return end
-    local targetOffset = textStartOffset + (pageNum - 1) * XTC_PAGE_BYTES
-    bookFile:seek(targetOffset)
-    local frame = bookFile:read(XTC_PAGE_BYTES)
-    if not frame or #frame < XTC_PAGE_BYTES then return end
-
-    gfx.pushContext(targetImage)
-    gfx.clear(gfx.kColorWhite)
-    gfx.setColor(gfx.kColorBlack)
-
-    local pos = 1
-    while pos <= XTC_PAGE_BYTES do
-        local s, e = find(frame, "[^\255]+", pos)
-        if not s then break end
-        for idx = s, e do
-            local b = byte(frame, idx)
-            local y = floor((idx - 1) / XTC_ROW_BYTES)
-            local baseX = ((idx - 1) % XTC_ROW_BYTES) * 8
-            if b == 0 then
-                gfx.fillRect(baseX, y, 8, 1)
-            else
-                local runs = BYTE_BLACK_RUNS[b]
-                for r = 1, #runs, 2 do
-                    gfx.fillRect(baseX + runs[r], y, runs[r + 1], 1)
-                end
+-- Precomputed black-pixel horizontal runs for pure-Lua uncompressed XTC1 fallback.
+-- Scoped inside `do ... end` so `BYTE_BLACK_RUNS` does not consume a top-level local slot.
+local renderXtcPagePureLua
+do
+    local BYTE_BLACK_RUNS <const> = {}
+    for b = 0, 254 do
+        local runs = {}
+        local inRun = false
+        local runStart = 0
+        for bitPos = 0, 7 do
+            local mask = 128 >> bitPos
+            local isBlack = ((b & mask) == 0)
+            if isBlack and not inRun then
+                inRun = true
+                runStart = bitPos
+            elseif not isBlack and inRun then
+                insert(runs, runStart)
+                insert(runs, bitPos - runStart)
+                inRun = false
             end
         end
-        pos = e + 1
+        if inRun then
+            insert(runs, runStart)
+            insert(runs, 8 - runStart)
+        end
+        BYTE_BLACK_RUNS[b] = runs
     end
-    gfx.popContext()
+
+    function renderXtcPagePureLua(pageNum, targetImage)
+        if not bookFile then return end
+        local targetOffset = textStartOffset + (pageNum - 1) * XTC_PAGE_BYTES
+        bookFile:seek(targetOffset)
+        local frame = bookFile:read(XTC_PAGE_BYTES)
+        if not frame or #frame < XTC_PAGE_BYTES then return end
+
+        gfx.pushContext(targetImage)
+        gfx.clear(gfx.kColorWhite)
+        gfx.setColor(gfx.kColorBlack)
+
+        local pos = 1
+        while pos <= XTC_PAGE_BYTES do
+            local s, e = find(frame, "[^\255]+", pos)
+            if not s then break end
+            for idx = s, e do
+                local b = byte(frame, idx)
+                local y = floor((idx - 1) / XTC_ROW_BYTES)
+                local baseX = ((idx - 1) % XTC_ROW_BYTES) * 8
+                if b == 0 then
+                    gfx.fillRect(baseX, y, 8, 1)
+                else
+                    local runs = BYTE_BLACK_RUNS[b]
+                    for r = 1, #runs, 2 do
+                        gfx.fillRect(baseX + runs[r], y, runs[r + 1], 1)
+                    end
+                end
+            end
+            pos = e + 1
+        end
+        gfx.popContext()
+    end
 end
 
+local renderPageToBuffer
+do
 local function isSceneBreakText(trimmed)
     if not trimmed or #trimmed == 0 then return false end
     if find(trimmed, "^%*%s*%*%s*%*$") then return true end
@@ -1344,7 +1349,7 @@ end
 --   - `contentEndY`: Y pixel below the last drawn line (plus paragraph break if on cut).
 --   - `stitchH`: `contentEndY - marginY`, used by `drawReader()` to stitch consecutive
 --     pages seamlessly during smooth crank scrolling with no double-margin gap.
-local function renderPageToBuffer(startByte, targetImage)
+function renderPageToBuffer(startByte, targetImage)
     if isXTC then
         local pageNum = max(1, min(bookLength, floor(startByte)))
         if usingCBlitter and folio_c and folio_c.readXtcPage then
@@ -1624,6 +1629,7 @@ local function renderPageToBuffer(startByte, targetImage)
 
     gfx.popContext()
     return meta
+end
 end
 
 -- Resolves the start address of the page immediately preceding `currPageMeta`:
@@ -2197,7 +2203,7 @@ local function computeTabLayout()
     return tabs, activeTab
 end
 
-local function updateModalListTween(targetRowY, animate)
+function ui.updateModalListTween(targetRowY, animate)
     local now = pd.getCurrentTimeMilliseconds()
     if not anim.listInit or not animate then
         anim.listInit = true
@@ -2207,9 +2213,9 @@ local function updateModalListTween(targetRowY, animate)
     end
 end
 
-local function drawAlertModal(now)
+function ui.drawAlertModal(now)
     local my = floor(evalTween(anim.modalY, now))
-    drawCard(26, 48 + my, 348, 140)
+    ui.drawCard(26, 48 + my, 348, 140)
     setUiFont()
     gfx.drawTextAligned("*Notice*", SCREEN_W / 2, 58 + my, kTextAlignment.center)
     gfx.drawLine(38, 82 + my, 362, 82 + my)
@@ -2219,6 +2225,13 @@ local function drawAlertModal(now)
     setUiFont()
 end
 
+function ui.finishTutorial()
+    state.tutorialSeen = true
+    flushStateToDisk()
+    closeModal()
+end
+
+do
 local TUTORIAL_CARDS <const> = {
     {
         title = "Welcome to Folio",
@@ -2251,12 +2264,6 @@ local TUTORIAL_CARDS <const> = {
         note  = "Data/<folio>/books/",
     },
 }
-
-local function finishTutorial()
-    state.tutorialSeen = true
-    flushStateToDisk()
-    closeModal()
-end
 
 local function drawTutorialArt(stepIdx, x, y, w, h)
     gfx.setColor(gfx.kColorWhite)
@@ -2358,12 +2365,12 @@ local function drawTutorialArt(stepIdx, x, y, w, h)
     setUiFont()
 end
 
-local function drawTutorialModal(now)
+function ui.drawTutorialModal(now)
     local my = floor(evalTween(anim.modalY, now))
     local stepIdx = max(1, min(TUTORIAL_STEP_COUNT, tutorialStep))
     local card = TUTORIAL_CARDS[stepIdx]
 
-    drawCard(14, 8 + my, 372, 224)
+    ui.drawCard(14, 8 + my, 372, 224)
 
     -- Header row: bold title + right-aligned step counter
     setUiFont()
@@ -2407,10 +2414,11 @@ local function drawTutorialModal(now)
     gfx.drawTextAligned(footerHint, SCREEN_W / 2, 198 + my, kTextAlignment.center)
     setUiFont()
 end
+end
 
-local function drawSettingsModal(now)
+function ui.drawSettingsModal(now)
     local my = floor(evalTween(anim.modalY, now))
-    drawCard(18, 10 + my, 364, 218)
+    ui.drawCard(18, 10 + my, 364, 218)
     setUiFont()
     gfx.drawTextAligned("*Typography & Display*", SCREEN_W / 2, 16 + my, kTextAlignment.center)
     gfx.drawLine(28, 39 + my, 372, 39 + my)
@@ -2453,7 +2461,7 @@ local function drawSettingsModal(now)
         if r then
             local ry = yStart + vis * rowPitch + my
             local labelStr = (idx == settingsSelectedRow) and ("*" .. r.label .. "*") or r.label
-            drawRowText(labelStr, 34, ry, rowH)
+            ui.drawRowText(labelStr, 34, ry, rowH)
             local valStr = r.disabled and r.val or ("< " .. r.val .. " >")
             local ty = ry + floor((rowH - UI_FONT_H) / 2)
             gfx.drawTextAligned(valStr, 358, ty, kTextAlignment.right)
@@ -2466,7 +2474,7 @@ local function drawSettingsModal(now)
     gfx.fillRoundRect(26, selY, 340, rowH, 4)
     gfx.setColor(gfx.kColorBlack)
 
-    drawScrollBar(371, 46 + my, 146, SETTINGS_ROW_COUNT, SETTINGS_VISIBLE_ROWS, settingsScrollTop)
+    ui.drawScrollBar(371, 46 + my, 146, SETTINGS_ROW_COUNT, SETTINGS_VISIBLE_ROWS, settingsScrollTop)
 
     gfx.drawLine(28, 198 + my, 372, 198 + my)
     setUiMetaFont()
@@ -2474,7 +2482,7 @@ local function drawSettingsModal(now)
     setUiFont()
 end
 
-local function getBookOptionRows(targetBook)
+function ui.getBookOptionRows(targetBook)
     local rows = {}
     if not targetBook then return rows end
     local bState = state.books[targetBook.title]
@@ -2493,15 +2501,15 @@ local function getBookOptionRows(targetBook)
     return rows
 end
 
-local function drawFolderModal(now)
+function ui.drawFolderModal(now)
     local targetBook = visibleBooks[selectedBookIdx]
     if not targetBook then return end
-    local rows = getBookOptionRows(targetBook)
+    local rows = ui.getBookOptionRows(targetBook)
     local totalRows = #rows
     if totalRows == 0 then return end
 
     local my = floor(evalTween(anim.modalY, now))
-    drawCard(36, 16 + my, 328, 206)
+    ui.drawCard(36, 16 + my, 328, 206)
     setUiFont()
     gfx.drawTextAligned("*Book Options*", SCREEN_W / 2, 24 + my, kTextAlignment.center)
     gfx.drawLine(48, 47 + my, 352, 47 + my)
@@ -2530,7 +2538,7 @@ local function drawFolderModal(now)
         if r then
             local fy = yStart + vis * rowPitch + my
             local text = (rowIdx == folderSelectedRow) and ("*" .. r.label .. "*") or r.label
-            drawRowText(text, 54, fy, rowH)
+            ui.drawRowText(text, 54, fy, rowH)
         end
     end
 
@@ -2539,7 +2547,7 @@ local function drawFolderModal(now)
     gfx.fillRoundRect(46, selY, 298, rowH, 4)
     gfx.setColor(gfx.kColorBlack)
 
-    drawScrollBar(352, 54 + my, 138, totalRows, FOLDER_VISIBLE_ROWS, folderScrollTop)
+    ui.drawScrollBar(352, 54 + my, 138, totalRows, FOLDER_VISIBLE_ROWS, folderScrollTop)
 
     setUiMetaFont()
     gfx.drawTextAligned("[A] Select · [B] Cancel", SCREEN_W / 2, 198 + my, kTextAlignment.center)
@@ -2549,7 +2557,7 @@ end
 -- Stores an in-memory jump-back anchor before any Chapter, Bookmark, or Fast Skim jump.
 -- Surfaced as the top row of both `MODAL_NAV` tabs (and swapped on return) so accidental
 -- jumps are 1-tap reversible; cleared automatically when opening another book.
-local function recordJumpOrigin(targetByte)
+function ui.recordJumpOrigin(targetByte)
     if not currentBook or not currPageMeta.startByte then return end
     if targetByte == currPageMeta.startByte then return end
     local pct = floor((currPageMeta.startByte / max(1, bookLength)) * 100)
@@ -2560,7 +2568,7 @@ local function recordJumpOrigin(targetByte)
     }
 end
 
-local function getNavModalItems()
+function ui.getNavModalItems()
     local items = {}
     if lastJumpPos then
         insert(items, {
@@ -2582,9 +2590,9 @@ local function getNavModalItems()
     return items
 end
 
-local function drawNavModal(now)
+function ui.drawNavModal(now)
     local my = floor(evalTween(anim.modalY, now))
-    drawCard(18, 12 + my, 364, 214)
+    ui.drawCard(18, 12 + my, 364, 214)
     setUiFont()
 
     -- Crisp larger tab header
@@ -2609,7 +2617,7 @@ local function drawNavModal(now)
     setUiFont()
     gfx.drawLine(28, 45 + my, 372, 45 + my)
 
-    local list = getNavModalItems()
+    local list = ui.getNavModalItems()
     if #list == 0 then
         local emptyMsg = (navTab == 1)
             and "No bookmarks yet.\nHold [B] while reading to mark."
@@ -2655,7 +2663,7 @@ local function drawNavModal(now)
         gfx.fillRoundRect(28, selY, 338, rowH, 4)
         gfx.setColor(gfx.kColorBlack)
 
-        drawScrollBar(371, 52 + my, 141, #list, NAV_VISIBLE_ROWS, navScrollTop)
+        ui.drawScrollBar(371, 52 + my, 141, #list, NAV_VISIBLE_ROWS, navScrollTop)
     end
 
     gfx.drawLine(28, 198 + my, 372, 198 + my)
@@ -2664,7 +2672,7 @@ local function drawNavModal(now)
     setUiFont()
 end
 
-local function drawLibrary(now)
+function ui.drawLibrary(now)
     gfx.clear(gfx.kColorWhite)
     setUiFont()
 
@@ -2767,25 +2775,25 @@ local function drawLibrary(now)
         gfx.fillRoundRect(10, selY, SCREEN_W - 24, rowH, 5)
         gfx.setColor(gfx.kColorBlack)
 
-        drawScrollBar(SCREEN_W - 8, 37, 170, #visibleBooks, LIB_VISIBLE_ROWS, libScrollTop)
+        ui.drawScrollBar(SCREEN_W - 8, 37, 170, #visibleBooks, LIB_VISIBLE_ROWS, libScrollTop)
     end
 
-    drawBottomHint("[A] Open · Hold [A] Options · [L/R] Tab")
+    ui.drawBottomHint("[A] Open · Hold [A] Options · [L/R] Tab")
 
     if activeModal == MODAL_FOLDER and visibleBooks[selectedBookIdx] then
-        drawFolderModal(now)
+        ui.drawFolderModal(now)
     elseif activeModal == MODAL_SETTINGS then
-        drawSettingsModal(now)
+        ui.drawSettingsModal(now)
     elseif activeModal == MODAL_ALERT then
-        drawAlertModal(now)
+        ui.drawAlertModal(now)
     elseif activeModal == MODAL_TUTORIAL then
-        drawTutorialModal(now)
+        ui.drawTutorialModal(now)
     end
 
-    drawKeyboardOverlay()
+    ui.drawKeyboardOverlay()
 end
 
-local function drawDynamicFooterHud()
+function ui.drawDynamicFooterHud()
     local hudH = getFooterHeight()
     if hudH == 0 then
         -- Hidden footer mode: clear bottom 16px strip cleanly
@@ -2849,12 +2857,12 @@ end
 --     bottom margin so lines flow continuously across the page break.
 --   - `scrollY > 0` (scrolling backward): clips `prev` above `seamY = clipMarginY + scrollY`
 --     and draws `curr` below it.
-local function drawReader(now)
+function ui.drawReader(now)
     if scrollY == 0 then
         pageBuffers.curr:draw(0, 0)
         local ribbonH = floor(evalTween(anim.bookmarkH, now))
-        drawBookmarkRibbon(0, ribbonH)
-        drawDynamicFooterHud()
+        ui.drawBookmarkRibbon(0, ribbonH)
+        ui.drawDynamicFooterHud()
     else
         if pendingPreRender then
             executePendingPreRender()
@@ -2892,12 +2900,12 @@ local function drawReader(now)
             pageBuffers.curr:draw(0, 0)
         end
         local ribbonH = floor(evalTween(anim.bookmarkH, now))
-        drawBookmarkRibbon(scrollY, ribbonH)
-        drawDynamicFooterHud()
+        ui.drawBookmarkRibbon(scrollY, ribbonH)
+        ui.drawDynamicFooterHud()
     end
 
     if isSkimming then
-        drawCard(40, 44, 320, 148)
+        ui.drawCard(40, 44, 320, 148)
         setUiFont()
         local pct = floor(skimRatio * 100)
         local targetPos = max(1, floor(skimRatio * bookLength))
@@ -2925,17 +2933,17 @@ local function drawReader(now)
     end
 
     if activeModal == MODAL_NAV then
-        drawNavModal(now)
+        ui.drawNavModal(now)
     elseif activeModal == MODAL_SETTINGS then
-        drawSettingsModal(now)
+        ui.drawSettingsModal(now)
     elseif activeModal == MODAL_ALERT then
-        drawAlertModal(now)
+        ui.drawAlertModal(now)
     elseif activeModal == MODAL_TUTORIAL then
-        drawTutorialModal(now)
+        ui.drawTutorialModal(now)
     end
 end
 
-local function adjustSettingOption(delta)
+function ui.adjustSettingOption(delta)
     if settingsSelectedRow == 1 then
         state.footerMode = ((state.footerMode - 1 + delta) % #FOOTER_MODES) + 1
     elseif settingsSelectedRow == 2 and state.footerMode ~= 5 then
@@ -2972,7 +2980,7 @@ local function adjustSettingOption(delta)
     end
 end
 
-local function switchShelfTab(nextTab)
+function ui.switchShelfTab(nextTab)
     if nextTab == currentTabIdx then return end
     local now = pd.getCurrentTimeMilliseconds()
     local prevX = evalTween(anim.tabX, now)
@@ -2985,7 +2993,7 @@ local function switchShelfTab(nextTab)
     refreshVisibleBooks()
 end
 
-local function moveSettingsSelection(nextRow)
+function ui.moveSettingsSelection(nextRow)
     local prevScroll = settingsScrollTop
     settingsSelectedRow = nextRow
     if settingsSelectedRow < settingsScrollTop then
@@ -2995,10 +3003,10 @@ local function moveSettingsSelection(nextRow)
     end
     settingsScrollTop = max(1, min(settingsScrollTop, SETTINGS_ROW_COUNT - SETTINGS_VISIBLE_ROWS + 1))
     local targetLocalY = 45 + (settingsSelectedRow - settingsScrollTop) * 30
-    updateModalListTween(targetLocalY, prevScroll == settingsScrollTop)
+    ui.updateModalListTween(targetLocalY, prevScroll == settingsScrollTop)
 end
 
-local function moveNavSelection(nextRow, listLen)
+function ui.moveNavSelection(nextRow, listLen)
     local prevScroll = navScrollTop
     navSelectedRow = max(1, min(max(1, listLen), nextRow))
     if navSelectedRow < navScrollTop then
@@ -3008,12 +3016,12 @@ local function moveNavSelection(nextRow, listLen)
     end
     navScrollTop = max(1, min(navScrollTop, max(1, listLen - NAV_VISIBLE_ROWS + 1)))
     local targetLocalY = 52 + (navSelectedRow - navScrollTop) * 36
-    updateModalListTween(targetLocalY, prevScroll == navScrollTop)
+    ui.updateModalListTween(targetLocalY, prevScroll == navScrollTop)
 end
 
-local function moveFolderSelection(nextRow)
+function ui.moveFolderSelection(nextRow)
     local targetBook = visibleBooks[selectedBookIdx]
-    local totalRows = max(1, #getBookOptionRows(targetBook))
+    local totalRows = max(1, #ui.getBookOptionRows(targetBook))
     local prevScroll = folderScrollTop
     folderSelectedRow = max(1, min(totalRows, nextRow))
     if folderSelectedRow < folderScrollTop then
@@ -3023,7 +3031,7 @@ local function moveFolderSelection(nextRow)
     end
     folderScrollTop = max(1, min(folderScrollTop, max(1, totalRows - FOLDER_VISIBLE_ROWS + 1)))
     local targetLocalY = 54 + (folderSelectedRow - folderScrollTop) * 28
-    updateModalListTween(targetLocalY, prevScroll == folderScrollTop)
+    ui.updateModalListTween(targetLocalY, prevScroll == folderScrollTop)
 end
 
 ----------------------------------------------------------------------
@@ -3100,9 +3108,9 @@ function pd.update()
     if isDirty then
         isDirty = false
         if scene == SCENE_LIBRARY then
-            drawLibrary(now)
+            ui.drawLibrary(now)
         elseif scene == SCENE_READER then
-            drawReader(now)
+            ui.drawReader(now)
         end
         pd.timer.updateTimers()
         return
@@ -3125,19 +3133,19 @@ function pd.AButtonDown()
         if tutorialStep < TUTORIAL_STEP_COUNT then
             tutorialStep = tutorialStep + 1
         else
-            finishTutorial()
+            ui.finishTutorial()
         end
         return
     end
     if activeModal == MODAL_SETTINGS then
-        adjustSettingOption(1)
+        ui.adjustSettingOption(1)
         return
     end
     if scene == SCENE_LIBRARY then
         if activeModal == MODAL_FOLDER then
             local targetBook = visibleBooks[selectedBookIdx]
             if targetBook then
-                local rows = getBookOptionRows(targetBook)
+                local rows = ui.getBookOptionRows(targetBook)
                 local chosen = rows[folderSelectedRow]
                 if chosen then
                     local bEntry = state.books[targetBook.title]
@@ -3193,11 +3201,11 @@ function pd.AButtonDown()
         aHoldTriggered = false
     elseif scene == SCENE_READER then
         if activeModal == MODAL_NAV then
-            local list = getNavModalItems()
+            local list = ui.getNavModalItems()
             local chosen = list[navSelectedRow]
             if chosen and chosen.byte then
                 local targetByte = chosen.byte
-                recordJumpOrigin(targetByte)
+                ui.recordJumpOrigin(targetByte)
                 closeModal()
                 pageLUT = { targetByte }
                 currentPageIdx = isXTC and targetByte or 1
@@ -3224,7 +3232,7 @@ function pd.BButtonDown()
     resetCrankAccum()
     wakeDisplay()
     if activeModal == MODAL_TUTORIAL then
-        finishTutorial()
+        ui.finishTutorial()
         return
     end
     if activeModal ~= MODAL_NONE then
@@ -3253,20 +3261,20 @@ function pd.upButtonDown()
     resetCrankAccum()
     wakeDisplay()
     if activeModal == MODAL_SETTINGS then
-        moveSettingsSelection(((settingsSelectedRow - 2) % SETTINGS_ROW_COUNT) + 1)
+        ui.moveSettingsSelection(((settingsSelectedRow - 2) % SETTINGS_ROW_COUNT) + 1)
         return
     end
     if scene == SCENE_LIBRARY then
         if activeModal == MODAL_FOLDER then
-            moveFolderSelection(folderSelectedRow - 1)
+            ui.moveFolderSelection(folderSelectedRow - 1)
         else
             selectedBookIdx = max(1, selectedBookIdx - 1)
             syncLibrarySelection(true)
         end
     elseif scene == SCENE_READER then
         if activeModal == MODAL_NAV then
-            local list = getNavModalItems()
-            moveNavSelection(navSelectedRow - 1, #list)
+            local list = ui.getNavModalItems()
+            ui.moveNavSelection(navSelectedRow - 1, #list)
         elseif activeModal == MODAL_NONE and not isSkimming then
             prevPage(false)
         end
@@ -3278,20 +3286,20 @@ function pd.downButtonDown()
     resetCrankAccum()
     wakeDisplay()
     if activeModal == MODAL_SETTINGS then
-        moveSettingsSelection((settingsSelectedRow % SETTINGS_ROW_COUNT) + 1)
+        ui.moveSettingsSelection((settingsSelectedRow % SETTINGS_ROW_COUNT) + 1)
         return
     end
     if scene == SCENE_LIBRARY then
         if activeModal == MODAL_FOLDER then
-            moveFolderSelection(folderSelectedRow + 1)
+            ui.moveFolderSelection(folderSelectedRow + 1)
         else
             selectedBookIdx = min(max(1, #visibleBooks), selectedBookIdx + 1)
             syncLibrarySelection(true)
         end
     elseif scene == SCENE_READER then
         if activeModal == MODAL_NAV then
-            local list = getNavModalItems()
-            moveNavSelection(navSelectedRow + 1, #list)
+            local list = ui.getNavModalItems()
+            ui.moveNavSelection(navSelectedRow + 1, #list)
         elseif activeModal == MODAL_NONE and not isSkimming then
             nextPage(false)
         end
@@ -3307,11 +3315,11 @@ function pd.leftButtonDown()
         return
     end
     if activeModal == MODAL_SETTINGS then
-        adjustSettingOption(-1)
+        ui.adjustSettingOption(-1)
         return
     end
     if scene == SCENE_LIBRARY and activeModal == MODAL_NONE then
-        switchShelfTab(max(-1, currentTabIdx - 1))
+        ui.switchShelfTab(max(-1, currentTabIdx - 1))
     elseif scene == SCENE_READER then
         if activeModal == MODAL_NAV then
             navTab = (navTab == 1) and 2 or 1
@@ -3334,7 +3342,7 @@ function pd.leftButtonUp()
             isSkimming = false
             local rawTarget = max(1, floor(skimRatio * bookLength + 0.5))
             local alignedTarget = isXTC and rawTarget or ((rawTarget <= 10) and 1 or alignToWordBoundary(rawTarget))
-            recordJumpOrigin(alignedTarget)
+            ui.recordJumpOrigin(alignedTarget)
             pageLUT = { alignedTarget }
             currentPageIdx = isXTC and alignedTarget or 1
             rebuildPageCache(alignedTarget)
@@ -3356,12 +3364,12 @@ function pd.rightButtonDown()
         return
     end
     if activeModal == MODAL_SETTINGS then
-        adjustSettingOption(1)
+        ui.adjustSettingOption(1)
         return
     end
     if scene == SCENE_LIBRARY and activeModal == MODAL_NONE then
         local maxTab = (#state.folders < MAX_CUSTOM_FOLDERS) and (#state.folders + 1) or #state.folders
-        switchShelfTab(min(maxTab, currentTabIdx + 1))
+        ui.switchShelfTab(min(maxTab, currentTabIdx + 1))
     elseif scene == SCENE_READER and activeModal == MODAL_NAV then
         navTab = (navTab == 1) and 2 or 1
         navSelectedRow = 1
@@ -3403,7 +3411,7 @@ function pd.cranked(change, _)
             wakeDisplay()
             local targetRow = max(1, min(SETTINGS_ROW_COUNT, settingsSelectedRow + ticks))
             if targetRow ~= settingsSelectedRow then
-                moveSettingsSelection(targetRow)
+                ui.moveSettingsSelection(targetRow)
             end
         end
         return
@@ -3413,7 +3421,7 @@ function pd.cranked(change, _)
         if ticks ~= 0 then
             wakeDisplay()
             if activeModal == MODAL_FOLDER then
-                moveFolderSelection(folderSelectedRow + ticks)
+                ui.moveFolderSelection(folderSelectedRow + ticks)
             else
                 selectedBookIdx = max(1, min(max(1, #visibleBooks), selectedBookIdx + ticks))
                 syncLibrarySelection(true)
@@ -3424,8 +3432,8 @@ function pd.cranked(change, _)
             local ticks = consumeMenuCrankTicks(change)
             if ticks ~= 0 then
                 wakeDisplay()
-                local list = getNavModalItems()
-                moveNavSelection(navSelectedRow + ticks, #list)
+                local list = ui.getNavModalItems()
+                ui.moveNavSelection(navSelectedRow + ticks, #list)
             end
         elseif isHoldingLeft and activeModal == MODAL_NONE then
             if abs(change) < CRANK_READ_DEADZONE then return end
@@ -3494,15 +3502,15 @@ function pd.gameWillPause()
         gfx.pushContext(menuImg)
         pageBuffers.curr:draw(0, 0)
         if isByteBookmarked(currPageMeta.startByte, currPageMeta.endByte) then
-            drawBookmarkRibbon(0, 24)
+            ui.drawBookmarkRibbon(0, 24)
         end
-        drawDynamicFooterHud()
+        ui.drawDynamicFooterHud()
 
         gfx.setColor(gfx.kColorWhite)
         gfx.setDitherPattern(0.25, gfx.image.kDitherTypeBayer4x4)
         gfx.fillRect(0, 0, 200, SCREEN_H)
 
-        drawCard(8, 16, 184, 206)
+        ui.drawCard(8, 16, 184, 206)
         setUiFont()
         gfx.drawTextInRect("*" .. currentBook.title .. "*", 18, 26, 164, 46, nil, "...")
         gfx.drawLine(18, 76, 182, 76)

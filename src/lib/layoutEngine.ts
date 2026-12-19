@@ -586,16 +586,25 @@ export function layoutForwardLines(
   let cursor = paraStart;
   let firstPara = true;
   let suppressNextIndent = isPrecededByHeadingOrBreak(body, paraStart);
+  let prevWasBlock = false;
+  let consecutiveBlanks = 0;
 
   while (cursor <= body.length && result.length < targetLineCount) {
     const nextNl = body.indexOf('\n', cursor);
     const paraEnd = nextNl === -1 ? body.length : nextNl;
     const paraText = body.slice(cursor, paraEnd);
 
-    if (paraText.length === 0 && suppressNextIndent) {
-      if (nextNl === -1) break;
-      cursor = nextNl + 1;
-      continue;
+    if (paraText.length === 0) {
+      consecutiveBlanks++;
+      const needsGap = !suppressNextIndent && (prevWasBlock || consecutiveBlanks >= 2);
+      if (!needsGap) {
+        if (nextNl === -1) break;
+        cursor = nextNl + 1;
+        continue;
+      }
+      prevWasBlock = false;
+    } else {
+      consecutiveBlanks = 0;
     }
 
     const isBlock = isHeadingParagraph(paraText) || isSceneBreakParagraph(paraText);
@@ -605,8 +614,10 @@ export function layoutForwardLines(
 
     if (isBlock) {
       suppressNextIndent = true;
+      prevWasBlock = false;
     } else if (stripInlineMarkers(paraText).trim().length > 0) {
       suppressNextIndent = false;
+      prevWasBlock = isBlockquoteParagraph(paraText) || isListItemParagraph(paraText);
     }
 
     if (firstPara) {
@@ -660,9 +671,23 @@ export function layoutBackwardLines(
     const paraText = body.slice(paraStart, actualEnd);
     const precededByBlock = isPrecededByHeadingOrBreak(body, paraStart);
 
-    if (paraText.length === 0 && precededByBlock) {
-      if (paraStart === 0) break;
-      continue;
+    if (paraText.length === 0) {
+      // Only emit a vertical blank spacer if preceded by a blockquote/list or another blank line
+      const prevLineEnd = paraStart - 2;
+      let keepSpacer = false;
+      if (!precededByBlock && prevLineEnd >= 0) {
+        if (body[prevLineEnd] === '\n') {
+          keepSpacer = true;
+        } else {
+          const prevLineStart = body.lastIndexOf('\n', prevLineEnd) + 1;
+          const prevLine = body.slice(prevLineStart, prevLineEnd + 1);
+          keepSpacer = isBlockquoteParagraph(prevLine) || isListItemParagraph(prevLine);
+        }
+      }
+      if (!keepSpacer) {
+        if (paraStart === 0) break;
+        continue;
+      }
     }
 
     const paraLines = wrapParagraph(paraText, paraStart, config, {

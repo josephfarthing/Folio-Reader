@@ -226,6 +226,7 @@ local state = {
     readSeq = 0,        -- Monotonic sequence counter for Recently Read sorting
     charsPerMin = 1350, -- Adaptive EMA reading pace for reflowable books
     pagesPerMin = 1.4,  -- Adaptive EMA reading pace for XTC2 books
+    battery = nil,      -- Empirical per-device battery drain model (calibrated over many page turns)
     lastBookPath = nil,
     tutorialSeen = false,
     folders = { "Favourites", "To Read" },
@@ -407,7 +408,7 @@ end
 -- Cache key for persisted `pageLUT`: any setting that changes how many bytes fit on
 -- a reflowable page invalidates the saved page-start table on next book load.
 local function getLayoutSignature()
-    return format("%d_%d_%d_%d_%s_%s",
+    return format("%d_%d_%d_%d_%s_%s_v2",
         state.fontFamilyIdx, state.fontSizeIdx, state.marginIdx, state.spacingIdx,
         tostring(state.hyphenate), tostring(state.hudLarge and (state.footerMode ~= 5)))
 end
@@ -564,6 +565,7 @@ local function loadState()
         if loaded.readSeq then state.readSeq = loaded.readSeq end
         if loaded.charsPerMin then state.charsPerMin = loaded.charsPerMin end
         if loaded.pagesPerMin then state.pagesPerMin = loaded.pagesPerMin end
+        if type(loaded.battery) == "table" then state.battery = loaded.battery end
         state.lastBookPath = loaded.lastBookPath
         if loaded.tutorialSeen ~= nil then state.tutorialSeen = loaded.tutorialSeen end
         state.folders = loaded.folders or { "Favourites", "To Read" }
@@ -572,6 +574,196 @@ local function loadState()
     end
     disp.setInverted(state.darkMode)
     applyTypographyMetrics()
+end
+
+----------------------------------------------------------------------
+-- 4B. EMPIRICAL, CONSERVATIVE BATTERY LIFE PREDICTOR
+----------------------------------------------------------------------
+-- Monitors real battery % drops across many page turns on this specific device.
+-- Never guesses before sufficient clean discharge data is collected; adapts over
+-- time as battery capacity changes and errs on the side of caution when displayed.
+local battery = {}
+do
+    local WIN_MIN_DROP_PCT <const>     = 2.0
+    local WIN_MIN_PAGES <const>        = 15
+    local WIN_MIN_ACTIVE_SEC <const>   = 180
+    local CAL_MIN_WINDOWS <const>      = 2
+    local CAL_MIN_DROP_PCT <const>     = 4.0
+    local CAL_MIN_PAGES <const>        = 30
+    local MIN_DWELL_SEC <const>        = 0.5
+    local MAX_DWELL_SEC <const>        = 180
+    local LONG_SLEEP_GAP_SEC <const>   = 12 * 3600
+    local CHARGE_RISE_PCT <const>      = 0.8
+    local MIN_PCT_PER_HR <const>       = 0.3
+    local MAX_PCT_PER_HR <const>       = 30.0
+    local RESERVE_BOTTOM_PCT <const>   = 5.0
+    local EARLY_SAFETY <const>         = 0.75
+    local STEADY_SAFETY <const>        = 0.80
+    local STEADY_WINDOWS <const>       = 6
+    local EMA_WORSE <const>            = 0.25
+    local EMA_BETTER <const>           = 0.15
+    local MAX_DISPLAY_HOURS <const>    = 99
+
+    local function resetOpenWindow(st, anchorPct, epochSec)
+        st.winStartPct = anchorPct
+        st.winPages = 0
+        st.winActiveSec = 0
+        st.lastTurnEpochSec = epochSec
+    end
+
+    function battery.ensureState()
+        if type(state.battery) ~= "table" then
+            state.battery = {
+                pctPerHour = nil,
+                pctPer100Pages = nil,
+                totalDropPct = 0,
+                totalPages = 0,
+                totalActiveSec = 0,
+                windowCount = 0,
+                winStartPct = nil,
+                winPages = 0,
+                winActiveSec = 0,
+                lastTurnEpochSec = nil,
+            }
+        else
+            local st = state.battery
+            st.totalDropPct = st.totalDropPct or 0
+            st.totalPages = st.totalPages or 0
+            st.totalActiveSec = st.totalActiveSec or 0
+            st.windowCount = st.windowCount or 0
+            st.winPages = st.winPages or 0
+            st.winActiveSec = st.winActiveSec or 0
+        end
+        return state.battery
+    end
+
+    function battery.getPowerSnapshot()
+        local pct = pd.getBatteryPercentage and pd.getBatteryPercentage() or 100
+        pct = max(0, min(100, pct))
+        local pwr = pd.getPowerStatus and pd.getPowerStatus() or nil
+        local isCharging = (pwr and (pwr.charging or pwr.USB)) and true or false
+        local epochSec = pd.getSecondsSinceEpoch and pd.getSecondsSinceEpoch() or nil
+        return pct, isCharging, epochSec
+    end
+
+    function battery.recordPageTurn()
+        local st = battery.ensureState()
+        local pct, isCharging, epochSec = battery.getPowerSnapshot()
+
+        if isCharging then
+            if st.winStartPct ~= nil or st.winPages > 0 then
+                resetOpenWindow(st, nil, epochSec)
+                stateDirty = true
+            end
+            return
+        end
+
+        if st.winStartPct == nil then
+            resetOpenWindow(st, pct, epochSec)
+            stateDirty = true
+            return
+        end
+
+        -- Device was charged since the previous turn (ignore minor <= 0.7% ADC bounce)
+        if pct >= st.winStartPct + CHARGE_RISE_PCT then
+            resetOpenWindow(st, pct, epochSec)
+            stateDirty = true
+            return
+        end
+
+        -- Guard against multi-day sleep/standby drain skewing active reading rate
+        if epochSec and st.lastTurnEpochSec and (epochSec - st.lastTurnEpochSec) > LONG_SLEEP_GAP_SEC then
+            if (st.winStartPct - pct) >= WIN_MIN_DROP_PCT and st.winPages < WIN_MIN_PAGES then
+                resetOpenWindow(st, pct, epochSec)
+                stateDirty = true
+                return
+            end
+        end
+
+        st.winPages = st.winPages + 1
+        if pageEnteredMs > 0 then
+            local dwellSec = (pd.getCurrentTimeMilliseconds() - pageEnteredMs) / 1000
+            if dwellSec >= MIN_DWELL_SEC and dwellSec <= MAX_DWELL_SEC then
+                st.winActiveSec = st.winActiveSec + dwellSec
+            end
+        end
+        st.lastTurnEpochSec = epochSec
+
+        local dropPct = st.winStartPct - pct
+        if dropPct >= WIN_MIN_DROP_PCT and st.winPages >= WIN_MIN_PAGES and st.winActiveSec >= WIN_MIN_ACTIVE_SEC then
+            local winHours = st.winActiveSec / 3600
+            local winPctPerHr = dropPct / winHours
+            local winPctPer100 = (dropPct / st.winPages) * 100
+
+            if winPctPerHr >= MIN_PCT_PER_HR and winPctPerHr <= MAX_PCT_PER_HR and winPctPer100 > 0 and winPctPer100 <= 150 then
+                st.windowCount = st.windowCount + 1
+                st.totalDropPct = st.totalDropPct + dropPct
+                st.totalPages = st.totalPages + st.winPages
+                st.totalActiveSec = st.totalActiveSec + st.winActiveSec
+
+                if not st.pctPerHour or not st.pctPer100Pages or st.windowCount == 1 then
+                    st.pctPerHour = winPctPerHr
+                    st.pctPer100Pages = winPctPer100
+                elseif st.windowCount <= 4 then
+                    local alpha = 1 / st.windowCount
+                    st.pctPerHour = st.pctPerHour * (1 - alpha) + winPctPerHr * alpha
+                    st.pctPer100Pages = st.pctPer100Pages * (1 - alpha) + winPctPer100 * alpha
+                else
+                    -- Asymmetric EMA: adapt faster when drain worsens (battery aging)
+                    local aHr = (winPctPerHr > st.pctPerHour) and EMA_WORSE or EMA_BETTER
+                    local aPg = (winPctPer100 > st.pctPer100Pages) and EMA_WORSE or EMA_BETTER
+                    st.pctPerHour = st.pctPerHour * (1 - aHr) + winPctPerHr * aHr
+                    st.pctPer100Pages = st.pctPer100Pages * (1 - aPg) + winPctPer100 * aPg
+                end
+            end
+
+            resetOpenWindow(st, pct, epochSec)
+            stateDirty = true
+        end
+    end
+
+    function battery.formatPauseStatus()
+        local st = battery.ensureState()
+        local pct, isCharging = battery.getPowerSnapshot()
+
+        if isCharging then return "Charging" end
+        if pct <= RESERVE_BOTTOM_PCT then return "Low" end
+
+        local calibrated = st.pctPerHour and st.pctPer100Pages
+            and st.windowCount >= CAL_MIN_WINDOWS
+            and st.totalDropPct >= CAL_MIN_DROP_PCT
+            and st.totalPages >= CAL_MIN_PAGES
+            and st.totalActiveSec >= WIN_MIN_ACTIVE_SEC
+        if not calibrated then
+            return "Learning..."
+        end
+
+        local usablePct = max(0, pct - RESERVE_BOTTOM_PCT)
+        local hoursByTime = usablePct / max(MIN_PCT_PER_HR, st.pctPerHour)
+        local avgPagesPerHr = max(10, min(300, (st.totalPages / max(1, st.totalActiveSec)) * 3600))
+        local pagesLeft = usablePct / max(0.01, st.pctPer100Pages / 100)
+        local hoursByPages = pagesLeft / avgPagesPerHr
+
+        local rawHours = min(hoursByTime, hoursByPages)
+        local safety = (st.windowCount >= STEADY_WINDOWS) and STEADY_SAFETY or EARLY_SAFETY
+        local safeHours = max(0, min(MAX_DISPLAY_HOURS, rawHours * safety))
+
+        if safeHours >= 10 then
+            return format("~%dh left", floor(safeHours))
+        elseif safeHours >= 1 then
+            local halfHours = floor(safeHours * 2)
+            local hrs = floor(halfHours / 2)
+            local mins = (halfHours % 2) * 30
+            if mins > 0 then
+                return format("~%dh %dm left", hrs, mins)
+            end
+            return format("~%dh left", hrs)
+        else
+            local mins = floor((safeHours * 60) / 15) * 15
+            if mins < 15 then return "<15m left" end
+            return format("~%dm left", mins)
+        end
+    end
 end
 
 ----------------------------------------------------------------------
@@ -1403,6 +1595,7 @@ function renderPageToBuffer(startByte, targetImage, stopBeforeByte, lineLog)
     end
     local rawChunk = readSafeChunk(startByte, maxRead)
     local maxH = lineLog and 1000000 or getReflowMaxH()
+    local lastLineH = readerFont:getHeight()
     local maxLineW = SCREEN_W - (config.marginX * 2)
 
     local leftMargin = inBlockquote and (config.marginX + 14) or (inListItem and (config.marginX + 16) or config.marginX)
@@ -1414,6 +1607,8 @@ function renderPageToBuffer(startByte, targetImage, stopBeforeByte, lineLog)
     local chunkLen = #rawChunk
     local lineStartPos = nil
     local blockStartPos = nil
+    local consecutiveBlankLines = 0
+    local prevWasBlock = false
 
     local function ensureBlockquoteRule(y)
         if doDraw and inBlockquote and bqBarDrawnY ~= y then
@@ -1422,8 +1617,11 @@ function renderPageToBuffer(startByte, targetImage, stopBeforeByte, lineLog)
         end
     end
 
-    while bytePos <= chunkLen and (cursorY + lineHeight <= maxH) do
-        local nlStart, nlEnd = find(rawChunk, "^\r?\n", bytePos)
+    while bytePos <= chunkLen and (cursorY + lastLineH <= maxH) do
+        local nlStart, nlEnd = find(rawChunk, "^[ \t]*\r?\n", bytePos)
+        if not nlStart then
+            nlStart, nlEnd = find(rawChunk, "^[ \t]*\r", bytePos)
+        end
         if nlStart then
             local nlBytePos = bytePos
             bytePos = nlEnd + 1
@@ -1433,12 +1631,21 @@ function renderPageToBuffer(startByte, targetImage, stopBeforeByte, lineLog)
                     lineStartPos = nil
                 end
                 cursorY = cursorY + lineHeight
-            elseif cursorY > config.marginY and not suppressNextIndent then
-                local gapH = floor(lineHeight * 0.35)
-                if lineLog then
-                    insert(lineLog, { startByte = startByte + nlBytePos - 1, height = gapH, isBlank = true })
+                prevWasBlock = inBlockquote or inListItem
+                consecutiveBlankLines = 0
+            else
+                consecutiveBlankLines = consecutiveBlankLines + 1
+                -- Keep prose paragraphs on a strict baseline grid (first-line indent marks
+                -- new paragraphs so pages never lose their bottom line mid-sentence). Only
+                -- add a vertical gap after unindented blocks or explicit extra blank lines.
+                if cursorY > config.marginY and not suppressNextIndent and (prevWasBlock or consecutiveBlankLines >= 2) then
+                    local gapH = floor(lineHeight * 0.35)
+                    if lineLog then
+                        insert(lineLog, { startByte = startByte + nlBytePos - 1, height = gapH, isBlank = true })
+                    end
+                    cursorY = cursorY + gapH
+                    prevWasBlock = false
                 end
-                cursorY = cursorY + gapH
             end
             inItalic = false
             inBold = false
@@ -1452,6 +1659,7 @@ function renderPageToBuffer(startByte, targetImage, stopBeforeByte, lineLog)
         else
             local spStart, spEnd = find(rawChunk, "^[ \t]+", bytePos)
             if spStart then bytePos = spEnd + 1 end
+            if bytePos > chunkLen then break end
 
             -- Editorial typography check at paragraph start: scene breaks, centered headings, blockquotes, lists
             local handledBlock = false
@@ -1498,7 +1706,7 @@ function renderPageToBuffer(startByte, targetImage, stopBeforeByte, lineLog)
                             cursorY = cursorY + topPad
                             local maxDrawnW = 0
                             for hi = 1, #hLines do
-                                if cursorY + lineHeight > maxH then break end
+                                if cursorY + lastLineH > maxH then break end
                                 local hl = hLines[hi]
                                 if doDraw then
                                     local hw = hFont:getTextWidth(hl)
@@ -1556,6 +1764,7 @@ function renderPageToBuffer(startByte, targetImage, stopBeforeByte, lineLog)
                 local wStart, wEnd, rawWord = find(rawChunk, "^([^ \t\r\n]+)", bytePos)
                 if not wStart then break end
 
+                local lineHasDrawn = (cursorX > leftMargin)
                 if isNewParagraph then
                     if not suppressNextIndent and not inBlockquote and not inListItem and sub(rawWord, 1, 1) ~= "*" then
                         cursorX = leftMargin + config.paraIndent
@@ -1586,6 +1795,8 @@ function renderPageToBuffer(startByte, targetImage, stopBeforeByte, lineLog)
                     end
 
                     local activeSpaceW = getFontForInlineStyle(nextIt, nextBd):getTextWidth(" ")
+                    consecutiveBlankLines = 0
+                    prevWasBlock = false
 
                     if cursorX + wordW <= rightLimit then
                         if lineLog and not lineStartPos then
@@ -1606,7 +1817,7 @@ function renderPageToBuffer(startByte, targetImage, stopBeforeByte, lineLog)
                         bytePos = wEnd + 1
                     else
                         -- Only hyphenate when a second line fits on this page; never split a word across a page break
-                        local canFitSecondLine = (cursorY + (lineHeight * 2) <= maxH)
+                        local canFitSecondLine = (cursorY + lineHeight + lastLineH <= maxH)
                         local leftHalf, rightHalf = nil, nil
                         if canFitSecondLine and uniformFont then
                             local availW = rightLimit - cursorX
@@ -1635,6 +1846,28 @@ function renderPageToBuffer(startByte, targetImage, stopBeforeByte, lineLog)
                             inItalic = nextIt
                             inBold = nextBd
                             bytePos = wEnd + 1
+                        elseif not lineHasDrawn then
+                            -- Oversized token at the start of an empty line: draw it in place
+                            -- rather than skipping the line blank (which would drop the bottom line).
+                            if leftMargin + wordW <= rightLimit then
+                                cursorX = leftMargin
+                            end
+                            if lineLog and not lineStartPos then
+                                lineStartPos = blockStartPos or wStart
+                                blockStartPos = nil
+                            end
+                            if doDraw then
+                                ensureBlockquoteRule(cursorY)
+                                if isPlain then
+                                    readerFont:drawText(cleanWord, cursorX, cursorY)
+                                else
+                                    drawStyledSegments(segments, cursorX, cursorY)
+                                end
+                            end
+                            cursorX = cursorX + wordW + activeSpaceW
+                            inItalic = nextIt
+                            inBold = nextBd
+                            bytePos = wEnd + 1
                         else
                             if lineLog and lineStartPos then
                                 insert(lineLog, { startByte = startByte + lineStartPos - 1, height = lineHeight })
@@ -1642,7 +1875,7 @@ function renderPageToBuffer(startByte, targetImage, stopBeforeByte, lineLog)
                             end
                             cursorY = cursorY + lineHeight
                             cursorX = leftMargin
-                            if cursorY + lineHeight <= maxH then
+                            if cursorY + lastLineH <= maxH then
                                 if lineLog then
                                     lineStartPos = blockStartPos or wStart
                                     blockStartPos = nil
@@ -1676,8 +1909,8 @@ function renderPageToBuffer(startByte, targetImage, stopBeforeByte, lineLog)
     local contentEndY = (cursorX > leftMargin) and (cursorY + lineHeight) or cursorY
     if contentEndY <= config.marginY then
         contentEndY = config.marginY + lineHeight
-    elseif cursorX == leftMargin and bytePos <= chunkLen and find(rawChunk, "^\r?\n", bytePos) then
-        -- Preserve paragraph break spacing when a blank line sits right on the page cut
+    elseif cursorX == leftMargin and bytePos <= chunkLen and find(rawChunk, "^\r?\n\r?\n", bytePos) then
+        -- Preserve explicit double-blank-line spacing when it sits right on the page cut
         contentEndY = contentEndY + floor(lineHeight * 0.35)
     end
     contentEndY = min(CONTENT_H, contentEndY)
@@ -1731,7 +1964,8 @@ end
 -- and verifies with a 1-page dry-run that zero visible bytes are lost before `targetByte`.
 function findPrevPageStartByte(targetByte)
     if targetByte <= 1 then return nil end
-    local availH = max(lineHeight, getReflowMaxH() - config.marginY)
+    local lastLineH = readerFont:getHeight()
+    local availH = max(lastLineH, getReflowMaxH() - config.marginY)
     local lineLog = {}
     local lookbacks = { 1400, 2800, 5200 }
 
@@ -1761,11 +1995,12 @@ function findPrevPageStartByte(targetByte)
     local bestIdx = lastContentIdx
     for idx = lastContentIdx, 1, -1 do
         local ln = lineLog[idx]
-        if usedH + ln.height <= availH then
+        local effH = (idx == lastContentIdx and not ln.isBlank and ln.height == lineHeight) and lastLineH or ln.height
+        if usedH + effH <= availH then
             if not ln.isBlank then
                 bestIdx = idx
             end
-            usedH = usedH + ln.height + (ln.topPad or 0)
+            usedH = usedH + effH + (ln.topPad or 0)
         else
             break
         end
@@ -1866,6 +2101,7 @@ local function nextPage(keepScrollRemainder)
 
     local advancedUnits = isXTC and 1 or max(1, nextPageMeta.startByte - currPageMeta.startByte)
     recordReadingPace(advancedUnits)
+    battery.recordPageTurn()
     pageEnteredMs = pd.getCurrentTimeMilliseconds()
 
     if isXTC then
@@ -1910,6 +2146,7 @@ local function prevPage(keepScrollRemainder)
         executePendingPreRender()
     end
 
+    battery.recordPageTurn()
     pageEnteredMs = pd.getCurrentTimeMilliseconds()
 
     if isXTC then
@@ -3702,7 +3939,7 @@ function pd.gameWillPause()
         setUiMetaFont()
         local bat = floor(pd.getBatteryPercentage()) .. "% Bat"
         gfx.drawText(bat, 18, 194)
-        gfx.drawTextAligned("4Hz Idle", 182, 194, kTextAlignment.right)
+        gfx.drawTextAligned(battery.formatPauseStatus(), 182, 194, kTextAlignment.right)
         setUiFont()
 
         gfx.popContext()
@@ -3714,6 +3951,7 @@ end
 
 function pd.gameWillResume()
     resetCrankAccum()
+    pageEnteredMs = pd.getCurrentTimeMilliseconds()
     wakeDisplay()
 end
 

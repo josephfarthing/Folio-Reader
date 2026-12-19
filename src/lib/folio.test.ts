@@ -66,6 +66,13 @@ import {
   XTC_SCREEN_W,
 } from './xtcAndEpub';
 import { stepTutorial, TUTORIAL_STEPS } from './tutorialSteps';
+import {
+  createInitialBatteryState,
+  formatConservativeHours,
+  isBatteryModelCalibrated,
+  predictBatteryRemaining,
+  recordBatteryPageTurn,
+} from './batteryPredictor';
 
 const fixedMeasure = (text: string) => text.length * 8;
 
@@ -845,6 +852,15 @@ test('source/main.lua stays strictly under Playdate Lua 220-local chunk limit wi
   // Ensure backward pagination uses exact dry-run reflow, never the old 650-byte heuristic
   assert.ok(luaSrc.includes('function findPrevPageStartByte('));
   assert.ok(!luaSrc.includes('currPageMeta.startByte - 650'));
+
+  // Ensure blank-last-line pagination fixes & empirical pause-menu battery prediction are wired in
+  assert.ok(luaSrc.includes('local lastLineH = readerFont:getHeight()'));
+  assert.ok(luaSrc.includes('"^[ \\t]*\\r?\\n"'));
+  assert.ok(luaSrc.includes('elseif not lineHasDrawn then'));
+  assert.ok(luaSrc.includes('battery.recordPageTurn()'));
+  assert.ok(luaSrc.includes('battery.formatPauseStatus()'));
+  assert.ok(luaSrc.includes('pd.getPowerStatus and pd.getPowerStatus()'));
+  assert.ok(luaSrc.includes('pd.getSecondsSinceEpoch and pd.getSecondsSinceEpoch()'));
 });
 
 test('layoutBackwardPage lands cleanly at the end of the previous chapter with zero lost text and zero 1-line drift', () => {
@@ -908,5 +924,140 @@ test('layoutBackwardPage lands cleanly at the end of the previous chapter with z
     .trim();
   assert.equal(gapBetweenPrevPages, '', `Lost text between two backward pages: "${gapBetweenPrevPages}"`);
 });
+
+test('baseline-grid paragraph pagination fills all lines consistently without blank bottom lines mid-sentence', () => {
+  const multiParaProse = [
+    'The first paragraph ends near the top of the page after just one short sentence.',
+    '',
+    'The second paragraph continues across many words so that it wraps across line two, line three, line four, line five, and well onto the next page without breaking.',
+    '',
+    'A third paragraph follows cleanly with first-line indentation and steady line rhythm.',
+  ].join('\n');
+
+  // XLarge-like Playdate vertical budget: 5 lines * 40px = 200px inside 210px viewport
+  const cfg = {
+    maxWidth: 368,
+    lineHeight: 40,
+    paraIndent: 14,
+    hyphenationEnabled: true,
+    measureText: (s: string) => s.length * 10,
+  };
+  const availH = 210;
+  const lines = layoutForwardLines(multiParaProse, 0, 12, cfg);
+
+  // Pack one page using the same height rule as the reader
+  let y = 0;
+  const page1: typeof lines = [];
+  for (const ln of lines) {
+    if (y + ln.height > availH && page1.length > 0) break;
+    page1.push(ln);
+    y += ln.height;
+  }
+
+  // Must fill all 5 lines instead of dropping to 4 lines due to a paragraph gap
+  assert.equal(page1.length, 5);
+  assert.ok(page1.every((l) => l.text.trim().length > 0));
+  // Paragraph 2 still starts with first-line indentation
+  const para2Start = page1.find((l) => l.text.startsWith('The second paragraph'));
+  assert.ok(para2Start);
+  assert.equal(para2Start.isParagraphStart, true);
+
+  // Explicit double blank line (\n\n\n) still emits a structural spacer
+  const withExplicitBreak = 'First section.\n\n\nSecond section.';
+  const breakLines = layoutForwardLines(withExplicitBreak, 0, 10, cfg);
+  assert.ok(breakLines.some((l) => l.text === '' && l.height > 0));
+});
+
+test('empirical battery predictor waits for real page-turn data, ignores charging/outliers, adapts to aging, and errs conservatively', () => {
+  let st = createInitialBatteryState();
+
+  // 0 turns: never guesses — reports Learning...
+  assert.equal(isBatteryModelCalibrated(st), false);
+  assert.equal(predictBatteryRemaining(st, 85, false).label, 'Learning...');
+  assert.equal(predictBatteryRemaining(st, 85, true).label, 'Charging');
+
+  // Simulate 15 turns with only 1.5% drop (below 2% window threshold): still Learning...
+  let pct = 90.0;
+  let epoch = 1_700_000_000;
+  st = recordBatteryPageTurn(st, { batteryPct: pct, isCharging: false, dwellSec: 30, epochSec: epoch });
+  for (let i = 1; i <= 15; i++) {
+    pct -= 0.1;
+    epoch += 30;
+    st = recordBatteryPageTurn(st, { batteryPct: pct, isCharging: false, dwellSec: 30, epochSec: epoch });
+  }
+  assert.equal(st.windowCount, 0);
+  assert.equal(predictBatteryRemaining(st, pct, false).label, 'Learning...');
+
+  // Minor ADC bounce (+0.4%) must NOT discard the in-progress window
+  st = recordBatteryPageTurn(st, { batteryPct: pct + 0.4, isCharging: false, dwellSec: 30, epochSec: epoch + 30 });
+  assert.ok(st.winPages >= 15);
+
+  // Charging resets open window cleanly without corrupting learned model
+  const chargingSt = recordBatteryPageTurn(st, { batteryPct: pct + 2.0, isCharging: true, dwellSec: 30, epochSec: epoch + 60 });
+  assert.equal(chargingSt.winStartPct, null);
+  assert.equal(chargingSt.winPages, 0);
+
+  // Run 2 clean discharge windows on a fresh device: 2.5% drop over 25 turns * 72s = 30 min (5.0%/hr)
+  st = createInitialBatteryState();
+  pct = 90.0;
+  epoch = 1_700_000_000;
+  st = recordBatteryPageTurn(st, { batteryPct: pct, isCharging: false, dwellSec: 0, epochSec: epoch });
+  for (let w = 0; w < 2; w++) {
+    for (let i = 0; i < 25; i++) {
+      pct -= 0.1;
+      epoch += 72;
+      st = recordBatteryPageTurn(st, { batteryPct: pct, isCharging: false, dwellSec: 72, epochSec: epoch });
+    }
+    if (w === 0) {
+      // After only 1 window, still waits for a second clean window before displaying a time estimate
+      assert.equal(st.windowCount, 1);
+      assert.equal(predictBatteryRemaining(st, pct, false).label, 'Learning...');
+    }
+  }
+
+  assert.equal(st.windowCount, 2);
+  assert.equal(isBatteryModelCalibrated(st), true);
+
+  // At 85% remaining with 5%/hr true drain:
+  // raw naive time would be 85 / 5 = 17.0h; conservative (reserve 5% -> 80% / 5 * 0.75 = 12.0h)
+  const pred = predictBatteryRemaining(st, 85, false);
+  assert.equal(pred.status, 'ready');
+  assert.ok(pred.conservativeHours !== null && pred.conservativeHours <= 12.2 && pred.conservativeHours >= 11.5);
+  assert.equal(pred.label, '~12h left');
+
+  // Multi-day sleep with shelf drain (only 2 turns, 5% drop over 48 hours) must NOT corrupt pctPerHour
+  const rateBeforeSleep = st.pctPerHour!;
+  epoch += 48 * 3600;
+  pct -= 5.0;
+  st = recordBatteryPageTurn(st, { batteryPct: pct, isCharging: false, dwellSec: 40, epochSec: epoch });
+  assert.equal(st.pctPerHour, rateBeforeSleep);
+
+  // Battery aging: later windows drain twice as fast (10%/hr) -> learned rate adapts upward,
+  // reducing predicted remaining hours significantly
+  for (let w = 0; w < 6; w++) {
+    for (let i = 0; i < 20; i++) {
+      pct -= 0.15;
+      epoch += 54;
+      st = recordBatteryPageTurn(st, { batteryPct: pct, isCharging: false, dwellSec: 54, epochSec: epoch });
+    }
+    // Recharge between cycles to keep pct in realistic mid-band
+    if (pct < 20) {
+      pct = 85;
+      epoch += 3600;
+      st = recordBatteryPageTurn(st, { batteryPct: pct, isCharging: false, dwellSec: 30, epochSec: epoch });
+    }
+  }
+  const agedPred = predictBatteryRemaining(st, 85, false);
+  assert.ok(agedPred.conservativeHours !== null && agedPred.conservativeHours < pred.conservativeHours! - 2);
+
+  // Low battery & conservative rounding formatting checks
+  assert.equal(predictBatteryRemaining(st, 5, false).label, 'Low');
+  assert.equal(formatConservativeHours(14.9), '~14h left');
+  assert.equal(formatConservativeHours(4.85), '~4h 30m left');
+  assert.equal(formatConservativeHours(4.4), '~4h left');
+  assert.equal(formatConservativeHours(0.9), '~45m left');
+  assert.equal(formatConservativeHours(0.15), '<15m left');
+});
+
 
 

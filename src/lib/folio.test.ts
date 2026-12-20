@@ -21,10 +21,13 @@ import {
 } from '../types';
 import {
   findCurrentChapter,
+  findCurrentChapterIndex,
   formatChapterRemainingTime,
   formatRemainingTime,
+  getNavInitialSelectedIndex,
   parseBookContent,
   updateReadingPaceEma,
+  wrapListIndex,
 } from './pdbParser';
 import {
   findSuffixHyphenBreak,
@@ -861,6 +864,17 @@ test('source/main.lua stays strictly under Playdate Lua 220-local chunk limit wi
   assert.ok(luaSrc.includes('battery.formatPauseStatus()'));
   assert.ok(luaSrc.includes('pd.getPowerStatus and pd.getPowerStatus()'));
   assert.ok(luaSrc.includes('pd.getSecondsSinceEpoch and pd.getSecondsSinceEpoch()'));
+
+  // Ensure current chapter highlighting & Up/Down list wrap-around are wired in source/main.lua
+  assert.ok(luaSrc.includes('function ui.getCurrentChapterIdx('));
+  assert.ok(luaSrc.includes('function ui.focusNavTab('));
+  assert.ok(luaSrc.includes('isCurrent = (navTab == 2 and i == curChapIdx)'));
+  assert.ok(luaSrc.includes('((selectedBookIdx - 2) % #visibleBooks) + 1'));
+  assert.ok(luaSrc.includes('(selectedBookIdx % #visibleBooks) + 1'));
+  assert.ok(luaSrc.includes('((folderSelectedRow - 2) % totalRows) + 1'));
+  assert.ok(luaSrc.includes('(folderSelectedRow % totalRows) + 1'));
+  assert.ok(luaSrc.includes('((navSelectedRow - 2) % #list) + 1'));
+  assert.ok(luaSrc.includes('(navSelectedRow % #list) + 1'));
 });
 
 test('layoutBackwardPage lands cleanly at the end of the previous chapter with zero lost text and zero 1-line drift', () => {
@@ -1058,6 +1072,40 @@ test('empirical battery predictor waits for real page-turn data, ignores chargin
   assert.equal(formatConservativeHours(0.9), '~45m left');
   assert.equal(formatConservativeHours(0.15), '<15m left');
 });
+
+test('chapters menu pre-selects active chapter and Up/Down navigation wraps cleanly across list bounds', () => {
+  const chapters = [
+    { title: 'Chapter 1', index: 0, rawByteIndex: 1 },
+    { title: 'Chapter 2', index: 1200, rawByteIndex: 1201 },
+    { title: 'Chapter 3', index: 2600, rawByteIndex: 2601 },
+    { title: 'Chapter 4', index: 4200, rawByteIndex: 4201 },
+  ];
+
+  // Active chapter index resolution across positions
+  assert.equal(findCurrentChapterIndex([], 500), -1);
+  assert.equal(findCurrentChapterIndex(chapters, 0), 0);
+  assert.equal(findCurrentChapterIndex(chapters, 1199), 0);
+  assert.equal(findCurrentChapterIndex(chapters, 1200), 1);
+  assert.equal(findCurrentChapterIndex(chapters, 3100), 2);
+  assert.equal(findCurrentChapterIndex(chapters, 9000), 3);
+
+  // Initial nav selection highlights active chapter on Chapters tab (accounting for jump-back row)
+  assert.equal(getNavInitialSelectedIndex('bookmarks', chapters, 3100, false), 0);
+  assert.equal(getNavInitialSelectedIndex('bookmarks', chapters, 3100, true), 0);
+  assert.equal(getNavInitialSelectedIndex('chapters', chapters, 3100, false), 2);
+  assert.equal(getNavInitialSelectedIndex('chapters', chapters, 3100, true), 3);
+  assert.equal(getNavInitialSelectedIndex('chapters', [], 3100, false), 0);
+
+  // Wrap-around list index helper loops top <-> bottom and handles edge lengths
+  assert.equal(wrapListIndex(0, -1, 7), 6);
+  assert.equal(wrapListIndex(6, 1, 7), 0);
+  assert.equal(wrapListIndex(2, 1, 7), 3);
+  assert.equal(wrapListIndex(2, -1, 7), 1);
+  assert.equal(wrapListIndex(0, -1, 1), 0);
+  assert.equal(wrapListIndex(0, 1, 1), 0);
+  assert.equal(wrapListIndex(0, 1, 0), 0);
+});
+
 
 
 

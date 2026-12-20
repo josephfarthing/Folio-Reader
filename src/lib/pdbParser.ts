@@ -169,15 +169,38 @@ export function formatChapterRemainingTime(
   return `${minsRemaining}m in ch.`;
 }
 
-export function findCurrentChapter(chapters: Chapter[], charIndex: number): string | null {
-  if (chapters.length === 0) return null;
-  let current = chapters[0].title;
+export function findCurrentChapterIndex(chapters: Chapter[], charIndex: number): number {
+  if (chapters.length === 0) return -1;
+  let currentIdx = 0;
   for (let i = 0; i < chapters.length; i++) {
     if (chapters[i].index <= charIndex) {
-      current = chapters[i].title;
+      currentIdx = i;
     } else {
       break;
     }
   }
-  return current;
+  return currentIdx;
 }
+
+export function findCurrentChapter(chapters: Chapter[], charIndex: number): string | null {
+  const idx = findCurrentChapterIndex(chapters, charIndex);
+  return idx >= 0 ? chapters[idx].title : null;
+}
+
+export function getNavInitialSelectedIndex(
+  navTab: 'bookmarks' | 'chapters',
+  chapters: Chapter[],
+  charIndex: number,
+  hasJumpBack: boolean
+): number {
+  if (navTab !== 'chapters' || chapters.length === 0) return 0;
+  const activeIdx = findCurrentChapterIndex(chapters, charIndex);
+  if (activeIdx < 0) return 0;
+  return activeIdx + (hasJumpBack ? 1 : 0);
+}
+
+export function wrapListIndex(currentIndex: number, delta: number, length: number): number {
+  if (length <= 0) return 0;
+  return (((currentIndex + delta) % length) + length) % length;
+}
+

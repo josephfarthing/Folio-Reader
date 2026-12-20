@@ -36,6 +36,7 @@ export interface ScreenModalsProps {
   pageNumber: number;
   totalPagesEstimate: number;
   currentChapter: string | null;
+  currentChapterIndex: number;
   remainingTimeLabel: string;
   chapters: Chapter[];
   bookmarks: Bookmark[];
@@ -193,6 +194,7 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
   pageNumber,
   totalPagesEstimate,
   currentChapter,
+  currentChapterIndex,
   remainingTimeLabel,
   chapters,
   bookmarks,
@@ -365,7 +367,7 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
     type NavRow =
       | { kind: 'jump-back'; origin: JumpOrigin }
       | { kind: 'bookmark'; bm: Bookmark; bmIdx: number }
-      | { kind: 'chapter'; ch: Chapter };
+      | { kind: 'chapter'; ch: Chapter; chIdx: number };
 
     const navRows: NavRow[] = [];
     if (lastJumpOrigin) {
@@ -374,7 +376,7 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
     if (navTab === 'bookmarks') {
       bookmarks.forEach((bm, bmIdx) => navRows.push({ kind: 'bookmark', bm, bmIdx }));
     } else {
-      chapters.forEach((ch) => navRows.push({ kind: 'chapter', ch }));
+      chapters.forEach((ch, chIdx) => navRows.push({ kind: 'chapter', ch, chIdx }));
     }
 
     const clampedSel = Math.max(0, Math.min(Math.max(0, navRows.length - 1), selectedIndex));
@@ -399,10 +401,7 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
-                onClick={() => {
-                  onChangeNavTab('bookmarks');
-                  onSelectIndex(0);
-                }}
+                onClick={() => onChangeNavTab('bookmarks')}
                 className={`px-2 py-0.5 text-[12.5px] rounded-[4px] cursor-pointer transition-colors ${
                   navTab === 'bookmarks' ? `${solidBtnClass} font-bold` : 'font-medium opacity-85'
                 }`}
@@ -411,10 +410,7 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  onChangeNavTab('chapters');
-                  onSelectIndex(0);
-                }}
+                onClick={() => onChangeNavTab('chapters')}
                 className={`px-2 py-0.5 text-[12.5px] rounded-[4px] cursor-pointer transition-colors ${
                   navTab === 'chapters' ? `${solidBtnClass} font-bold` : 'font-medium opacity-85'
                 }`}
@@ -520,11 +516,14 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
                     );
                   }
 
+                  const isCurrent = row.chIdx === currentChapterIndex;
                   return (
                     <button
                       key={`ch-${row.ch.title}-${absIdx}`}
                       type="button"
                       style={{ height: `${rowH}px`, marginBottom: '3px' }}
+                      data-current-chapter={isCurrent ? 'true' : undefined}
+                      data-selected={isSel ? 'true' : undefined}
                       onClick={() => {
                         onJumpToIndex(row.ch.index);
                         onClose();
@@ -532,10 +531,12 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
                       className={`relative z-10 w-full text-left px-2 text-[13px] truncate cursor-pointer flex items-center ${
                         isSel
                           ? 'font-bold text-[#B7B5AD] [.playdate-lcd-inverted_&]:text-[#1A1918]'
+                          : isCurrent
+                          ? 'font-bold border-b border-current/20'
                           : 'font-medium border-b border-current/20'
                       }`}
                     >
-                      {row.ch.title}
+                      {isCurrent ? `• ${row.ch.title}` : row.ch.title}
                     </button>
                   );
                 })}

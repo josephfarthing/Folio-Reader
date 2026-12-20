@@ -22,10 +22,13 @@ import {
 } from './types';
 import {
   findCurrentChapter,
+  findCurrentChapterIndex,
   formatChapterRemainingTime,
   formatRemainingTime,
+  getNavInitialSelectedIndex,
   parseBookContent,
   updateReadingPaceEma,
+  wrapListIndex,
 } from './lib/pdbParser';
 import { layoutBackwardPage, layoutForwardLines } from './lib/layoutEngine';
 import {
@@ -319,6 +322,26 @@ export function App() {
   const currentChapter = useMemo(
     () => (parsedBook ? findCurrentChapter(parsedBook.chapters, pageStartChar) : null),
     [parsedBook, pageStartChar]
+  );
+
+  const currentChapterIndex = useMemo(
+    () => (parsedBook ? findCurrentChapterIndex(parsedBook.chapters, pageStartChar) : -1),
+    [parsedBook, pageStartChar]
+  );
+
+  const focusNavTab = useCallback(
+    (tab: 'bookmarks' | 'chapters') => {
+      setNavTab(tab);
+      setModalSelectedIdx(
+        getNavInitialSelectedIndex(
+          tab,
+          parsedBook?.chapters ?? [],
+          pageStartChar,
+          Boolean(lastJumpOrigin)
+        )
+      );
+    },
+    [parsedBook?.chapters, pageStartChar, lastJumpOrigin]
   );
 
   const skimChapter = useMemo(() => {
@@ -811,20 +834,23 @@ export function App() {
       return;
     }
     if (activeModal === 'folder-assign') {
-      setModalSelectedIdx((i) => Math.max(0, i - 1));
+      setModalSelectedIdx((i) => wrapListIndex(i, -1, bookOptionsCount));
       return;
     }
     if (activeModal === 'nav') {
-      setModalSelectedIdx((i) => Math.max(0, i - 1));
+      const baseLen =
+        navTab === 'bookmarks' ? activeBookmarks.length : parsedBook?.chapters.length ?? 0;
+      const activeLen = baseLen + (lastJumpOrigin ? 1 : 0);
+      setModalSelectedIdx((i) => wrapListIndex(i, -1, activeLen));
       return;
     }
     if (activeModal !== 'none') return;
     if (scene === 'LIBRARY') {
-      setHighlightedIdx((i) => Math.max(0, i - 1));
+      setHighlightedIdx((i) => wrapListIndex(i, -1, visibleBooks.length));
     } else {
       goToPrevPage();
     }
-  }, [activeModal, scene, goToPrevPage]);
+  }, [activeModal, navTab, bookOptionsCount, activeBookmarks.length, lastJumpOrigin, parsedBook?.chapters.length, scene, visibleBooks.length, goToPrevPage]);
 
   const handleDown = useCallback(() => {
     crankAccumRef.current = 0;
@@ -833,19 +859,19 @@ export function App() {
       return;
     }
     if (activeModal === 'folder-assign') {
-      setModalSelectedIdx((i) => Math.min(Math.max(0, bookOptionsCount - 1), i + 1));
+      setModalSelectedIdx((i) => wrapListIndex(i, 1, bookOptionsCount));
       return;
     }
     if (activeModal === 'nav') {
       const baseLen =
         navTab === 'bookmarks' ? activeBookmarks.length : parsedBook?.chapters.length ?? 0;
       const activeLen = baseLen + (lastJumpOrigin ? 1 : 0);
-      setModalSelectedIdx((i) => Math.min(Math.max(0, activeLen - 1), i + 1));
+      setModalSelectedIdx((i) => wrapListIndex(i, 1, activeLen));
       return;
     }
     if (activeModal !== 'none') return;
     if (scene === 'LIBRARY') {
-      setHighlightedIdx((i) => Math.min(Math.max(0, visibleBooks.length - 1), i + 1));
+      setHighlightedIdx((i) => wrapListIndex(i, 1, visibleBooks.length));
     } else {
       goToNextPage();
     }
@@ -861,8 +887,7 @@ export function App() {
       return;
     }
     if (activeModal === 'nav') {
-      setNavTab((t) => (t === 'bookmarks' ? 'chapters' : 'bookmarks'));
-      setModalSelectedIdx(0);
+      focusNavTab(navTab === 'bookmarks' ? 'chapters' : 'bookmarks');
       return;
     }
     if (activeModal !== 'none') return;
@@ -873,7 +898,7 @@ export function App() {
       skimmedDuringHoldRef.current = false;
       setSkimProgress(progress);
     }
-  }, [activeModal, adjustSettingRow, modalSelectedIdx, scene, progress]);
+  }, [activeModal, adjustSettingRow, modalSelectedIdx, navTab, focusNavTab, scene, progress]);
 
   const handleLeftUp = useCallback(() => {
     if (scene === 'READER' && leftHeldRef.current) {
@@ -883,12 +908,11 @@ export function App() {
         setIsSkimming(false);
         jumpToCharIndex(Math.floor(skimProgress * parsedBook.totalChars));
       } else if (activeModal === 'none') {
-        setNavTab('bookmarks');
-        setModalSelectedIdx(0);
+        focusNavTab('bookmarks');
         setActiveModal('nav');
       }
     }
-  }, [scene, parsedBook, skimProgress, activeModal, jumpToCharIndex]);
+  }, [scene, parsedBook, skimProgress, activeModal, jumpToCharIndex, focusNavTab]);
 
   const handleRightDown = useCallback(() => {
     if (activeModal === 'tutorial') {
@@ -902,8 +926,7 @@ export function App() {
       return;
     }
     if (activeModal === 'nav') {
-      setNavTab((t) => (t === 'bookmarks' ? 'chapters' : 'bookmarks'));
-      setModalSelectedIdx(0);
+      focusNavTab(navTab === 'bookmarks' ? 'chapters' : 'bookmarks');
       return;
     }
     if (activeModal !== 'none') return;
@@ -911,7 +934,7 @@ export function App() {
       const maxTab = getMaxTabIndex(persisted.folders);
       setCurrentTabIdx((t) => Math.min(maxTab, t + 1));
     }
-  }, [activeModal, adjustSettingRow, modalSelectedIdx, scene, persisted.folders]);
+  }, [activeModal, adjustSettingRow, modalSelectedIdx, navTab, focusNavTab, scene, persisted.folders]);
 
   const handleRightUp = useCallback(() => {}, []);
 
@@ -1582,13 +1605,14 @@ export function App() {
               <ScreenModals
                 modal={activeModal}
                 navTab={navTab}
-                onChangeNavTab={setNavTab}
+                onChangeNavTab={focusNavTab}
                 scene={scene}
                 bookTitle={activeBook?.name ?? null}
                 progress={progress}
                 pageNumber={pageNumber}
                 totalPagesEstimate={totalPagesEstimate}
                 currentChapter={currentChapter}
+                currentChapterIndex={currentChapterIndex}
                 remainingTimeLabel={remainingTimeLabel}
                 chapters={parsedBook?.chapters ?? []}
                 bookmarks={activeBookmarks}
@@ -1611,8 +1635,7 @@ export function App() {
                   setActiveModal('none');
                 }}
                 onOpenNav={(tab) => {
-                  setNavTab(tab ?? 'bookmarks');
-                  setModalSelectedIdx(0);
+                  focusNavTab(tab ?? 'bookmarks');
                   setActiveModal('nav');
                 }}
                 onOpenSettings={() => {
@@ -1658,7 +1681,7 @@ export function App() {
                     <button
                       type="button"
                       onClick={() => {
-                        setModalSelectedIdx(0);
+                        focusNavTab(navTab);
                         setActiveModal('nav');
                       }}
                       className="px-3 py-1.5 rounded-md border border-[#D9D3C7] bg-white text-[#1C1917] font-medium hover:bg-[#F2EEE6] cursor-pointer whitespace-nowrap"

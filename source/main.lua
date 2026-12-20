@@ -2976,6 +2976,34 @@ function ui.recordJumpOrigin(targetByte)
     }
 end
 
+function ui.getCurrentChapterIdx(targetByte)
+    if #chapters == 0 then return nil end
+    local idx = 1
+    for i = 1, #chapters do
+        if chapters[i].index and chapters[i].index <= targetByte then
+            idx = i
+        else
+            break
+        end
+    end
+    return idx
+end
+
+function ui.focusNavTab(targetTab)
+    navTab = targetTab
+    if navTab == 2 and #chapters > 0 then
+        local curIdx = ui.getCurrentChapterIdx(currPageMeta.startByte or 1) or 1
+        local jumpOffset = lastJumpPos and 1 or 0
+        local totalItems = #chapters + jumpOffset
+        navSelectedRow = curIdx + jumpOffset
+        navScrollTop = max(1, min(navSelectedRow - 1, max(1, totalItems - NAV_VISIBLE_ROWS + 1)))
+    else
+        navSelectedRow = 1
+        navScrollTop = 1
+    end
+    anim.listInit = false
+end
+
 function ui.getNavModalItems()
     local items = {}
     if lastJumpPos then
@@ -2985,12 +3013,14 @@ function ui.getNavModalItems()
             label = lastJumpPos.label
         })
     end
+    local curChapIdx = (navTab == 2) and ui.getCurrentChapterIdx(currPageMeta.startByte or 1) or nil
     local rawList = (navTab == 1) and (currentBook and state.books[currentBook.title].bookmarks or {}) or chapters
     for i = 1, #rawList do
         local item = rawList[i]
         local rawLabel = (navTab == 1) and (item.pct .. "% · " .. item.snippet) or item.title
         insert(items, {
             isJumpBack = false,
+            isCurrent = (navTab == 2 and i == curChapIdx),
             byte = item.byte or item.index,
             label = rawLabel
         })
@@ -3057,6 +3087,8 @@ function ui.drawNavModal(now)
                 local label = sanitizeDisplayText(item.label)
                 if item.isJumpBack then
                     label = "*" .. label .. "*"
+                elseif item.isCurrent then
+                    label = "*\226\128\162 " .. label .. "*"
                 end
                 local ty = ry + floor((rowH - UI_FONT_H) / 2)
                 gfx.drawTextInRect(label, 36, ty, 322, UI_FONT_H + 2, nil, "...", kTextAlignment.left)
@@ -3674,15 +3706,20 @@ function pd.upButtonDown()
     end
     if scene == SCENE_LIBRARY then
         if activeModal == MODAL_FOLDER then
-            ui.moveFolderSelection(folderSelectedRow - 1)
-        else
-            selectedBookIdx = max(1, selectedBookIdx - 1)
+            local totalRows = #ui.getBookOptionRows(visibleBooks[selectedBookIdx])
+            if totalRows > 0 then
+                ui.moveFolderSelection(((folderSelectedRow - 2) % totalRows) + 1)
+            end
+        elseif #visibleBooks > 0 then
+            selectedBookIdx = ((selectedBookIdx - 2) % #visibleBooks) + 1
             syncLibrarySelection(true)
         end
     elseif scene == SCENE_READER then
         if activeModal == MODAL_NAV then
             local list = ui.getNavModalItems()
-            ui.moveNavSelection(navSelectedRow - 1, #list)
+            if #list > 0 then
+                ui.moveNavSelection(((navSelectedRow - 2) % #list) + 1, #list)
+            end
         elseif activeModal == MODAL_NONE and not isSkimming then
             prevPage(false)
         end
@@ -3699,15 +3736,20 @@ function pd.downButtonDown()
     end
     if scene == SCENE_LIBRARY then
         if activeModal == MODAL_FOLDER then
-            ui.moveFolderSelection(folderSelectedRow + 1)
-        else
-            selectedBookIdx = min(max(1, #visibleBooks), selectedBookIdx + 1)
+            local totalRows = #ui.getBookOptionRows(visibleBooks[selectedBookIdx])
+            if totalRows > 0 then
+                ui.moveFolderSelection((folderSelectedRow % totalRows) + 1)
+            end
+        elseif #visibleBooks > 0 then
+            selectedBookIdx = (selectedBookIdx % #visibleBooks) + 1
             syncLibrarySelection(true)
         end
     elseif scene == SCENE_READER then
         if activeModal == MODAL_NAV then
             local list = ui.getNavModalItems()
-            ui.moveNavSelection(navSelectedRow + 1, #list)
+            if #list > 0 then
+                ui.moveNavSelection((navSelectedRow % #list) + 1, #list)
+            end
         elseif activeModal == MODAL_NONE and not isSkimming then
             nextPage(false)
         end
@@ -3730,10 +3772,7 @@ function pd.leftButtonDown()
         ui.switchShelfTab(max(-1, currentTabIdx - 1))
     elseif scene == SCENE_READER then
         if activeModal == MODAL_NAV then
-            navTab = (navTab == 1) and 2 or 1
-            navSelectedRow = 1
-            navScrollTop = 1
-            anim.listInit = false
+            ui.focusNavTab((navTab == 1) and 2 or 1)
         elseif activeModal == MODAL_NONE then
             isHoldingLeft = true
             isSkimming = false
@@ -3755,9 +3794,7 @@ function pd.leftButtonUp()
             currentPageIdx = isXTC and alignedTarget or 1
             rebuildPageCache(alignedTarget)
         elseif activeModal == MODAL_NONE then
-            navTab = 1
-            navSelectedRow = 1
-            navScrollTop = 1
+            ui.focusNavTab(1)
             openModal(MODAL_NAV)
         end
     end
@@ -3779,10 +3816,7 @@ function pd.rightButtonDown()
         local maxTab = (#state.folders < MAX_CUSTOM_FOLDERS) and (#state.folders + 1) or #state.folders
         ui.switchShelfTab(min(maxTab, currentTabIdx + 1))
     elseif scene == SCENE_READER and activeModal == MODAL_NAV then
-        navTab = (navTab == 1) and 2 or 1
-        navSelectedRow = 1
-        navScrollTop = 1
-        anim.listInit = false
+        ui.focusNavTab((navTab == 1) and 2 or 1)
     end
 end
 
@@ -3968,9 +4002,7 @@ setupMenus = function()
             refreshVisibleBooks()
         end)
         sysMenu:addMenuItem("Chapters", function()
-            navTab = 2
-            navSelectedRow = 1
-            navScrollTop = 1
+            ui.focusNavTab(2)
             openModal(MODAL_NAV)
         end)
     else

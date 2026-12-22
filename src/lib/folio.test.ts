@@ -58,6 +58,18 @@ import {
   toggleBookmarkForPage,
 } from './libraryLogic';
 import {
+  buildFlatEpubCacheKey,
+  CALIBRE_EXPLICIT_NONE,
+  cleanCalibreFilename,
+  formatAuthorSubtitle,
+  isSupportedBookFilename,
+  lookupCalibreMeta,
+  normalizeCalibrePath,
+  parseMetadataCalibreJson,
+  parseMetadataOpfXml,
+  resolveCalibreShelves,
+} from './calibreMetadata';
+import {
   compress1BitPage,
   encodeXtc2Container,
   estimateBookXtcMetrics,
@@ -875,6 +887,16 @@ test('source/main.lua stays strictly under Playdate Lua 220-local chunk limit wi
   assert.ok(luaSrc.includes('(folderSelectedRow % totalRows) + 1'));
   assert.ok(luaSrc.includes('((navSelectedRow - 2) % #list) + 1'));
   assert.ok(luaSrc.includes('(navSelectedRow % #list) + 1'));
+
+  // Ensure Calibre recursive subfolder scan, metadata.calibre/OPF parsing, flat cache slug, auto-shelves, and 2-line Library rows are wired in source/main.lua
+  assert.ok(luaSrc.includes('local calibre = {}'));
+  assert.ok(luaSrc.includes('function calibre.scanDir('));
+  assert.ok(luaSrc.includes('function calibre.loadManifest('));
+  assert.ok(luaSrc.includes('function calibre.readSiblingOpf('));
+  assert.ok(luaSrc.includes('function calibre.resolveShelves('));
+  assert.ok(luaSrc.includes('function calibre.buildCacheSlug('));
+  assert.ok(luaSrc.includes('function calibre.formatSubtitle('));
+  assert.ok(luaSrc.includes('b.subtitle'));
 });
 
 test('layoutBackwardPage lands cleanly at the end of the previous chapter with zero lost text and zero 1-line drift', () => {
@@ -1106,6 +1128,192 @@ test('chapters menu pre-selects active chapter and Up/Down navigation wraps clea
   assert.equal(wrapListIndex(0, 1, 0), 0);
 });
 
+test('Calibre metadata.calibre, metadata.opf, filename cleanup, subtitle formatting, and flat cache slugs work accurately', () => {
+  // Supported filenames filter out Calibre sidecar metadata/covers/dotfiles
+  assert.equal(isSupportedBookFilename('Frankenstein.epub'), true);
+  assert.equal(isSupportedBookFilename('Notes.txt'), true);
+  assert.equal(isSupportedBookFilename('Book.pdb'), true);
+  assert.equal(isSupportedBookFilename('Manga.xtc'), true);
+  assert.equal(isSupportedBookFilename('metadata.calibre'), false);
+  assert.equal(isSupportedBookFilename('metadata.opf'), false);
+  assert.equal(isSupportedBookFilename('cover.jpg'), false);
+  assert.equal(isSupportedBookFilename('.DS_Store'), false);
+  assert.equal(isSupportedBookFilename('._Frankenstein.epub'), false);
 
+  // Path normalization and filename cleanup (strips extension & trailing Calibre numeric ID)
+  assert.equal(
+    normalizeCalibrePath('books\\Shelley, Mary\\Frankenstein - Mary Shelley (12).epub'),
+    'shelley, mary/frankenstein - mary shelley (12).epub'
+  );
+  assert.equal(cleanCalibreFilename('Frankenstein (42).epub'), 'Frankenstein');
+  assert.equal(cleanCalibreFilename('Dune - Messiah (7).epub'), 'Dune - Messiah');
 
+  // metadata.calibre JSON parsing + path/basename fallback lookup
+  const manifestJson = JSON.stringify([
+    {
+      lpath: 'Shelley, Mary/Frankenstein - Mary Shelley.epub',
+      title: 'Frankenstein',
+      authors: ['Mary Shelley'],
+      series: 'Gothic Classics',
+      series_index: 1,
+      tags: ['Classics', 'Sci-Fi'],
+    },
+    {
+      lpath: 'Le Guin, Ursula K/The Left Hand of Darkness.epub',
+      title: 'The Left Hand of Darkness',
+      authors: ['Ursula K. Le Guin'],
+      series: 'Hainish Cycle',
+      series_index: 4,
+      tags: ['Sci-Fi', 'Award Winners'],
+    },
+  ]);
+  const index = parseMetadataCalibreJson(manifestJson);
+  const frank = lookupCalibreMeta(index, 'books/Shelley, Mary/Frankenstein - Mary Shelley.epub');
+  assert.ok(frank);
+  assert.equal(frank.title, 'Frankenstein');
+  assert.deepEqual(frank.authors, ['Mary Shelley']);
+  assert.equal(frank.series, 'Gothic Classics');
+  assert.equal(frank.seriesIndex, 1);
+  assert.deepEqual(frank.tags, ['Classics', 'Sci-Fi']);
 
+  // Fallback lookup by basename when copied without subfolder
+  const leguin = lookupCalibreMeta(index, 'The Left Hand of Darkness.epub');
+  assert.ok(leguin);
+  assert.deepEqual(leguin.authors, ['Ursula K. Le Guin']);
+
+  // Sibling metadata.opf XML parsing with HTML entities + calibre series metas
+  const opfXml = `<?xml version="1.0" encoding="utf-8"?>
+  <package xmlns="http://www.idpf.org/2007/opf">
+    <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+      <dc:title>Pride &amp; Prejudice</dc:title>
+      <dc:creator opf:role="aut">Jane Austen</dc:creator>
+      <dc:subject>Classics</dc:subject>
+      <dc:subject>Romance</dc:subject>
+      <meta name="calibre:series" content="Regency Collection"/>
+      <meta name="calibre:series_index" content="2.0"/>
+    </metadata>
+  </package>`;
+  const opf = parseMetadataOpfXml(opfXml);
+  assert.ok(opf);
+  assert.equal(opf.title, 'Pride & Prejudice');
+  assert.deepEqual(opf.authors, ['Jane Austen']);
+  assert.equal(opf.series, 'Regency Collection');
+  assert.equal(opf.seriesIndex, 2);
+  assert.deepEqual(opf.tags, ['Classics', 'Romance']);
+
+  // Author/series subtitle formatting
+  assert.equal(
+    formatAuthorSubtitle('Ursula K. Le Guin', 'Hainish Cycle', 4),
+    'Ursula K. Le Guin · Hainish Cycle #4'
+  );
+  assert.equal(formatAuthorSubtitle('Mary Shelley'), 'Mary Shelley');
+  assert.equal(formatAuthorSubtitle(undefined, 'Dune', 1), 'Dune #1');
+  assert.equal(formatAuthorSubtitle(), undefined);
+
+  // Flat cache slugs never contain slashes and disambiguate identical basenames in different folders
+  const slugA = buildFlatEpubCacheKey('books/Author A/Essays.epub');
+  const slugB = buildFlatEpubCacheKey('books/Author B/Essays.epub');
+  assert.ok(!slugA.includes('/') && !slugA.includes('\\'));
+  assert.ok(!slugB.includes('/') && !slugB.includes('\\'));
+  assert.notEqual(slugA, slugB);
+});
+
+test('resolveCalibreShelves auto-creates up to 5 shelves from tags while respecting manual overrides and explicit None', () => {
+  const mkBook = (name: string, tags: string[]) => ({
+    name,
+    format: 'epub' as const,
+    bundled: false,
+    tags,
+  });
+  const books = [
+    mkBook('Book 1', ['Sci-Fi', 'Space']),
+    mkBook('Book 2', ['Sci-Fi', 'Classics']),
+    mkBook('Book 3', ['History']),
+    mkBook('Book 4', ['Mystery']),
+    mkBook('Book 5', ['Poetry']),
+    mkBook('Book 6', ['Essays']),
+    mkBook('Book 7', ['Sci-Fi']),
+    mkBook('Book 8', ['Sci-Fi']),
+  ];
+
+  // Existing shelf "Favorites" stays first; Book 1 manually pinned to Favorites; Book 2 explicitly set to None ("")
+  const resolved = resolveCalibreShelves(
+    books,
+    ['Favorites'],
+    {
+      'Book 1': 'Favorites',
+      'Book 2': CALIBRE_EXPLICIT_NONE,
+    },
+    MAX_CUSTOM_FOLDERS
+  );
+
+  // Total shelves never exceed MAX_CUSTOM_FOLDERS (5)
+  assert.equal(resolved.folders.length, 5);
+  assert.equal(resolved.folders[0], 'Favorites');
+  // Auto-created shelves include top unmapped tag 'Sci-Fi'
+  assert.ok(resolved.folders.includes('Sci-Fi'));
+
+  // Manual override always wins
+  assert.equal(resolved.effectiveFolderMap['Book 1'], 'Favorites');
+  // Explicit None ("") prevents auto-reassignment by tag
+  assert.equal(resolved.effectiveFolderMap['Book 2'], undefined);
+  // Untouched book with 'Sci-Fi' tag is auto-assigned to 'Sci-Fi'
+  assert.equal(resolved.effectiveFolderMap['Book 8'], 'Sci-Fi');
+});
+
+test('parseEpubArrayBuffer extracts OPF title, author, series, and tags metadata', async () => {
+  const zip = new JSZip();
+  zip.file(
+    'META-INF/container.xml',
+    `<?xml version="1.0"?><container version="1.0"><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>`
+  );
+  zip.file(
+    'OEBPS/content.opf',
+    `<?xml version="1.0"?><package version="3.0">
+      <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+        <dc:title>Dune</dc:title>
+        <dc:creator>Frank Herbert</dc:creator>
+        <dc:subject>Sci-Fi</dc:subject>
+        <dc:subject>Classics</dc:subject>
+        <meta name="calibre:series" content="Dune Chronicles"/>
+        <meta name="calibre:series_index" content="1"/>
+      </metadata>
+      <manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>
+      <spine><itemref idref="c1"/></spine>
+    </package>`
+  );
+  zip.file('OEBPS/ch1.xhtml', `<html><body><h1>Chapter 1</h1><p>A beginning is the time for taking the most delicate care.</p></body></html>`);
+
+  const buf = await zip.generateAsync({ type: 'arraybuffer' });
+  const parsed = await parseEpubArrayBuffer(buf);
+
+  assert.equal(parsed.metadata?.title, 'Dune');
+  assert.equal(parsed.metadata?.author, 'Frank Herbert');
+  assert.equal(parsed.metadata?.series, 'Dune Chronicles');
+  assert.equal(parsed.metadata?.seriesIndex, 1);
+  assert.deepEqual(parsed.metadata?.tags, ['Sci-Fi', 'Classics']);
+});
+
+test('Calibre Playdate plugin archive is packaged cleanly and linked from the website', async () => {
+  const zipPath = path.resolve(process.cwd(), 'public/site/downloads/Folio-Playdate-Calibre-Plugin.zip');
+  assert.ok(fs.existsSync(zipPath), 'Calibre plugin ZIP must exist in public/site/downloads/');
+
+  const zipBytes = fs.readFileSync(zipPath);
+  const archive = await JSZip.loadAsync(zipBytes);
+  const files = Object.keys(archive.files);
+  assert.ok(files.includes('__init__.py'), 'Plugin ZIP must contain root-level __init__.py');
+  assert.ok(
+    files.includes('plugin-import-name-folio_playdate.txt'),
+    'Plugin ZIP must contain root-level Calibre import namespace marker'
+  );
+
+  const initPy = await archive.file('__init__.py')!.async('string');
+  assert.ok(initPy.includes('VENDOR_ID = 0x1331'));
+  assert.ok(initPy.includes("FORMATS = ['epub', 'txt']"));
+  assert.ok(initPy.includes('BCD = None'));
+  assert.ok(initPy.includes('write_folio_sandbox_manifest'));
+
+  const siteHtml = fs.readFileSync(path.resolve(process.cwd(), 'public/site/index.html'), 'utf-8');
+  assert.ok(siteHtml.includes('./downloads/Folio-Playdate-Calibre-Plugin.zip'));
+  assert.ok(siteHtml.includes('id="calibre"'));
+});

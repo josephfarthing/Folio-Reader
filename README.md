@@ -48,12 +48,22 @@ Mount your Playdate in Data Disk mode and copy `.pdb`, `.epub`, `.xtc`, or `.txt
 PLAYDATE/Data/com.folio.reader/books/
 ```
 
+*(Web-sideloaded installs from `play.date/account` use `PLAYDATE/Data/user.<id>.folio/books/`.)*
+
 You can also convert `.epub` files to soft-hyphenated `.pdb` via the web studio (`npm run dev`) or the CLI helper:
 
 ```bash
 pip install ebooklib beautifulsoup4 pyphen
 python build_pdb.py "book.epub" "book.pdb"
 ```
+
+## Using with Calibre
+
+Folio natively reads nested Calibre author subfolders (up to 3 levels deep), `books/metadata.calibre`, and sibling `metadata.opf` files — showing clean titles, an author/series subtitle line, and automatic shelves from Calibre tags (up to 5 shelves; manual overrides on Playdate always take priority).
+
+- **1-Click Playdate USB Plugin (Recommended):** Install `public/site/downloads/Folio-Playdate-Calibre-Plugin.zip` (built via `python3 scripts/build_calibre_plugin.py` from `calibre_plugin/`) in Calibre via **Preferences → Plugins → Load plugin from file**, restart Calibre, reboot Playdate into Data Disk mode, and click **Send to device**. The plugin sends native `.epub` (and `.txt`) directly, auto-detects both `user.<id>.folio` and `com.folio.reader`, and mirrors `metadata.calibre` inside `books/`.
+- **Zero-Plugin Folder Sync:** In Calibre, choose **Connect/share → Connect to folder** and point it directly at your Playdate's Folio `books/` folder.
+- **Format note:** Send native **EPUB** from Calibre — do not use Calibre's built-in `.pdb` converter (Calibre's `.pdb` is legacy PalmDOC, not Folio's `.pdb` format).
 
 ## Architecture & Developer Guide
 

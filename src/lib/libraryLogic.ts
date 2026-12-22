@@ -11,6 +11,7 @@ export const BUNDLED_BOOKS: BookEntry[] = [
     ext: '.txt',
     path: '/books/Adventures%20of%20Sherlock%20Holmes.txt',
     isPDB: false,
+    author: 'Arthur Conan Doyle',
   },
   {
     name: 'Frankenstein',
@@ -18,6 +19,7 @@ export const BUNDLED_BOOKS: BookEntry[] = [
     ext: '.txt',
     path: '/books/Frankenstein.txt',
     isPDB: false,
+    author: 'Mary Shelley',
   },
   {
     name: 'Northanger Abbey',
@@ -25,6 +27,7 @@ export const BUNDLED_BOOKS: BookEntry[] = [
     ext: '.txt',
     path: '/books/Northanger%20Abbey.txt',
     isPDB: false,
+    author: 'Jane Austen',
   },
   {
     name: 'Pride and Prejudice',
@@ -32,6 +35,7 @@ export const BUNDLED_BOOKS: BookEntry[] = [
     ext: '.txt',
     path: '/books/Pride%20and%20Prejudice.txt',
     isPDB: false,
+    author: 'Jane Austen',
   },
   {
     name: 'The Great Gatsby',
@@ -39,6 +43,7 @@ export const BUNDLED_BOOKS: BookEntry[] = [
     ext: '.txt',
     path: '/books/The%20Great%20Gatsby.txt',
     isPDB: false,
+    author: 'F. Scott Fitzgerald',
   },
   {
     name: 'Folio User Guide',
@@ -46,6 +51,7 @@ export const BUNDLED_BOOKS: BookEntry[] = [
     ext: '.pdb',
     path: '/books/Folio%20User%20Guide.pdb',
     isPDB: true,
+    author: 'Folio',
   },
   {
     name: 'Ulysses - James Joyce',
@@ -53,6 +59,7 @@ export const BUNDLED_BOOKS: BookEntry[] = [
     ext: '.pdb',
     path: '/books/Ulysses%20-%20James%20Joyce.pdb',
     isPDB: true,
+    author: 'James Joyce',
   },
 ];
 

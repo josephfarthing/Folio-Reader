@@ -8,7 +8,7 @@
       name="description"
       content="Folio is a native EPUB e-reader for Panic Playdate, with an optional in-browser converter for TXT, Markdown, HTML, and custom Folio formats."
     />
-    <link rel="stylesheet" href="./style.css?v=4" />
+    <link rel="stylesheet" href="./style.css?v=5" />
   </head>
   <body data-github-repo="josephfarthing/Folio-Reader">
     <header class="site-header">
@@ -19,6 +19,7 @@
           <a href="#download">Download</a>
           <a href="#converter">Converter</a>
           <a href="#install">Install</a>
+          <a href="#calibre">Calibre</a>
           <a
             href="https://github.com/josephfarthing/Folio-Reader"
             target="_blank"
@@ -406,10 +407,113 @@
         ├── books/
         │   ├── Novel.epub
         │   ├── Essays.pdb
-        │   └── Illustrated.xtc
+        │   ├── Illustrated.xtc
+        │   ├── Shelley, Mary/
+        │   │   └── Frankenstein.epub
+        │   └── metadata.calibre
         ├── cache/
         └── folio_state.json</pre>
             </aside>
+          </div>
+
+          <div class="calibre-section" id="calibre">
+            <div class="calibre-header">
+              <h3 class="reference-title">Use with Calibre</h3>
+              <p class="calibre-lead">
+                Manage your library in Calibre and send native <strong>.epub</strong> books
+                directly to Playdate. Folio reads nested author subfolders, shows clean titles
+                with author and series lines, and organizes up to five shelves automatically
+                from your Calibre tags.
+              </p>
+            </div>
+
+            <div class="calibre-grid">
+              <article class="calibre-card" aria-label="Folio Playdate Calibre device plugin">
+                <p class="meta-line">Recommended · 1-Click Send to Device</p>
+                <h4 class="calibre-card-title">Playdate USB Device Plugin</h4>
+                <p class="calibre-card-desc">
+                  Recognizes Playdate in Data Disk mode automatically, detects both web-sideloaded
+                  and SDK installs, and mirrors Calibre metadata inside Folio’s sandboxed
+                  <span class="tabular">books/</span> folder.
+                </p>
+
+                <div class="calibre-download-row">
+                  <a
+                    href="./downloads/Folio-Playdate-Calibre-Plugin.zip"
+                    download="Folio-Playdate-Calibre-Plugin.zip"
+                    id="calibre-plugin-download-btn"
+                    class="btn-primary"
+                  >
+                    Download Calibre Plugin (.zip)
+                  </a>
+                </div>
+                <p class="calibre-meta tabular">
+                  v1.0.0 · 4 KB · Calibre 5+ · macOS, Windows, Linux
+                </p>
+
+                <ol class="calibre-steps">
+                  <li>
+                    In Calibre, open <strong>Preferences → Plugins → Load plugin from file</strong>
+                    and pick <span class="tabular">Folio-Playdate-Calibre-Plugin.zip</span>.
+                  </li>
+                  <li>
+                    Restart Calibre to activate the <strong>Folio Playdate Reader</strong> driver.
+                  </li>
+                  <li>
+                    Reboot Playdate to <strong>Data Disk</strong> mode, select books in Calibre,
+                    and click <strong>Send to device</strong>.
+                  </li>
+                </ol>
+              </article>
+
+              <article class="calibre-card" aria-label="Connect to folder workflow without plugin">
+                <p class="meta-line">Alternative · No Plugin Required</p>
+                <h4 class="calibre-card-title">Connect to Folder</h4>
+                <p class="calibre-card-desc">
+                  Sync directly with Calibre’s built-in folder driver whenever your Playdate is
+                  mounted over USB.
+                </p>
+
+                <ol class="calibre-steps">
+                  <li>
+                    In Calibre, choose <strong>Connect/share → Connect to folder</strong> and
+                    select your Playdate’s Folio books folder:
+                    <div class="copy-path-row">
+                      <code class="copy-path-code">PLAYDATE/Data/user.&lt;id&gt;.folio/books/</code>
+                      <button
+                        type="button"
+                        class="btn-subtle copy-path-btn"
+                        data-copy-text="PLAYDATE/Data/user.<id>.folio/books/"
+                        aria-label="Copy Playdate Folio books folder path"
+                      >
+                        Copy
+                      </button>
+                    </div>
+                  </li>
+                  <li>
+                    Select your books and click <strong>Send to device</strong>. Calibre saves
+                    <span class="tabular">metadata.calibre</span> right inside
+                    <span class="tabular">books/</span> so Folio reads authors, series, and tags.
+                  </li>
+                </ol>
+
+                <div class="calibre-notes">
+                  <p class="calibre-note">
+                    <strong>Send native EPUB — skip Calibre’s .pdb format:</strong> Calibre’s
+                    built-in <span class="tabular">.pdb</span> export creates legacy PalmDOC files,
+                    not Folio’s <span class="tabular">.pdb</span> format. Send
+                    <span class="tabular">.epub</span> directly (enforced automatically by the
+                    plugin), or use the Book Converter above for <span class="tabular">.xtc</span>
+                    non-Latin books.
+                  </p>
+                  <p class="calibre-note">
+                    <strong>Automatic shelves:</strong> Folio matches Calibre tags to existing
+                    shelves and creates up to 5 shelves from your most frequent tags. Any shelf you
+                    assign manually on Playdate always takes priority.
+                  </p>
+                </div>
+              </article>
+            </div>
           </div>
 
           <div class="controls-showcase" id="controls">
@@ -734,6 +838,7 @@
             <a href="#download">Download</a>
             <a href="#converter">Converter</a>
             <a href="#install">Install</a>
+            <a href="#calibre">Calibre</a>
             <a
               href="https://github.com/josephfarthing/Folio-Reader"
               target="_blank"
@@ -756,6 +861,6 @@
 
     <script src="./releases.js?v=5"></script>
     <script src="./converter.js?v=5"></script>
-    <script src="./app.js?v=5"></script>
+    <script src="./app.js?v=6"></script>
   </body>
 </html>

@@ -715,7 +715,53 @@
     });
   }
 
+  function bindCopyButtons() {
+    const buttons = Array.from(document.querySelectorAll('[data-copy-text]'));
+    buttons.forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        const text = btn.dataset.copyText || '';
+        if (!text) return;
+
+        function markCopied() {
+          const prevLabel = btn.dataset.origLabel || btn.textContent || 'Copy';
+          btn.dataset.origLabel = prevLabel;
+          btn.textContent = 'Copied';
+          if (btn._copyTimer) clearTimeout(btn._copyTimer);
+          btn._copyTimer = setTimeout(function () {
+            btn.textContent = btn.dataset.origLabel || 'Copy';
+          }, 1800);
+        }
+
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          navigator.clipboard.writeText(text).then(markCopied).catch(function () {
+            fallbackCopy(text, markCopied);
+          });
+        } else {
+          fallbackCopy(text, markCopied);
+        }
+      });
+    });
+  }
+
+  function fallbackCopy(text, onDone) {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      onDone();
+    } catch (_) {
+      // Clipboard unavailable in restricted context
+    }
+  }
+
   // Initial render with sample book so preview is immediately alive
   loadSampleBook();
   syncGitHubRelease();
+  bindCopyButtons();
 })();

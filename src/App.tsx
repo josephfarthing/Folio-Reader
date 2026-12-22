@@ -45,6 +45,11 @@ import {
   toggleBookFinished,
   toggleBookmarkForPage,
 } from './lib/libraryLogic';
+import {
+  CALIBRE_EXPLICIT_NONE,
+  cleanCalibreFilename,
+  resolveCalibreShelves,
+} from './lib/calibreMetadata';
 import { loadPersistedState, savePersistedState } from './lib/storage';
 import { stepTutorial, TUTORIAL_STEPS } from './lib/tutorialSteps';
 import {
@@ -189,6 +194,10 @@ export function App() {
         path: '',
         isPDB: cb.isPDB,
         customContent: cb.content,
+        author: cb.author,
+        series: cb.series,
+        seriesIndex: cb.seriesIndex,
+        tags: cb.tags,
       })),
     [persisted.customBooks]
   );
@@ -198,22 +207,27 @@ export function App() {
     [customBookEntries]
   );
 
+  const resolvedShelves = useMemo(
+    () => resolveCalibreShelves(masterLibrary, persisted.folders, persisted.folderMap),
+    [masterLibrary, persisted.folders, persisted.folderMap]
+  );
+
   const visibleBooks = useMemo(
     () =>
       getBooksForTab(
         currentTabIdx,
         masterLibrary,
         persisted.books,
-        persisted.folders,
-        persisted.folderMap,
+        resolvedShelves.folders,
+        resolvedShelves.effectiveFolderMap,
         persisted.libSort
       ),
     [
       currentTabIdx,
       masterLibrary,
       persisted.books,
-      persisted.folders,
-      persisted.folderMap,
+      resolvedShelves.folders,
+      resolvedShelves.effectiveFolderMap,
       persisted.libSort,
     ]
   );
@@ -228,7 +242,7 @@ export function App() {
     return Boolean(st?.finished) || (st?.progress ?? 0) >= 0.995;
   }, [assignTargetBook, persisted.books]);
   const assignTargetBookIsEpub = assignTargetEntry?.ext === '.epub';
-  const bookOptionsCount = 2 + 1 + persisted.folders.length;
+  const bookOptionsCount = 2 + 1 + resolvedShelves.folders.length;
 
   useEffect(() => {
     setHighlightedIdx((prev) => Math.max(0, Math.min(prev, Math.max(0, visibleBooks.length - 1))));
@@ -610,7 +624,10 @@ export function App() {
   const handleAssignFolder = useCallback((bookName: string, folderName: string | null) => {
     setPersisted((prev) => ({
       ...prev,
-      folderMap: assignBookToFolder(prev.folderMap, bookName, folderName),
+      folderMap:
+        folderName === null
+          ? { ...prev.folderMap, [bookName]: CALIBRE_EXPLICIT_NONE }
+          : assignBookToFolder(prev.folderMap, bookName, folderName),
     }));
   }, []);
 
@@ -931,10 +948,10 @@ export function App() {
     }
     if (activeModal !== 'none') return;
     if (scene === 'LIBRARY') {
-      const maxTab = getMaxTabIndex(persisted.folders);
+      const maxTab = getMaxTabIndex(resolvedShelves.folders);
       setCurrentTabIdx((t) => Math.min(maxTab, t + 1));
     }
-  }, [activeModal, adjustSettingRow, modalSelectedIdx, navTab, focusNavTab, scene, persisted.folders]);
+  }, [activeModal, adjustSettingRow, modalSelectedIdx, navTab, focusNavTab, scene, resolvedShelves.folders]);
 
   const handleRightUp = useCallback(() => {}, []);
 
@@ -959,7 +976,7 @@ export function App() {
         handleResetBookProgress(assignTargetBook);
       } else {
         const shelfIdx = modalSelectedIdx - 2;
-        const folder = shelfIdx === 0 ? null : persisted.folders[shelfIdx - 1] ?? null;
+        const folder = shelfIdx === 0 ? null : resolvedShelves.folders[shelfIdx - 1] ?? null;
         handleAssignFolder(assignTargetBook, folder);
       }
       setActiveModal('none');
@@ -1156,25 +1173,34 @@ export function App() {
       try {
         if (lower.endsWith('.epub')) {
           const buf = await file.arrayBuffer();
-          const { parsed, rawPdbText } = await parseEpubArrayBuffer(buf);
+          const { parsed, rawPdbText, metadata } = await parseEpubArrayBuffer(buf);
+          const cleanName = metadata?.title?.trim() || cleanCalibreFilename(file.name);
           const entry: BookEntry = {
-            name: baseName,
+            name: cleanName,
             filename: `${baseName}.pdb`,
             ext: '.epub',
             path: '',
             isPDB: true,
             customContent: rawPdbText,
+            author: metadata?.author,
+            series: metadata?.series,
+            seriesIndex: metadata?.seriesIndex,
+            tags: metadata?.tags,
           };
           setPersisted((prev) => ({
             ...prev,
             customBooks: [
-              ...prev.customBooks.filter((b) => b.name !== baseName),
+              ...prev.customBooks.filter((b) => b.name !== cleanName),
               {
-                name: baseName,
+                name: cleanName,
                 filename: `${baseName}.pdb`,
                 ext: '.epub',
                 isPDB: true,
                 content: rawPdbText,
+                author: metadata?.author,
+                series: metadata?.series,
+                seriesIndex: metadata?.seriesIndex,
+                tags: metadata?.tags,
               },
             ],
           }));
@@ -1558,8 +1584,8 @@ export function App() {
                   books={visibleBooks}
                   highlightedIndex={highlightedIdx}
                   currentTabIndex={currentTabIdx}
-                  folders={persisted.folders}
-                  folderMap={persisted.folderMap}
+                  folders={resolvedShelves.folders}
+                  folderMap={resolvedShelves.effectiveFolderMap}
                   booksState={persisted.books}
                   onSelectTab={(tabIdx) => {
                     setCurrentTabIdx(tabIdx);
@@ -1618,12 +1644,12 @@ export function App() {
                 bookmarks={activeBookmarks}
                 lastJumpOrigin={lastJumpOrigin}
                 settings={settings}
-                folders={persisted.folders}
+                folders={resolvedShelves.folders}
                 currentTabIndex={currentTabIdx}
                 libSort={persisted.libSort}
                 assignTargetBook={assignTargetBook}
                 assignedFolderName={
-                  assignTargetBook ? persisted.folderMap[assignTargetBook] ?? null : null
+                  assignTargetBook ? resolvedShelves.effectiveFolderMap[assignTargetBook] ?? null : null
                 }
                 assignTargetBookFinished={assignTargetBookFinished}
                 assignTargetBookIsEpub={assignTargetBookIsEpub}

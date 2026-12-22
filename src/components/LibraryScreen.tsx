@@ -6,6 +6,7 @@ import {
   type BookProgressState,
 } from '../types';
 import { MAX_CUSTOM_FOLDERS, TAB_ALL_BOOKS, TAB_READING } from '../lib/libraryLogic';
+import { formatAuthorSubtitle } from '../lib/calibreMetadata';
 
 export interface LibraryScreenProps {
   books: BookEntry[];
@@ -193,6 +194,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               const pct = isFinished ? 100 : Math.floor(pctRatio * 100);
               const hasProgress = isFinished || pct > 0;
               const assignedFolder = folderMap[book.name];
+              const subtitle = formatAuthorSubtitle(book.author, book.series, book.seriesIndex);
               const formatLabel = book.ext.replace('.', '');
               const statusTag = isFinished ? 'Done' : hasProgress ? `${pct}%` : formatLabel;
               const rightLabel =
@@ -219,7 +221,9 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                         }
                       }}
                       onDoubleClick={() => onOpenBook(book)}
-                      className={`flex-1 min-w-0 text-left text-[14px] leading-tight truncate cursor-pointer transition-colors duration-100 ${
+                      className={`flex-1 min-w-0 text-left ${
+                        subtitle ? 'text-[13.5px] leading-[1.15]' : 'text-[14px] leading-tight'
+                      } truncate cursor-pointer transition-colors duration-100 ${
                         isSelected
                           ? 'font-bold text-[#B7B5AD] [.playdate-lcd-inverted_&]:text-[#1A1918]'
                           : 'font-medium'
@@ -254,10 +258,24 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                     </div>
                   </div>
 
+                  {/* Quiet Author / Series Subtitle Line (synced with Calibre metadata) */}
+                  {subtitle && (
+                    <div
+                      className={`text-[11px] leading-[1.15] truncate mt-[1px] transition-colors duration-100 ${
+                        isSelected
+                          ? 'text-[#B7B5AD]/85 [.playdate-lcd-inverted_&]:text-[#1A1918]/85'
+                          : 'opacity-75'
+                      }`}
+                      data-testid="book-author"
+                    >
+                      {subtitle}
+                    </div>
+                  )}
+
                   {/* Inline 3px Editorial Reading Progress Bar for started/finished books */}
                   {hasProgress && (
                     <div
-                      className="mt-[5px] relative h-[3px] w-full flex items-center"
+                      className={`${subtitle ? 'mt-[3px]' : 'mt-[5px]'} relative h-[3px] w-full flex items-center`}
                       aria-label={isFinished ? 'Finished' : `${pct}% read`}
                       data-testid={`book-progress-${book.name}`}
                     >

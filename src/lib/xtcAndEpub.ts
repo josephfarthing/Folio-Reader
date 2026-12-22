@@ -1,6 +1,7 @@
 import JSZip from 'jszip';
 import { deflate } from 'pako';
 import type { Chapter, ParsedBook } from '../types';
+import { parseMetadataOpfXml } from './calibreMetadata';
 
 export const XTC_SCREEN_W = 400;
 export const XTC_PAGE_H = 224;
@@ -469,6 +470,13 @@ export function extractRichXhtmlChapter(html: string): {
 export async function parseEpubArrayBuffer(buffer: ArrayBuffer): Promise<{
   parsed: ParsedBook;
   rawPdbText: string;
+  metadata?: {
+    title?: string;
+    author?: string;
+    series?: string;
+    seriesIndex?: number;
+    tags: string[];
+  };
 }> {
   const zip = await JSZip.loadAsync(buffer);
 
@@ -496,6 +504,7 @@ export async function parseEpubArrayBuffer(buffer: ArrayBuffer): Promise<{
     throw new Error(`Missing OPF file: ${opfPath}`);
   }
   const opfXml = await opfEntry.async('string');
+  const opfMeta = parseMetadataOpfXml(opfXml);
 
   const manifest: Record<string, { href: string; mediaType: string; properties: string }> = {};
   let navHref: string | null = null;
@@ -600,6 +609,13 @@ export async function parseEpubArrayBuffer(buffer: ArrayBuffer): Promise<{
       totalChars: fullText.length,
     },
     rawPdbText,
+    metadata: {
+      title: opfMeta.title,
+      author: opfMeta.authors.length > 0 ? opfMeta.authors.join(', ') : undefined,
+      series: opfMeta.series,
+      seriesIndex: opfMeta.seriesIndex,
+      tags: opfMeta.tags,
+    },
   };
 }
 

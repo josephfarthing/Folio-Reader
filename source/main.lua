@@ -2310,6 +2310,361 @@ local function syncLibrarySelection(animate)
     end
 end
 
+----------------------------------------------------------------------
+-- 7B. CALIBRE SUBFOLDER SCANNER, METADATA PARSER & AUTO-TAG SHELVES
+----------------------------------------------------------------------
+local calibre = {}
+do
+    local MAX_SCAN_DEPTH <const> = 3
+    local MAX_MANIFEST_BYTES <const> = 512 * 1024
+    calibre.autoFolderMap = {}
+
+    local function trimStr(s)
+        if type(s) ~= "string" then return "" end
+        return (gsub(s, "^%s*(.-)%s*$", "%1"))
+    end
+
+    local function decodeXml(s)
+        if not s or #s == 0 then return "" end
+        s = gsub(s, "&amp;", "&")
+        s = gsub(s, "&lt;", "<")
+        s = gsub(s, "&gt;", ">")
+        s = gsub(s, "&quot;", "\"")
+        s = gsub(s, "&apos;", "'")
+        s = gsub(s, "&#39;", "'")
+        return trimStr(s)
+    end
+
+    function calibre.normalizePath(p)
+        if type(p) ~= "string" then return "" end
+        local s = gsub(p, "\\", "/")
+        s = gsub(s, "^%./+", "")
+        s = gsub(s, "^/+", "")
+        s = gsub(s, "/+", "/")
+        s = trimStr(s)
+        local low = lower(s)
+        if sub(low, 1, 6) == "books/" then
+            low = sub(low, 7)
+        end
+        return low
+    end
+
+    function calibre.basename(p)
+        local norm = gsub(p or "", "\\", "/")
+        return (gsub(norm, "^.*/", ""))
+    end
+
+    function calibre.cleanFilename(relPath)
+        local base = calibre.basename(relPath)
+        local stem = gsub(base, "%.[a-zA-Z0-9]+$", "")
+        local clean = trimStr(gsub(stem, "%s*%(%d+%)%s*$", ""))
+        return (#clean > 0) and clean or stem
+    end
+
+    function calibre.buildCacheSlug(relPath)
+        local norm = calibre.normalizePath(relPath)
+        local stem = gsub(norm, "%.epub$", "")
+        local clean = gsub(stem, "[^%w%-%_%.]", "_")
+        clean = gsub(clean, "^_+", "")
+        clean = gsub(clean, "_+$", "")
+        if #clean > 36 then clean = sub(clean, 1, 36) end
+        if #clean == 0 then clean = "epub_book" end
+        local h = 5381
+        for i = 1, #norm do
+            h = (h * 33 + byte(norm, i)) % 16777216
+        end
+        return clean .. "_" .. string.format("%06x", h)
+    end
+
+    function calibre.formatSubtitle(author, series, seriesIndex)
+        local a = trimStr(author or "")
+        local s = trimStr(series or "")
+        local sLabel = ""
+        if #s > 0 then
+            local idxNum = tonumber(seriesIndex)
+            if idxNum and idxNum > 0 then
+                local idxText = (floor(idxNum) == idxNum) and tostring(floor(idxNum)) or string.format("%.1f", idxNum)
+                sLabel = s .. " #" .. idxText
+            else
+                sLabel = s
+            end
+        end
+        if #a > 0 and #sLabel > 0 then
+            return a .. " · " .. sLabel
+        elseif #a > 0 then
+            return a
+        elseif #sLabel > 0 then
+            return sLabel
+        end
+        return nil
+    end
+
+    function calibre.loadManifest()
+        local byPath = {}
+        local byBase = {}
+        local baseCount = {}
+        local candidates = { "books/metadata.calibre", "books/.metadata.calibre" }
+        local raw = nil
+        for i = 1, #candidates do
+            if pd.file.exists(candidates[i]) then
+                local f = pd.file.open(candidates[i])
+                if f then
+                    raw = f:read(MAX_MANIFEST_BYTES)
+                    f:close()
+                    if raw and #raw > 0 then break end
+                end
+            end
+        end
+        if not raw or #raw == 0 then
+            return { byPath = byPath, byBase = byBase }
+        end
+
+        local ok, decoded = pcall(json.decode, raw)
+        if not ok or type(decoded) ~= "table" then
+            return { byPath = byPath, byBase = byBase }
+        end
+
+        for _, entry in pairs(decoded) do
+            if type(entry) == "table" and type(entry.lpath) == "string" and #entry.lpath > 0 then
+                local norm = calibre.normalizePath(entry.lpath)
+                local authors = {}
+                if type(entry.authors) == "table" then
+                    for j = 1, #entry.authors do
+                        local a = trimStr(entry.authors[j])
+                        if #a > 0 and lower(a) ~= "unknown" then insert(authors, a) end
+                    end
+                elseif type(entry.authors) == "string" then
+                    local a = trimStr(entry.authors)
+                    if #a > 0 and lower(a) ~= "unknown" then insert(authors, a) end
+                end
+
+                local tags = {}
+                if type(entry.tags) == "table" then
+                    for j = 1, #entry.tags do
+                        local t = trimStr(entry.tags[j])
+                        if #t > 0 then insert(tags, t) end
+                    end
+                end
+
+                local rec = {
+                    title = (type(entry.title) == "string" and #trimStr(entry.title) > 0) and trimStr(entry.title) or nil,
+                    author = (#authors > 0) and table.concat(authors, ", ") or nil,
+                    series = (type(entry.series) == "string" and #trimStr(entry.series) > 0) and trimStr(entry.series) or nil,
+                    seriesIndex = tonumber(entry.series_index),
+                    tags = tags,
+                }
+                byPath[norm] = rec
+                local base = calibre.basename(norm)
+                baseCount[base] = (baseCount[base] or 0) + 1
+                byBase[base] = rec
+            end
+        end
+
+        for base, cnt in pairs(baseCount) do
+            if cnt > 1 then byBase[base] = nil end
+        end
+        return { byPath = byPath, byBase = byBase }
+    end
+
+    function calibre.readSiblingOpf(relDir, opfCache)
+        if not relDir or #relDir == 0 then return nil end
+        if opfCache[relDir] ~= nil then
+            return opfCache[relDir] or nil
+        end
+        local opfPath = "books/" .. relDir .. "metadata.opf"
+        if not pd.file.exists(opfPath) then
+            opfCache[relDir] = false
+            return nil
+        end
+        local f = pd.file.open(opfPath)
+        if not f then
+            opfCache[relDir] = false
+            return nil
+        end
+        local xml = f:read(32 * 1024) or ""
+        f:close()
+
+        local title = xml:match("<dc:title[^>]*>(.-)</dc:title>")
+        if title then title = decodeXml(gsub(title, "<[^>]+>", "")) end
+
+        local authors = {}
+        for creator in xml:gmatch("<dc:creator[^>]*>(.-)</dc:creator>") do
+            local a = decodeXml(gsub(creator, "<[^>]+>", ""))
+            if #a > 0 and lower(a) ~= "unknown" then insert(authors, a) end
+        end
+
+        local tags = {}
+        for subj in xml:gmatch("<dc:subject[^>]*>(.-)</dc:subject>") do
+            local t = decodeXml(gsub(subj, "<[^>]+>", ""))
+            if #t > 0 then insert(tags, t) end
+        end
+
+        local series, seriesIndex = nil, nil
+        for tagAttrs in xml:gmatch("<meta%s+([^>]-)/?>") do
+            local mName = tagAttrs:match("name%s*=%s*[\"'](.-)[\"']")
+            local mContent = tagAttrs:match("content%s*=%s*[\"'](.-)[\"']")
+            if mName and mContent then
+                local lowName = lower(mName)
+                if lowName == "calibre:series" then
+                    series = decodeXml(mContent)
+                elseif lowName == "calibre:series_index" then
+                    seriesIndex = tonumber(mContent)
+                end
+            end
+        end
+
+        local rec = {
+            title = (title and #title > 0) and title or nil,
+            author = (#authors > 0) and table.concat(authors, ", ") or nil,
+            series = (series and #series > 0) and series or nil,
+            seriesIndex = seriesIndex,
+            tags = tags,
+        }
+        opfCache[relDir] = rec
+        return rec
+    end
+
+    function calibre.scanDir(relDir, depth, manifest, opfCache, outList)
+        local diskDir = (#relDir > 0) and ("books/" .. sub(relDir, 1, -2)) or "books"
+        local entries = pd.file.listFiles(diskDir) or {}
+        for i = 1, #entries do
+            local rawName = entries[i]
+            if rawName and sub(rawName, 1, 1) ~= "." then
+                local hasSlash = (sub(rawName, -1) == "/")
+                local cleanName = hasSlash and sub(rawName, 1, -2) or rawName
+                if #cleanName > 0 and sub(cleanName, 1, 1) ~= "." then
+                    local relPath = relDir .. cleanName
+                    local fullPath = "books/" .. relPath
+                    local isDir = hasSlash or pd.file.isdir(fullPath)
+                    if isDir then
+                        if depth < MAX_SCAN_DEPTH then
+                            calibre.scanDir(relPath .. "/", depth + 1, manifest, opfCache, outList)
+                        end
+                    else
+                        local ext5 = lower(sub(cleanName, -5))
+                        local ext4 = lower(sub(cleanName, -4))
+                        if ext5 == ".epub" or ext4 == ".pdb" or ext4 == ".txt" or ext4 == ".xtc" then
+                            local ext = (ext5 == ".epub") and ".epub" or ext4
+                            local normRel = calibre.normalizePath(relPath)
+                            local meta = manifest.byPath[normRel] or manifest.byBase[lower(cleanName)]
+                            if not meta and #relDir > 0 then
+                                meta = calibre.readSiblingOpf(relDir, opfCache)
+                            end
+                            local legacyStem = gsub(cleanName, "%.[a-zA-Z0-9]+$", "")
+                            local displayTitle = (meta and meta.title) or calibre.cleanFilename(cleanName)
+                            local author = meta and meta.author or nil
+                            local subtitle = meta and calibre.formatSubtitle(author, meta.series, meta.seriesIndex) or nil
+                            local tags = (meta and meta.tags) or {}
+
+                            -- Preserve prior progress & manual shelf overrides if upgrading from raw filename
+                            if not state.books[displayTitle] and state.books[legacyStem] then
+                                state.books[displayTitle] = state.books[legacyStem]
+                            end
+                            if state.folderMap[displayTitle] == nil and state.folderMap[legacyStem] ~= nil then
+                                state.folderMap[displayTitle] = state.folderMap[legacyStem]
+                            end
+                            if not state.books[displayTitle] then
+                                state.books[displayTitle] = { byte = 1, pct = 0, bookmarks = {}, lutKey = "", lut = { 1 } }
+                            end
+
+                            insert(outList, {
+                                path = relPath,
+                                title = displayTitle,
+                                author = author,
+                                subtitle = subtitle,
+                                tags = tags,
+                                ext = ext,
+                            })
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    function calibre.remapAutoFoldersOnly()
+        calibre.autoFolderMap = {}
+        local canonical = {}
+        for i = 1, #state.folders do
+            local f = trimStr(state.folders[i])
+            if #f > 0 then canonical[lower(f)] = f end
+        end
+        for i = 1, #masterLibrary do
+            local b = masterLibrary[i]
+            if state.folderMap[b.title] == nil and b.tags and #b.tags > 0 then
+                for j = 1, #b.tags do
+                    local key = lower(sub(trimStr(b.tags[j]), 1, 18))
+                    if canonical[key] then
+                        calibre.autoFolderMap[b.title] = canonical[key]
+                        break
+                    end
+                end
+            end
+        end
+    end
+
+    function calibre.resolveShelves()
+        local canonical = {}
+        for i = 1, #state.folders do
+            local f = trimStr(state.folders[i])
+            if #f > 0 then canonical[lower(f)] = f end
+        end
+
+        -- Count primary unmapped tags across books without manual overrides
+        local freq = {}
+        local candidates = {}
+        for i = 1, #masterLibrary do
+            local b = masterLibrary[i]
+            if state.folderMap[b.title] == nil and b.tags and #b.tags > 0 then
+                local matchedExisting = false
+                for j = 1, #b.tags do
+                    if canonical[lower(sub(trimStr(b.tags[j]), 1, 18))] then
+                        matchedExisting = true
+                        break
+                    end
+                end
+                if not matchedExisting then
+                    local primary = sub(trimStr(b.tags[1]), 1, 18)
+                    if #primary > 0 then
+                        local key = lower(primary)
+                        if not freq[key] then
+                            freq[key] = { label = primary, count = 1 }
+                            insert(candidates, freq[key])
+                        else
+                            freq[key].count = freq[key].count + 1
+                        end
+                    end
+                end
+            end
+        end
+
+        table.sort(candidates, function(a, b)
+            if a.count ~= b.count then return a.count > b.count end
+            return lower(a.label) < lower(b.label)
+        end)
+
+        for i = 1, #candidates do
+            if #state.folders >= MAX_CUSTOM_FOLDERS then break end
+            local c = candidates[i]
+            local key = lower(c.label)
+            if not canonical[key] then
+                canonical[key] = c.label
+                insert(state.folders, c.label)
+            end
+        end
+
+        calibre.remapAutoFoldersOnly()
+    end
+
+    function calibre.getBookFolder(bookTitle)
+        local manual = state.folderMap[bookTitle]
+        if manual ~= nil then
+            return (#manual > 0) and manual or nil
+        end
+        return calibre.autoFolderMap[bookTitle]
+    end
+end
+
 refreshVisibleBooks = function()
     visibleBooks = {}
     if currentTabIdx == 0 then
@@ -2326,7 +2681,7 @@ refreshVisibleBooks = function()
         local folderName = state.folders[currentTabIdx]
         for i = 1, #masterLibrary do
             local b = masterLibrary[i]
-            if state.folderMap[b.title] == folderName then
+            if calibre.getBookFolder(b.title) == folderName then
                 insert(visibleBooks, b)
             end
         end
@@ -2358,21 +2713,10 @@ scanBooks = function()
     if not pd.file.isdir("books") then pd.file.mkdir("books") end
     if not pd.file.isdir("cache") then pd.file.mkdir("cache") end
 
-    local files = pd.file.listFiles("books") or {}
-    for i = 1, #files do
-        local f = files[i]
-        if not pd.file.isdir("books/" .. f) then
-            local ext5 = lower(sub(f, -5))
-            local ext4 = lower(sub(f, -4))
-            if ext5 == ".epub" or ext4 == ".pdb" or ext4 == ".txt" or ext4 == ".xtc" then
-                local title = gsub(f, "%.[a-zA-Z]+$", "")
-                insert(masterLibrary, { path = f, title = title, ext = (ext5 == ".epub" and ".epub" or ext4) })
-                if not state.books[title] then
-                    state.books[title] = { byte = 1, pct = 0, bookmarks = {}, lutKey = "", lut = { 1 } }
-                end
-            end
-        end
-    end
+    local manifest = calibre.loadManifest()
+    local opfCache = {}
+    calibre.scanDir("", 0, manifest, opfCache, masterLibrary)
+    calibre.resolveShelves()
     table.sort(masterLibrary, function(a, b) return lower(a.title) < lower(b.title) end)
     refreshVisibleBooks()
 end
@@ -2495,9 +2839,7 @@ local function openBook(book, forceReindex)
     wakeDisplay()
     if lower(sub(book.path, -5)) == ".epub" then
         if not pd.file.isdir("cache") then pd.file.mkdir("cache") end
-        local safeName = book.title:gsub("[^%w%-%_%. ]", "_")
-        if #safeName > 48 then safeName = sub(safeName, 1, 48) end
-        if #safeName == 0 then safeName = "epub_book" end
+        local safeName = calibre.buildCacheSlug(book.path)
         local cachePath = "cache/" .. safeName .. ".pdb"
         local epubSize = pd.file.getSize("books/" .. book.path) or 0
         local bEntry = state.books[book.title]
@@ -2900,7 +3242,7 @@ function ui.getBookOptionRows(targetBook)
     if lower(targetBook.ext or "") == ".epub" then
         insert(rows, { kind = "reindexEpub", label = "Re-index EPUB" })
     end
-    local curFolder = state.folderMap[targetBook.title]
+    local curFolder = calibre.getBookFolder(targetBook.title)
     insert(rows, { kind = "shelf", folder = nil, label = (not curFolder and "> " or "  ") .. "Shelf: None" })
     for i = 1, #state.folders do
         local fName = state.folders[i]
@@ -3169,8 +3511,9 @@ function ui.drawLibrary(now)
             local isFinished = bState and (bState.finished or (bState.pct or 0) >= 0.995)
             local pctRatio = isFinished and 1 or (bState and max(0, min(1, bState.pct or 0)) or 0)
             local pct = floor(pctRatio * 100)
-            local folderBadge = state.folderMap[b.title]
+            local folderBadge = calibre.getBookFolder(b.title)
             local isSel = (i == selectedBookIdx)
+            local hasSubtitle = (b.subtitle ~= nil and #b.subtitle > 0)
 
             local rightLabel = isFinished and "Done" or ((pct > 0) and (pct .. "%") or sub(b.ext, 2))
             if folderBadge and currentTabIdx <= 0 then
@@ -3178,8 +3521,17 @@ function ui.drawLibrary(now)
             end
             local rw = uiMetaFont:getTextWidth(rightLabel)
             local hasProgress = isFinished or pct > 0
-            local ty = hasProgress and (y + 5) or (y + floor((rowH - UI_FONT_H) / 2))
-            local rty = hasProgress and (y + 7) or (y + floor((rowH - UI_META_H) / 2))
+            local ty, rty, subY, barY
+            if hasSubtitle then
+                ty = hasProgress and (y + 2) or (y + 3)
+                rty = ty + 2
+                subY = hasProgress and (y + 20) or (y + 22)
+                barY = y + 35
+            else
+                ty = hasProgress and (y + 5) or (y + floor((rowH - UI_FONT_H) / 2))
+                rty = hasProgress and (y + 7) or (y + floor((rowH - UI_META_H) / 2))
+                barY = y + 31
+            end
 
             setUiFont()
             gfx.drawTextInRect(
@@ -3194,11 +3546,22 @@ function ui.drawLibrary(now)
             )
             setUiMetaFont()
             gfx.drawTextAligned(rightLabel, SCREEN_W - 22, rty, kTextAlignment.right)
+            if hasSubtitle then
+                gfx.drawTextInRect(
+                    b.subtitle,
+                    18,
+                    subY,
+                    SCREEN_W - 44,
+                    UI_META_H + 2,
+                    nil,
+                    "...",
+                    kTextAlignment.left
+                )
+            end
             setUiFont()
 
             -- Inline 3px editorial progress bar for started books
             if hasProgress then
-                local barY = y + 31
                 gfx.drawLine(18, barY + 1, 18 + barW, barY + 1)
                 gfx.fillRect(18, barY, max(4, floor(barW * pctRatio)), 3)
             end
@@ -3621,7 +3984,7 @@ function pd.AButtonDown()
                         closeModal()
                         openBook(targetBook, true)
                     elseif chosen.kind == "shelf" then
-                        state.folderMap[targetBook.title] = chosen.folder
+                        state.folderMap[targetBook.title] = chosen.folder or ""
                         flushStateToDisk()
                         refreshVisibleBooks()
                         closeModal()
@@ -4013,6 +4376,7 @@ setupMenus = function()
                 for k, v in pairs(state.folderMap) do
                     if v == delName then state.folderMap[k] = nil end
                 end
+                calibre.remapAutoFoldersOnly()
                 currentTabIdx = 0
                 anim.tabInit = false
                 flushStateToDisk()

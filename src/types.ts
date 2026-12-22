@@ -51,6 +51,10 @@ export interface BookEntry {
   path: string;
   isPDB: boolean;
   customContent?: string;
+  author?: string;
+  series?: string;
+  seriesIndex?: number;
+  tags?: string[];
 }
 
 export interface Chapter {
@@ -113,6 +117,10 @@ export interface PersistedState extends FolioSettings {
     ext: '.pdb' | '.txt' | '.epub' | '.xtc';
     isPDB: boolean;
     content: string;
+    author?: string;
+    series?: string;
+    seriesIndex?: number;
+    tags?: string[];
   }>;
 }
 

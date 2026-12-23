@@ -10,9 +10,10 @@ const STORAGE_KEY = 'folio_playdate_state_v1';
 
 export const DEFAULT_PERSISTED_STATE: PersistedState = {
   fontScaleV3: true,
+  fontDefaultV4: true,
   tutorialSeen: false,
   darkMode: false,
-  fontFamilyId: DEFAULT_FONT_FAMILY_ID, // Literata Bold
+  fontFamilyId: DEFAULT_FONT_FAMILY_ID, // DejaVu Serif (native 1-bit hinted)
   fontSizeId: DEFAULT_FONT_SIZE_ID, // Large (33px)
   marginPreset: 'normal',
   spacingPreset: 'normal',
@@ -39,10 +40,13 @@ export function loadPersistedState(): PersistedState {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return DEFAULT_PERSISTED_STATE;
     const parsed = JSON.parse(raw) as Partial<PersistedState>;
-    const validFamily =
+    let validFamily =
       parsed.fontScaleV3 && FONT_FAMILIES.some((f) => f.id === parsed.fontFamilyId)
         ? parsed.fontFamilyId!
         : DEFAULT_FONT_FAMILY_ID;
+    if (!parsed.fontDefaultV4 && validFamily === 'literata-bold') {
+      validFamily = DEFAULT_FONT_FAMILY_ID;
+    }
     const validSize =
       parsed.fontScaleV3 && FONT_SIZES.some((s) => s.id === parsed.fontSizeId)
         ? parsed.fontSizeId!
@@ -51,6 +55,7 @@ export function loadPersistedState(): PersistedState {
       ...DEFAULT_PERSISTED_STATE,
       ...parsed,
       fontScaleV3: true,
+      fontDefaultV4: true,
       tutorialSeen: Boolean(parsed.tutorialSeen),
       fontFamilyId: validFamily,
       fontSizeId: validSize,

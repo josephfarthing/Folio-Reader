@@ -19,7 +19,7 @@
     softHyphens: true,
     collapseNewlines: true,
     xtcStyle: {
-      fontPreset: 'serif-bold',
+      fontPreset: 'dejavu-serif',
       customFontFamily: '',
       fontSize: 20,
       spacing: 'normal',
@@ -134,7 +134,7 @@
       state.format === 'xtc'
         ? state.xtcStyle
         : {
-            fontPreset: 'serif-bold',
+            fontPreset: 'dejavu-serif',
             fontSize: 20,
             spacing: 'normal',
             margins: 'standard',
@@ -158,7 +158,7 @@
       state.format === 'xtc'
         ? state.xtcStyle
         : {
-            fontPreset: 'serif-bold',
+            fontPreset: 'dejavu-serif',
             fontSize: 20,
             spacing: 'normal',
             margins: 'standard',
@@ -215,7 +215,7 @@
 
     if (!skipReparse) {
       if (state.sourceType === 'sample') {
-        loadSampleBook(isPdb ? 'serif-bold' : state.xtcStyle.fontPreset).catch(function (err) {
+        loadSampleBook(isPdb ? 'dejavu-serif' : state.xtcStyle.fontPreset).catch(function (err) {
           setStatus('Error: ' + err.message, 'error');
         });
       } else {
@@ -305,7 +305,7 @@
         ? presetOverride
         : state.format === 'xtc'
           ? state.xtcStyle.fontPreset
-          : 'serif-bold';
+          : 'dejavu-serif';
     const sample = FC.getSampleBookForPreset
       ? FC.getSampleBookForPreset(activePreset)
       : FC.SAMPLE_BOOK;

@@ -169,24 +169,38 @@ FAMILIES = [
     {
         "prefix": "Folio-DejaVuSerif",
         "size_scale": 0.70,
-        "regular": ("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf", False),
-        "italic":  ("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf", True),
-        "bold":    ("/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf", False),
+        "regular": ("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf", False, 0),
+        "italic":  ("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf", True, 0),
+        "bold":    ("/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf", False, 0),
+    },
+    {
+        "prefix": "Folio-DejaVuSerifBold",
+        "size_scale": 0.68,
+        "regular": ("/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf", False, 0),
+        "italic":  ("/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf", True, 0),
+        "bold":    ("/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf", False, 1),
     },
     {
         "prefix": "Folio-LiberationSerif",
         "size_scale": 0.79,
-        "regular": ("/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf", False),
-        "italic":  ("/usr/share/fonts/truetype/liberation/LiberationSerif-Italic.ttf", False),
-        "bold":    ("/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf", False),
+        "regular": ("/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf", False, 0),
+        "italic":  ("/usr/share/fonts/truetype/liberation/LiberationSerif-Italic.ttf", False, 0),
+        "bold":    ("/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf", False, 0),
     },
     {
         "prefix": "Folio-DejaVuSans",
         "size_scale": 0.69,
-        "regular": ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", False),
-        "italic":  ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", True),
-        "bold":    ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", False),
+        "regular": ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", False, 0),
+        "italic":  ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", True, 0),
+        "bold":    ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", False, 0),
     },
+]
+
+UI_FONTS = [
+    ("Folio-UI-Regular", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",      14, 22, 20),
+    ("Folio-UI-Bold",    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 14, 22, 20),
+    ("Folio-UI-Meta",    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",      12, 18, 17),
+    ("Folio-HUD-Large",  "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 15, 22, 21),
 ]
 
 # Kerning pair domain (identical to generate_playdate_fonts.mjs)
@@ -284,7 +298,9 @@ def min_horizontal_clearance(ga, gb, offset, cell_h):
     return min_gap
 
 
-def render_playdate_font(ft, ft_handle, ttf_path, synthetic_italic, px_size, cell_w, cell_h, out_base):
+def render_playdate_font(
+    ft, ft_handle, ttf_path, synthetic_italic, px_size, cell_w, cell_h, out_base, is_reading=True
+):
     face_ptr = ctypes.POINTER(FT_FaceRec)()
     err = ft.FT_New_Face(ft_handle, ttf_path.encode("utf-8"), 0, ctypes.byref(face_ptr))
     if err != 0:
@@ -370,7 +386,7 @@ def render_playdate_font(ft, ft_handle, ttf_path, synthetic_italic, px_size, cel
             bw, bh, bleft, btop, raw_adv, pixels = raw_glyphs[ch]
 
             if ch == " ":
-                min_space = max(5, int(round(px_size * 0.27)))
+                min_space = max(5 if is_reading else 4, int(round(px_size * 0.27)))
                 space_w = min(cell_w, max(min_space, int(round(raw_adv * 1.05))))
                 glyphs[ch] = {
                     "ch": ch,
@@ -554,17 +570,19 @@ def main():
     assert ft.FT_Init_FreeType(ctypes.byref(ft_handle)) == 0
 
     total = 0
+    total_jobs = len(FAMILIES) * len(SIZES) * 3 + len(UI_FONTS)
     min_kern = 999999
     max_kern = 0
     for fam in FAMILIES:
         for suffix, cell_w, cell_h in SIZES:
-            px_size = max(12, int(round(cell_h * fam["size_scale"])))
+            base_px = max(12, int(round(cell_h * fam["size_scale"])))
             variants = [
                 ("", fam["regular"]),
                 ("-Italic", fam["italic"]),
                 ("-Bold", fam["bold"]),
             ]
-            for style_suffix, (ttf_path, synth_italic) in variants:
+            for style_suffix, (ttf_path, synth_italic, px_bump) in variants:
+                px_size = base_px + px_bump
                 name = f"{fam['prefix']}-{suffix}{style_suffix}"
                 out_base = os.path.join(out_dir, name)
                 k_count = render_playdate_font(
@@ -576,11 +594,30 @@ def main():
                     cell_w,
                     cell_h,
                     out_base,
+                    is_reading=True,
                 )
                 total += 1
                 min_kern = min(min_kern, k_count)
                 max_kern = max(max_kern, k_count)
-                print(f"  [{total:2d}/54] {name:<36s} {px_size:2d}px -> {cell_w}x{cell_h}  ({k_count} kerns)")
+                print(f"  [{total:2d}/{total_jobs}] {name:<36s} {px_size:2d}px -> {cell_w}x{cell_h}  ({k_count} kerns)")
+
+    for ui_name, ttf_path, px_size, cell_w, cell_h in UI_FONTS:
+        out_base = os.path.join(out_dir, ui_name)
+        k_count = render_playdate_font(
+            ft,
+            ft_handle,
+            ttf_path,
+            False,
+            px_size,
+            cell_w,
+            cell_h,
+            out_base,
+            is_reading=False,
+        )
+        total += 1
+        min_kern = min(min_kern, k_count)
+        max_kern = max(max_kern, k_count)
+        print(f"  [{total:2d}/{total_jobs}] {ui_name:<36s} {px_size:2d}px -> {cell_w}x{cell_h}  ({k_count} kerns)")
 
     ft.FT_Done_FreeType(ft_handle)
     print(f"\nGenerated {total} native 1-bit hinted Playdate fonts (kerns range: {min_kern}..{max_kern})")

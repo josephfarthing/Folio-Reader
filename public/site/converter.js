@@ -52,6 +52,12 @@
       family: '"DejaVu Serif", Georgia, serif',
       dir: 'ltr',
     },
+    'dejavu-serif-bold': {
+      label: 'DejaVu Serif Bold (1-Bit Thick)',
+      weight: '700',
+      family: '"DejaVu Serif", Georgia, serif',
+      dir: 'ltr',
+    },
     'liberation-serif': {
       label: 'Liberation Serif (1-Bit Classic)',
       weight: '400',
@@ -153,7 +159,7 @@
     grek: 'greek-serif',
     deva: 'devanagari-sans',
     thai: 'thai-sans',
-    latin: 'serif-bold',
+    latin: 'dejavu-serif',
   };
 
   const SCRIPT_LABELS = {
@@ -252,7 +258,7 @@
       (best.score >= counts.latin * 0.2 || totalLetters === best.score);
 
     const script = isNonLatin ? best.id : 'latin';
-    const recommendedFont = SCRIPT_TO_FONT[script] || 'serif-bold';
+    const recommendedFont = SCRIPT_TO_FONT[script] || 'dejavu-serif';
     const isRtl = script === 'ar' || script === 'he';
 
     return {
@@ -1398,7 +1404,7 @@
         '", "Noto Serif CJK JP", "Noto Sans", serif'
       );
     }
-    const preset = FONT_PRESETS[(style && style.fontPreset) || 'serif-bold'] || FONT_PRESETS['serif-bold'];
+    const preset = FONT_PRESETS[(style && style.fontPreset) || 'dejavu-serif'] || FONT_PRESETS['dejavu-serif'];
     const weight = isHeading ? '700' : preset.weight;
     return weight + ' ' + scaledSize + 'px ' + preset.family;
   }

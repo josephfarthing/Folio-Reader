@@ -8,7 +8,7 @@
       name="description"
       content="Folio is a native EPUB e-reader for Panic Playdate, with an optional in-browser converter for TXT, Markdown, HTML, and custom Folio formats."
     />
-    <link rel="stylesheet" href="./style.css?v=7" />
+    <link rel="stylesheet" href="./style.css?v=8" />
   </head>
   <body data-github-repo="josephfarthing/Folio-Reader">
     <header class="site-header">
@@ -54,7 +54,7 @@
               <p class="hero-lead">
                 Drop DRM-free EPUB books straight onto your Playdate and read natively on
                 its 1-bit screen. Turn pages with the crank, buttons, or D-pad, switch
-                between eight built-in fonts — including native 1-bit hinted book typefaces —
+                between nine built-in fonts — including native 1-bit hinted book typefaces —
                 and pick up right where you left off.
               </p>
 
@@ -214,13 +214,14 @@
                         <option value="thai-sans">Thai</option>
                       </optgroup>
                       <optgroup label="Latin / Editorial">
-                        <option value="serif-bold" selected>Literata Bold</option>
+                        <option value="dejavu-serif" selected>DejaVu Serif (1-Bit Hinted)</option>
+                        <option value="dejavu-serif-bold">DejaVu Serif Bold (1-Bit Thick)</option>
+                        <option value="liberation-serif">Liberation Serif (1-Bit Classic)</option>
+                        <option value="dejavu-sans">DejaVu Sans (1-Bit Hinted)</option>
+                        <option value="serif-bold">Literata Bold</option>
                         <option value="serif-regular">Editorial Serif</option>
                         <option value="slab-serif">Slab Serif</option>
                         <option value="clean-sans">Clean Sans</option>
-                        <option value="dejavu-serif">DejaVu Serif (1-Bit Hinted)</option>
-                        <option value="liberation-serif">Liberation Serif (1-Bit Classic)</option>
-                        <option value="dejavu-sans">DejaVu Sans (1-Bit Hinted)</option>
                       </optgroup>
                     </select>
                   </div>
@@ -1161,8 +1162,8 @@
     </footer>
 
     <script src="./releases.js?v=5"></script>
-    <script src="./converter.js?v=7"></script>
-    <script src="./font-converter.js?v=7"></script>
-    <script src="./app.js?v=7"></script>
+    <script src="./converter.js?v=8"></script>
+    <script src="./font-converter.js?v=8"></script>
+    <script src="./app.js?v=8"></script>
   </body>
 </html>

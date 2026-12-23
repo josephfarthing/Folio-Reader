@@ -21,7 +21,8 @@ export type FontFamilyId =
   | 'atkinson'
   | 'dejavu-serif'
   | 'liberation-serif'
-  | 'dejavu-sans';
+  | 'dejavu-sans'
+  | 'dejavu-serif-bold';
 export type FontSizeId = 'small' | 'medium' | 'large' | 'xlarge' | 'jumbo' | 'max';
 
 export interface FontFamilyOption {
@@ -112,6 +113,7 @@ export interface FolioSettings {
 
 export interface PersistedState extends FolioSettings {
   fontScaleV3?: boolean;
+  fontDefaultV4?: boolean;
   tutorialSeen?: boolean;
   libSort: LibrarySortMode;
   readSeq: number;
@@ -160,7 +162,7 @@ export const CONTENT_HEIGHT = 224; // Standard 400x224 XTC2 & base reflowable vi
 export const HUD_STANDARD_HEIGHT = 18;
 export const HUD_LARGE_HEIGHT = 24;
 export const SETTINGS_ROW_COUNT = 10;
-export const DEFAULT_FONT_FAMILY_ID: FontFamilyId = 'literata-bold';
+export const DEFAULT_FONT_FAMILY_ID: FontFamilyId = 'dejavu-serif';
 export const DEFAULT_FONT_SIZE_ID: FontSizeId = 'large';
 
 export function getFooterHeightPx(footerMode: FooterMode, hudLarge: boolean): number {
@@ -273,6 +275,15 @@ export const FONT_FAMILIES: FontFamilyOption[] = [
     fontWeight: 400,
     boldWeight: 700,
     sizeScale: 0.69,
+  },
+  {
+    id: 'dejavu-serif-bold',
+    name: 'DejaVu Serif Bold',
+    styleNote: 'Thicker 1-bit serif',
+    fontFamily: "'DejaVu Serif', Georgia, serif",
+    fontWeight: 700,
+    boldWeight: 800,
+    sizeScale: 0.68,
   },
 ];
 

@@ -610,10 +610,12 @@ test('static converter parses EPUB3 nav.xhtml & EPUB2 toc.ncx including multi-ch
 });
 
 test('Playdate Font Converter serializes spec-valid .fnt, filters -- kerning, builds valid ZIP, and exposes 1-bit presets', () => {
-  // New 1-bit hinted presets are registered in Book Converter too
+  // New 1-bit hinted presets are registered in Book Converter too, and DejaVu Serif is the Latin default
   assert.ok(FC.FONT_PRESETS['dejavu-serif']);
+  assert.ok(FC.FONT_PRESETS['dejavu-serif-bold']);
   assert.ok(FC.FONT_PRESETS['liberation-serif']);
   assert.ok(FC.FONT_PRESETS['dejavu-sans']);
+  assert.equal(FC.detectDocumentScript('Call me Ishmael.').recommendedFont, 'dejavu-serif');
 
   // Exact 272-glyph Folio charset (16x17) and 95-glyph ASCII charset with zero duplicates
   assert.equal(FFC.FOLIO_CHARSET.length, 272);

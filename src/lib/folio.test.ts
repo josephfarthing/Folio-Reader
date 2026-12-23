@@ -286,8 +286,8 @@ test('XTC2 1-bit packer, Zlib container, and 4Hz power profile match c_src/epub_
   assert.equal(xtc4Hz.spiWritesPerMinIdle, 0);
 });
 
-test('8 reading font families x 6 sizes (24-46px) match Playdate .fnt assets and Large HUD viewport math', () => {
-  assert.equal(FONT_FAMILIES.length, 8);
+test('9 reading font families x 6 sizes (24-46px) match Playdate .fnt assets and Large HUD viewport math', () => {
+  assert.equal(FONT_FAMILIES.length, 9);
   assert.equal(FONT_SIZES.length, 6);
   assert.equal(SETTINGS_ROW_COUNT, 10);
   assert.ok(FOOTER_MODE_OPTIONS.some((o) => o.id === 'ch-time'));
@@ -297,9 +297,9 @@ test('8 reading font families x 6 sizes (24-46px) match Playdate .fnt assets and
   );
 
   const defaultFont = resolveReaderFont(DEFAULT_FONT_FAMILY_ID, DEFAULT_FONT_SIZE_ID);
-  assert.equal(defaultFont.familyId, 'literata-bold');
+  assert.equal(defaultFont.familyId, 'dejavu-serif');
   assert.equal(defaultFont.sizeId, 'large');
-  assert.equal(defaultFont.fontWeight, 600);
+  assert.equal(defaultFont.fontWeight, 400);
   assert.equal(defaultFont.lineHeightPx, 33);
 
   const familyPrefixes: Record<string, string> = {
@@ -311,6 +311,7 @@ test('8 reading font families x 6 sizes (24-46px) match Playdate .fnt assets and
     'dejavu-serif': 'Folio-DejaVuSerif',
     'liberation-serif': 'Folio-LiberationSerif',
     'dejavu-sans': 'Folio-DejaVuSans',
+    'dejavu-serif-bold': 'Folio-DejaVuSerifBold',
   };
   const sizeSuffixes: Record<string, string> = {
     small: 'Small',
@@ -370,10 +371,10 @@ test('interactive Folio tutorial has 6 steps and steps forward, backward, and co
   assert.deepEqual(stepTutorial(5, 1), { nextStep: 5, completed: true });
 });
 
-test('all 148 Playdate .fnt files (Regular, Italic, Bold + UI/HUD) include 272 multilingual glyphs, tracking=0, valid PNG tables, and kerning pairs', () => {
+test('all 166 Playdate .fnt files (Regular, Italic, Bold + UI/HUD) include 272 multilingual glyphs, tracking=0, valid PNG tables, and kerning pairs', () => {
   const fontDir = path.resolve(process.cwd(), 'source/fonts/folio');
   const fntFiles = fs.readdirSync(fontDir).filter((f) => f.endsWith('.fnt')).sort();
-  assert.equal(fntFiles.length, 148);
+  assert.equal(fntFiles.length, 166);
 
   const requiredChars = ['space', 'f', 'u', 'é', 'ü', 'ñ', 'ß', 'œ', 'ł', 'ž', 'ș', 'ğ', 'Æ', '«', '—', '’', '€'];
 
@@ -900,6 +901,9 @@ test('source/main.lua stays strictly under Playdate Lua 220-local chunk limit wi
   assert.ok(luaSrc.includes('function calibre.buildCacheSlug('));
   assert.ok(luaSrc.includes('function calibre.formatSubtitle('));
   assert.ok(luaSrc.includes('b.subtitle'));
+  assert.ok(luaSrc.includes('local DEFAULT_FONT_FAMILY_IDX <const> = 6'));
+  assert.ok(luaSrc.includes('fontDefaultV4 = true'));
+  assert.ok(luaSrc.includes('Folio-DejaVuSerifBold'));
 });
 
 test('layoutBackwardPage lands cleanly at the end of the previous chapter with zero lost text and zero 1-line drift', () => {
@@ -1439,7 +1443,7 @@ test('c_src/epub_bridge.c uses streaming XHTML extraction, chunked PDB finalizat
   assert.ok(cSrc.includes('xs_match_anchor'), 'C streaming XHTML parser must resolve #fragment anchors');
 
   const pdxinfo = fs.readFileSync(path.resolve(process.cwd(), 'source/pdxinfo'), 'utf-8');
-  assert.match(pdxinfo, /version=1\.0\.20/);
-  assert.match(pdxinfo, /buildNumber=20/);
+  assert.match(pdxinfo, /version=1\.0\.21/);
+  assert.match(pdxinfo, /buildNumber=21/);
 });
 

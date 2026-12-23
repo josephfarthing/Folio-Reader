@@ -94,7 +94,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
       style={{
         width: `${DEVICE_WIDTH}px`,
         height: `${DEVICE_HEIGHT}px`,
-        fontFamily: "'Plus Jakarta Sans', system-ui, sans-serif",
+        fontFamily: "'DejaVu Sans', system-ui, sans-serif",
       }}
       data-testid="folio-library"
     >

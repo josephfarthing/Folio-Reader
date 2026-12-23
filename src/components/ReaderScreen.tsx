@@ -410,7 +410,7 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
             paddingLeft: `${margin.x}px`,
             paddingRight: `${margin.x}px`,
             paddingBottom: '2px',
-            fontFamily: "'Plus Jakarta Sans', system-ui, sans-serif",
+            fontFamily: "'DejaVu Sans', system-ui, sans-serif",
           }}
           data-testid="folio-footer-hud"
         >
@@ -440,7 +440,7 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
       {isSkimming && (
         <div
           className="absolute inset-0 flex items-center justify-center pointer-events-none"
-          style={{ fontFamily: "'Plus Jakarta Sans', system-ui, sans-serif" }}
+          style={{ fontFamily: "'DejaVu Sans', system-ui, sans-serif" }}
           data-testid="fast-skim-card"
         >
           <div className="w-[320px] rounded-[5px] border-2 border-current bg-[#B7B5AD] [.playdate-lcd-inverted_&]:bg-[#1A1918] shadow-[3px_3px_0_currentColor] px-4 py-3.5 text-center folio-sheet-enter">

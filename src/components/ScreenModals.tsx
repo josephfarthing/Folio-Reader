@@ -246,7 +246,7 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
     return (
       <div
         className="absolute inset-0 z-20 flex items-center justify-between px-2.5 py-2.5 bg-[#B7B5AD]/92 [.playdate-lcd-inverted_&]:bg-[#1A1918]/92"
-        style={{ fontFamily: "'Plus Jakarta Sans', system-ui, sans-serif" }}
+        style={{ fontFamily: "'DejaVu Sans', system-ui, sans-serif" }}
         role="dialog"
         aria-label="Playdate System Menu"
         data-testid="pause-menu-modal"
@@ -391,7 +391,7 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
     return (
       <div
         className="absolute inset-0 z-20 flex items-center justify-center p-2 bg-[#B7B5AD]/88 [.playdate-lcd-inverted_&]:bg-[#1A1918]/88"
-        style={{ fontFamily: "'Plus Jakarta Sans', system-ui, sans-serif" }}
+        style={{ fontFamily: "'DejaVu Sans', system-ui, sans-serif" }}
         role="dialog"
         aria-label="Chapters and Bookmarks"
         data-testid="nav-modal"
@@ -692,7 +692,7 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
     return (
       <div
         className="absolute inset-0 z-20 flex items-center justify-center p-2 bg-[#B7B5AD]/88 [.playdate-lcd-inverted_&]:bg-[#1A1918]/88"
-        style={{ fontFamily: "'Plus Jakarta Sans', system-ui, sans-serif" }}
+        style={{ fontFamily: "'DejaVu Sans', system-ui, sans-serif" }}
         role="dialog"
         aria-label="Typography and Display"
         data-testid="settings-modal"
@@ -846,7 +846,7 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
     return (
       <div
         className="absolute inset-0 z-20 flex items-center justify-center p-2 bg-[#B7B5AD]/88 [.playdate-lcd-inverted_&]:bg-[#1A1918]/88"
-        style={{ fontFamily: "'Plus Jakarta Sans', system-ui, sans-serif" }}
+        style={{ fontFamily: "'DejaVu Sans', system-ui, sans-serif" }}
         role="dialog"
         aria-label="Book Options"
         data-testid="folder-assign-modal"
@@ -940,7 +940,7 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
     return (
       <div
         className="absolute inset-0 z-20 flex items-center justify-center p-3 bg-[#B7B5AD]/88 [.playdate-lcd-inverted_&]:bg-[#1A1918]/88"
-        style={{ fontFamily: "'Plus Jakarta Sans', system-ui, sans-serif" }}
+        style={{ fontFamily: "'DejaVu Sans', system-ui, sans-serif" }}
         role="dialog"
         aria-label="Create New Folder"
         data-testid="new-folder-modal"
@@ -1015,7 +1015,7 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
     return (
       <div
         className="absolute inset-0 z-20 flex items-center justify-center p-2 bg-[#B7B5AD]/90 [.playdate-lcd-inverted_&]:bg-[#1A1918]/90"
-        style={{ fontFamily: "'Plus Jakarta Sans', system-ui, sans-serif" }}
+        style={{ fontFamily: "'DejaVu Sans', system-ui, sans-serif" }}
         role="dialog"
         aria-label="Folio Tutorial"
         data-testid="tutorial-modal"

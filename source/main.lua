@@ -123,17 +123,18 @@ local function setUiHudLargeFont()
     gfx.setFont(uiHudLargeFont)
 end
 
--- 8 hardware-calibrated 1-bit reading families x 6 sizes (24px–46px), lazy-loaded on demand
--- (indices 6–8 use FreeType FT_LOAD_TARGET_MONO native TrueType 1-bit bytecode hinting)
+-- 9 hardware-calibrated 1-bit reading families x 6 sizes (24px–46px), lazy-loaded on demand
+-- (indices 6–9 use FreeType FT_LOAD_TARGET_MONO native TrueType 1-bit bytecode hinting)
 local FONT_FAMILIES <const> = {
-    { name = "Literata Bold",    prefix = "fonts/folio/Folio-LiterataBold" },
-    { name = "Literata",         prefix = "fonts/folio/Folio-Literata" },
-    { name = "Bitter",           prefix = "fonts/folio/Folio-Bitter" },
-    { name = "Merriweather",     prefix = "fonts/folio/Folio-Merriweather" },
-    { name = "Atkinson",         prefix = "fonts/folio/Folio-Atkinson" },
-    { name = "DejaVu Serif",     prefix = "fonts/folio/Folio-DejaVuSerif" },
-    { name = "Liberation Serif", prefix = "fonts/folio/Folio-LiberationSerif" },
-    { name = "DejaVu Sans",      prefix = "fonts/folio/Folio-DejaVuSans" },
+    { name = "Literata Bold",     prefix = "fonts/folio/Folio-LiterataBold" },
+    { name = "Literata",          prefix = "fonts/folio/Folio-Literata" },
+    { name = "Bitter",            prefix = "fonts/folio/Folio-Bitter" },
+    { name = "Merriweather",      prefix = "fonts/folio/Folio-Merriweather" },
+    { name = "Atkinson",          prefix = "fonts/folio/Folio-Atkinson" },
+    { name = "DejaVu Serif",      prefix = "fonts/folio/Folio-DejaVuSerif" },
+    { name = "Liberation Serif",  prefix = "fonts/folio/Folio-LiberationSerif" },
+    { name = "DejaVu Sans",       prefix = "fonts/folio/Folio-DejaVuSans" },
+    { name = "DejaVu Serif Bold", prefix = "fonts/folio/Folio-DejaVuSerifBold" },
 }
 
 local FONT_SIZES <const> = {
@@ -145,7 +146,7 @@ local FONT_SIZES <const> = {
     { name = "Max (46px)",    suffix = "Max" },
 }
 
-local DEFAULT_FONT_FAMILY_IDX <const> = 1 -- Literata Bold (slightly bolder editorial serif)
+local DEFAULT_FONT_FAMILY_IDX <const> = 6 -- DejaVu Serif (native 1-bit bytecode-hinted book serif)
 local DEFAULT_FONT_SIZE_IDX <const>   = 3 -- Large (33px)
 
 -- Lazy-loads the active reading family+size trio (Regular, -Italic, -Bold) on demand so
@@ -211,10 +212,11 @@ local FOLDER_VISIBLE_ROWS <const> = 5
 -- 3. PERSISTENT STATE & RUNTIME VARIABLES
 ----------------------------------------------------------------------
 -- Persisted to `Data/<bundle>/folio_state.json` via `pd.datastore` (debounced on writes).
--- Migration flags (`fontScaleV3`, `footerV2`) let older save files upgrade cleanly in `loadState()`.
+-- Migration flags (`fontScaleV3`, `fontDefaultV4`, `footerV2`) let older save files upgrade cleanly in `loadState()`.
 -- `books[title]` stores `{ byte, pct, bookmarks = { { byte, pct, snippet } }, lutKey, lut }`.
 local state = {
     fontScaleV3 = true,
+    fontDefaultV4 = true,
     footerV2 = true,
     darkMode = false,
     fontFamilyIdx = DEFAULT_FONT_FAMILY_IDX,
@@ -545,11 +547,15 @@ local function loadState()
             state.fontFamilyIdx = loaded.fontFamilyIdx or DEFAULT_FONT_FAMILY_IDX
             state.fontSizeIdx = loaded.fontSizeIdx or DEFAULT_FONT_SIZE_IDX
         else
-            -- Upgrade older saves smoothly to the bolder Literata Bold 33px hardware default
             state.fontFamilyIdx = DEFAULT_FONT_FAMILY_IDX
             state.fontSizeIdx = DEFAULT_FONT_SIZE_IDX
         end
+        if not loaded.fontDefaultV4 and (loaded.fontFamilyIdx == nil or loaded.fontFamilyIdx == 1) then
+            -- Smoothly upgrade previous default (Literata Bold) to native 1-bit hinted DejaVu Serif while preserving custom picks
+            state.fontFamilyIdx = DEFAULT_FONT_FAMILY_IDX
+        end
         state.fontScaleV3 = true
+        state.fontDefaultV4 = true
         state.marginIdx = loaded.marginIdx or 2
         state.spacingIdx = loaded.spacingIdx or 2
         if loaded.footerV2 then

@@ -124,20 +124,21 @@ local function setUiHudLargeFont()
 end
 
 -- 12 hardware-calibrated 1-bit reading families x 6 sizes (24px–46px), lazy-loaded on demand
--- (indices 1–10 use FreeType FT_LOAD_TARGET_MONO native TrueType 1-bit bytecode hinting)
+-- (indices 1–10 use FreeType FT_LOAD_TARGET_MONO native TrueType 1-bit bytecode hinting;
+--  bitmap derivatives carry distinct Folio names per upstream RFN/trademark licences — see fonts/LICENSES.txt)
 local FONT_FAMILIES <const> = {
-    { name = "DejaVu Serif",          prefix = "fonts/folio/Folio-DejaVuSerif" },
-    { name = "DejaVu Serif Bold",     prefix = "fonts/folio/Folio-DejaVuSerifBold" },
-    { name = "PT Serif",              prefix = "fonts/folio/Folio-PTSerif" },
-    { name = "PT Serif Bold",         prefix = "fonts/folio/Folio-PTSerifBold" },
-    { name = "Liberation Serif",      prefix = "fonts/folio/Folio-LiberationSerif" },
-    { name = "Liberation Serif Bold", prefix = "fonts/folio/Folio-LiberationSerifBold" },
-    { name = "DejaVu Sans",           prefix = "fonts/folio/Folio-DejaVuSans" },
-    { name = "PT Sans",               prefix = "fonts/folio/Folio-PTSans" },
-    { name = "Liberation Sans",       prefix = "fonts/folio/Folio-LiberationSans" },
-    { name = "Ubuntu",                prefix = "fonts/folio/Folio-Ubuntu" },
-    { name = "Bitter",                prefix = "fonts/folio/Folio-Bitter" },
-    { name = "Merriweather",          prefix = "fonts/folio/Folio-Merriweather" },
+    { name = "DejaVu Serif",       prefix = "fonts/folio/Folio-DejaVuSerif" },
+    { name = "DejaVu Serif Bold",  prefix = "fonts/folio/Folio-DejaVuSerifBold" },
+    { name = "Neva Serif",         prefix = "fonts/folio/Folio-NevaSerif" },
+    { name = "Neva Serif Bold",    prefix = "fonts/folio/Folio-NevaSerifBold" },
+    { name = "Classic Serif",      prefix = "fonts/folio/Folio-ClassicSerif" },
+    { name = "Classic Serif Bold", prefix = "fonts/folio/Folio-ClassicSerifBold" },
+    { name = "DejaVu Sans",        prefix = "fonts/folio/Folio-DejaVuSans" },
+    { name = "Neva Sans",          prefix = "fonts/folio/Folio-NevaSans" },
+    { name = "Classic Sans",       prefix = "fonts/folio/Folio-ClassicSans" },
+    { name = "Humanist Sans",      prefix = "fonts/folio/Folio-HumanistSans" },
+    { name = "Book Slab",          prefix = "fonts/folio/Folio-BookSlab" },
+    { name = "Press Serif",        prefix = "fonts/folio/Folio-PressSerif" },
 }
 
 local FONT_SIZES <const> = {

@@ -16,16 +16,16 @@ export interface JumpOrigin {
 export type FontFamilyId =
   | 'dejavu-serif'
   | 'dejavu-serif-bold'
-  | 'pt-serif'
-  | 'pt-serif-bold'
-  | 'liberation-serif'
-  | 'liberation-serif-bold'
+  | 'neva-serif'
+  | 'neva-serif-bold'
+  | 'classic-serif'
+  | 'classic-serif-bold'
   | 'dejavu-sans'
-  | 'pt-sans'
-  | 'liberation-sans'
-  | 'ubuntu'
-  | 'bitter'
-  | 'merriweather';
+  | 'neva-sans'
+  | 'classic-sans'
+  | 'humanist-sans'
+  | 'book-slab'
+  | 'press-serif';
 export type FontSizeId = 'small' | 'medium' | 'large' | 'xlarge' | 'jumbo' | 'max';
 
 export interface FontFamilyOption {
@@ -226,8 +226,8 @@ export const FONT_FAMILIES: FontFamilyOption[] = [
     sizeScale: 0.68,
   },
   {
-    id: 'pt-serif',
-    name: 'PT Serif',
+    id: 'neva-serif',
+    name: 'Neva Serif',
     styleNote: '1-bit literary serif',
     fontFamily: "'PT Serif', Georgia, serif",
     fontWeight: 400,
@@ -235,8 +235,8 @@ export const FONT_FAMILIES: FontFamilyOption[] = [
     sizeScale: 0.76,
   },
   {
-    id: 'pt-serif-bold',
-    name: 'PT Serif Bold',
+    id: 'neva-serif-bold',
+    name: 'Neva Serif Bold',
     styleNote: 'Thicker 1-bit literary',
     fontFamily: "'PT Serif', Georgia, serif",
     fontWeight: 700,
@@ -244,8 +244,8 @@ export const FONT_FAMILIES: FontFamilyOption[] = [
     sizeScale: 0.73,
   },
   {
-    id: 'liberation-serif',
-    name: 'Liberation Serif',
+    id: 'classic-serif',
+    name: 'Classic Serif',
     styleNote: '1-bit classic serif',
     fontFamily: "'Liberation Serif', 'Times New Roman', Georgia, serif",
     fontWeight: 400,
@@ -253,8 +253,8 @@ export const FONT_FAMILIES: FontFamilyOption[] = [
     sizeScale: 0.79,
   },
   {
-    id: 'liberation-serif-bold',
-    name: 'Liberation Serif Bold',
+    id: 'classic-serif-bold',
+    name: 'Classic Serif Bold',
     styleNote: 'Thicker 1-bit classic',
     fontFamily: "'Liberation Serif', 'Times New Roman', Georgia, serif",
     fontWeight: 700,
@@ -271,8 +271,8 @@ export const FONT_FAMILIES: FontFamilyOption[] = [
     sizeScale: 0.69,
   },
   {
-    id: 'pt-sans',
-    name: 'PT Sans',
+    id: 'neva-sans',
+    name: 'Neva Sans',
     styleNote: '1-bit humanist sans',
     fontFamily: "'PT Sans', system-ui, sans-serif",
     fontWeight: 400,
@@ -280,8 +280,8 @@ export const FONT_FAMILIES: FontFamilyOption[] = [
     sizeScale: 0.73,
   },
   {
-    id: 'liberation-sans',
-    name: 'Liberation Sans',
+    id: 'classic-sans',
+    name: 'Classic Sans',
     styleNote: '1-bit crisp sans',
     fontFamily: "'Liberation Sans', Arial, system-ui, sans-serif",
     fontWeight: 400,
@@ -289,8 +289,8 @@ export const FONT_FAMILIES: FontFamilyOption[] = [
     sizeScale: 0.70,
   },
   {
-    id: 'ubuntu',
-    name: 'Ubuntu',
+    id: 'humanist-sans',
+    name: 'Humanist Sans',
     styleNote: '1-bit warm sans',
     fontFamily: "'Ubuntu', system-ui, sans-serif",
     fontWeight: 400,
@@ -298,8 +298,8 @@ export const FONT_FAMILIES: FontFamilyOption[] = [
     sizeScale: 0.70,
   },
   {
-    id: 'bitter',
-    name: 'Bitter',
+    id: 'book-slab',
+    name: 'Book Slab',
     styleNote: 'Sturdy slab serif',
     fontFamily: "'Bitter', Georgia, serif",
     fontWeight: 600,
@@ -307,8 +307,8 @@ export const FONT_FAMILIES: FontFamilyOption[] = [
     sizeScale: 0.72,
   },
   {
-    id: 'merriweather',
-    name: 'Merriweather',
+    id: 'press-serif',
+    name: 'Press Serif',
     styleNote: 'Crisp book serif',
     fontFamily: "'Merriweather', Georgia, serif",
     fontWeight: 600,

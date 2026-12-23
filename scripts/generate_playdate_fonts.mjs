@@ -75,11 +75,8 @@ const SIZES = [
 ];
 
 const READING_FAMILIES = [
-  { prefix: 'Folio-LiterataBold', cssFamily: "'Literata', Georgia, serif",               weight: 600, boldWeight: 750, italicWeight: 600, sizeScale: 0.72, threshold: 120 },
-  { prefix: 'Folio-Literata',     cssFamily: "'Literata', Georgia, serif",               weight: 500, boldWeight: 700, italicWeight: 500, sizeScale: 0.72, threshold: 124 },
-  { prefix: 'Folio-Bitter',       cssFamily: "'Bitter', Georgia, serif",                 weight: 600, boldWeight: 750, italicWeight: 600, sizeScale: 0.70, threshold: 122 },
-  { prefix: 'Folio-Merriweather', cssFamily: "'Merriweather', Georgia, serif",           weight: 600, boldWeight: 800, italicWeight: 600, sizeScale: 0.65, threshold: 124 },
-  { prefix: 'Folio-Atkinson',     cssFamily: "'Atkinson Hyperlegible Next', sans-serif", weight: 500, boldWeight: 700, italicWeight: 500, sizeScale: 0.72, threshold: 122 },
+  { prefix: 'Folio-BookSlab',   cssFamily: "'Bitter', Georgia, serif",       weight: 600, boldWeight: 750, italicWeight: 600, sizeScale: 0.70, threshold: 122 },
+  { prefix: 'Folio-PressSerif', cssFamily: "'Merriweather', Georgia, serif", weight: 600, boldWeight: 800, italicWeight: 600, sizeScale: 0.65, threshold: 124 },
 ];
 
 const UI_FONTS = [

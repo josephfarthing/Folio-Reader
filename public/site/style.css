@@ -1344,6 +1344,70 @@ a {
   color: var(--ink-secondary);
 }
 
+/* Typeface credits & licences strip */
+.credits-strip {
+  margin-top: 48px;
+  padding-top: 40px;
+  border-top: 1px solid var(--border);
+}
+
+.credits-lead {
+  margin: 10px 0 0;
+  max-width: 74ch;
+  font-size: 0.88rem;
+  line-height: 1.6;
+  color: var(--ink-secondary);
+}
+
+.credits-lead a,
+.footer-colophon a {
+  color: var(--ink);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.credits-lead code {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  background-color: var(--surface-subtle);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+.credits-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 24px;
+  margin: 22px 0 0;
+}
+
+.credit-item {
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.credit-item dt {
+  font-size: 0.94rem;
+  font-weight: 700;
+  color: var(--ink);
+  margin-bottom: 6px;
+}
+
+.credit-item dd {
+  margin: 0;
+  font-size: 0.85rem;
+  line-height: 1.55;
+  color: var(--ink-secondary);
+}
+
+.credit-licence {
+  display: block;
+  margin-top: 6px;
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--muted);
+}
+
 /* ==========================================================================
  * 7. Quiet Footer
  * ========================================================================== */
@@ -1411,7 +1475,8 @@ a {
     gap: 32px;
   }
 
-  .formats-grid {
+  .formats-grid,
+  .credits-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
@@ -1460,7 +1525,8 @@ a {
 
   .two-col-fields,
   .summary-bar,
-  .formats-grid {
+  .formats-grid,
+  .credits-grid {
     grid-template-columns: 1fr;
   }
 

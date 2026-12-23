@@ -1,4 +1,4 @@
-{"chapters":[{"title":"Welcome to Folio","index":1},{"title":"Adding Books & Formats","index":355},{"title":"Library & Custom Shelves","index":721},{"title":"Reading Controls","index":1074},{"title":"Typography & Large HUD","index":1454},{"title":"Battery & Sleep Card","index":1937}]}
+{"chapters":[{"title":"Welcome to Folio","index":1},{"title":"Adding Books & Formats","index":355},{"title":"Library & Custom Shelves","index":786},{"title":"Reading Controls","index":1139},{"title":"Typography & Large HUD","index":1563},{"title":"Battery & Sleep Card","index":2154},{"title":"Credits & Font Licences","index":2530}]}
 ---PDB---
 *WELCOME TO FOLIO*
 
@@ -8,9 +8,9 @@ Every type­face, mar­gin, and re­fresh state is tuned for Play­date’s 2.7-
 
 *ADDING BOOKS & FORMATS*
 
-Con­nect your Play­date via USB, re­boot to Data Disk (Set­tings -> Sys­tem), and copy books in­to Data/com.folio.reader/books/.
+Con­nect your Play­date via USB, re­boot to Data Disk (Set­tings -> Sys­tem), and copy books in­to Data/user.<id>.folio/books/ (or Data/com.folio.reader/books/ for SDK builds).
 
-Folio reads DRM-free .epub and .txt files na­tive­ly on-de­vice. It al­so sup­ports Fo­lio’s light­weight .pdb text for­mat and pre-ren­dered 1-bit .xtc (XTC2) books for in­stant page turns.
+Folio reads DRM-free .epub and .txt files na­tive­ly on-de­vice. It al­so sup­ports Fo­lio’s light­weight .pdb text for­mat and pre-ren­dered 1-bit .xtc (XTC2) books for non-Lat­in scripts or cus­tom fonts.
 
 *LIBRARY & CUSTOM SHELVES*
 
@@ -20,19 +20,38 @@ Press Left or Right to switch be­tween Reading, All Books, and up to five cus­
 
 *READING CONTROLS*
 
-Press A or Down to turn for­ward one page, and B or Up to turn back. Ro­tate the Crank for smooth, gap­less scroll­ing be­tween pre-ren­dered page buf­fers.
+Press A or Down to turn for­ward one page, and B or Up to turn back. Ro­tate the Crank for smooth, gap­less scroll­ing be­tween pre-ren­dered page buf­fers, or switch to Page Flip in Ty­pog­ra­phy.
 
 Hold B for half a sec­ond to drop or re­move a book­mark rib­bon. Tap Left to open Book­marks and Chap­ters, or hold Left while turn­ing the Crank to Fast Skim through the en­tire book.
 
 *TYPOGRAPHY & LARGE HUD*
 
-Open the Play­date Sys­tem Menu and choose Ty­pog­ra­phy to pick from five built-in fonts (Lit­er­a­ta Bold, Lit­er­a­ta, Bit­ter, Mer­ri­weath­er, and At­kin­son) a­cross 24px to 46px sizes, plus mar­gins, line spac­ing, hy­phen­a­tion, guide dots, and In­vert­ed Dark mode.
+Open the Play­date Sys­tem Menu and choose Ty­pog­ra­phy to pick from twelve built-in 1-bit fonts: DejaVu Serif, DejaVu Serif Bold, Neva Serif, Neva Serif Bold, Clas­sic Serif, Clas­sic Serif Bold, DejaVu Sans, Neva Sans, Clas­sic Sans, Hu­man­ist Sans, Book Slab, and Press Serif across 24px to 46px sizes, plus mar­gins, line spac­ing, hy­phen­a­tion, guide dots, and In­vert­ed Dark mode.
 
 Switch HUD Size to Large for a high-con­trast 24px foot­er strip with big­ger chap­ter ti­tles, per­cent­age, and a­dap­tive time re­main­ing.
 
 *BATTERY & SLEEP CARD*
 
-While you read a stat­ic page, Fo­lio stops writ­ing to the dis­play and steps its loop down from 50Hz to 10Hz and then 4Hz i­dle, let­ting the Sharp Mem­o­ry LCD hold the page at mi­cro­watt pow­er.
+While you read a stat­ic page, Fo­lio stops writ­ing to the dis­play and steps its loop down from 50Hz to 10Hz and then 4Hz i­dle, let­ting the Sharp Mem­o­ry LCD hold the page at mi­crowatt pow­er.
 
-Press­ing Menu dis­plays your ed­i­to­ri­al sleep card with ti­tle, chap­ter, pro­gress, time re­main­ing, and bat­tery lev­el. Hap­py read­ing with Fo­lio!
+Press­ing Menu dis­plays your ed­i­to­ri­al sleep card with ti­tle, chap­ter, pro­gress, time re­main­ing, and bat­tery lev­el.
 
+*CREDITS & FONT LICENCES*
+
+Folio is open-source soft­ware under the Mo­zil­la Pub­lic Li­cence 2.0, in­spired by PlayBook by Idrees.
+
+Folio’s 1-bit Play­date bit­map fonts are de­rived from these open-source type­faces (full li­cence texts ship in fonts/LICENSES.txt inside Folio.pdx):
+
+• DejaVu Serif & Sans: DejaVu 2.37 by Bit­stream, Inc., Tavm­jong Bah & DejaVu Team (Bit­stream Vera / Arev Li­cence).
+
+• Neva Serif, Neva Sans & Folio UI: de­rived from PT Serif & PT Sans by A. Ko­rol­ko­va, O. Um­pe­le­va & V. Ye­fi­mov, ParaType Ltd. (SIL OFL 1.1).
+
+• Clas­sic Serif & Sans: de­rived from Lib­er­a­tion 1.07 by Steve Mat­te­son / As­cend­er Corp. for Red Hat, Inc. (GPLv2 + Font Ex­cep­tion).
+
+• Hu­man­ist Sans: de­rived from Ubun­tu by Dal­ton Maag Ltd. for Ca­non­i­cal Ltd. (Ubun­tu Font Li­cence 1.0).
+
+• Book Slab: de­rived from Bit­ter by Sol Ma­tas / Huer­ta Ti­po­grá­fi­ca (SIL OFL 1.1).
+
+• Press Serif: de­rived from Mer­ri­weath­er by Eben Sor­kin / Sor­kin Type (SIL OFL 1.1).
+
+Bun­dled pub­lic-do­main sam­ple books are cour­te­sy of Pro­ject Gu­ten­berg. Hap­py read­ing with Fo­lio!

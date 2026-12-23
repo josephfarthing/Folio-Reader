@@ -4,7 +4,7 @@
 
 ## Highlights
 
-- **Hardware-Calibrated Typography**: 1-bit pixel fonts tuned for Playdate's 2.7" (173 PPI) reflective Sharp Memory LCD — 20 px UI text, an optional **Large HUD** mode, and 5 reading families (**Literata Bold**, **Literata**, **Bitter**, **Merriweather**, **Atkinson**) from **24–46 px**.
+- **Hardware-Calibrated Typography**: 1-bit pixel fonts tuned for Playdate's 2.7" (173 PPI) reflective Sharp Memory LCD — compact 1-bit hinted UI/HUD text, an optional **Large HUD** mode, and **12 reading families** (**DejaVu Serif**, **DejaVu Serif Bold**, **Neva Serif**, **Neva Serif Bold**, **Classic Serif**, **Classic Serif Bold**, **DejaVu Sans**, **Neva Sans**, **Classic Sans**, **Humanist Sans**, **Book Slab**, and **Press Serif**) from **24–46 px** with Regular, Italic, and Bold styles.
 - **Zero-SPI Battery Governor**: Runs at 50 Hz during brief micro-animations and input, 30 Hz in Library/modals, and eases down to 10 Hz → **4 Hz** with zero idle display writes while reading.
 - **3-Buffer O(1) Page Cache**: Pre-renders `prev` / `curr` / `next` bitmaps for instant button page turns and gapless crank scrolling.
 - **Clean Format Support**: Native on-device `.epub` indexing (`c_src/epub_bridge.c`) and reflowable `.pdb` / `.txt` for everyday reading, plus Zlib-compressed 1-bit `.xtc` (XTC2) specifically for non-Latin scripts (CJK, Arabic, Hebrew, Cyrillic, Greek, Indic, Thai) and complex or custom-font books.
@@ -69,6 +69,19 @@ Folio natively reads nested Calibre author subfolders (up to 3 levels deep), `bo
 
 For a deep dive into the Playdate Lua engine (`source/main.lua`), native C EPUB/XTC2 extension (`c_src/epub_bridge.c`), binary container formats, memory/battery budgets, and the `folio_c.*` FFI contract, see [`ARCHITECTURE.md`](./ARCHITECTURE.md).
 
+## Typeface Credits & Licences
+
+Folio's Playdate bitmap fonts (`source/fonts/folio/`) are derived from open-source typefaces and use distinct Folio derivative names where required by upstream Reserved Font Name (RFN) or trademark clauses. Complete copyright notices and verbatim licence texts are bundled inside `Folio.pdx` at [`source/fonts/LICENSES.txt`](./source/fonts/LICENSES.txt) and collected in [`THIRD_PARTY_LICENSES.md`](./THIRD_PARTY_LICENSES.md):
+
+| Folio Font | Derived From | Designers / Foundry | Licence |
+|---|---|---|---|
+| **DejaVu Serif** & **Bold**, **DejaVu Sans** | DejaVu 2.37 | Bitstream, Inc., Tavmjong Bah & DejaVu Fonts Team | Bitstream Vera & Arev Licences / Public Domain |
+| **Neva Serif** & **Bold**, **Neva Sans**, **Folio UI/HUD** | PT Serif & PT Sans | Alexandra Korolkova, Olga Umpeleva, Vladimir Yefimov (ParaType Ltd.) | SIL OFL 1.1 |
+| **Classic Serif** & **Bold**, **Classic Sans** | Liberation 1.07.4 | Steve Matteson / Ascender Corp. (Red Hat, Inc.) | GPLv2 + Font Exception & Red Hat EULA |
+| **Humanist Sans** | Ubuntu 0.83 | Dalton Maag Ltd. (Canonical Ltd.) | Ubuntu Font Licence 1.0 |
+| **Book Slab** | Bitter | Sol Matas / Huerta Tipográfica | SIL OFL 1.1 |
+| **Press Serif** | Merriweather | Eben Sorkin / Sorkin Type | SIL OFL 1.1 |
+
 ## License
 
-Inspired by PlayBook by Idrees *(originally forked from PlayBook and since rewritten from the ground up)*. Licensed under the Mozilla Public License 2.0 (`LICENSE`).
+Inspired by PlayBook by Idrees *(originally forked from PlayBook and since rewritten from the ground up)*. Folio is licensed under the Mozilla Public License 2.0 ([`LICENSE`](./LICENSE)); third-party typefaces and bundled Project Gutenberg sample books remain under their respective licences ([`THIRD_PARTY_LICENSES.md`](./THIRD_PARTY_LICENSES.md)).

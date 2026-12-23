@@ -97,7 +97,7 @@ test('parseBookContent extracts Folio User Guide PDB chapters accurately with UT
   const parsed = parseBookContent(raw, true);
 
   assert.equal(parsed.isPDB, true);
-  assert.equal(parsed.chapters.length, 6);
+  assert.equal(parsed.chapters.length, 7);
   assert.equal(parsed.chapters[0].title, 'Welcome to Folio');
   assert.equal(parsed.chapters[0].index, 0);
   const ch2Slice = parsed.body.slice(parsed.chapters[1].index, parsed.chapters[1].index + 28);
@@ -110,6 +110,14 @@ test('parseBookContent extracts Folio User Guide PDB chapters accurately with UT
     ch6Slice.includes('BATTERY'),
     `Expected chapter 6 slice to start at BATTERY, got: ${ch6Slice}`
   );
+  const ch7Slice = parsed.body.slice(parsed.chapters[6].index, parsed.chapters[6].index + 32);
+  assert.equal(parsed.chapters[6].title, 'Credits & Font Licences');
+  assert.ok(
+    ch7Slice.includes('CREDITS & FONT LICENCES'),
+    `Expected chapter 7 slice to start at CREDITS & FONT LICENCES, got: ${ch7Slice}`
+  );
+  const sourceGuide = fs.readFileSync(path.resolve(process.cwd(), 'source/books/Folio User Guide.pdb'), 'utf-8');
+  assert.equal(sourceGuide, raw, 'source/ and public/ Folio User Guide.pdb must stay in sync');
 });
 
 test('wrapParagraph supports soft hyphens, suffix hyphenation fallback, and strips soft hyphens when off', () => {
@@ -305,16 +313,16 @@ test('12 reading font families x 6 sizes (24-46px) match Playdate .fnt assets an
   const familyPrefixes: Record<string, string> = {
     'dejavu-serif': 'Folio-DejaVuSerif',
     'dejavu-serif-bold': 'Folio-DejaVuSerifBold',
-    'pt-serif': 'Folio-PTSerif',
-    'pt-serif-bold': 'Folio-PTSerifBold',
-    'liberation-serif': 'Folio-LiberationSerif',
-    'liberation-serif-bold': 'Folio-LiberationSerifBold',
+    'neva-serif': 'Folio-NevaSerif',
+    'neva-serif-bold': 'Folio-NevaSerifBold',
+    'classic-serif': 'Folio-ClassicSerif',
+    'classic-serif-bold': 'Folio-ClassicSerifBold',
     'dejavu-sans': 'Folio-DejaVuSans',
-    'pt-sans': 'Folio-PTSans',
-    'liberation-sans': 'Folio-LiberationSans',
-    ubuntu: 'Folio-Ubuntu',
-    bitter: 'Folio-Bitter',
-    merriweather: 'Folio-Merriweather',
+    'neva-sans': 'Folio-NevaSans',
+    'classic-sans': 'Folio-ClassicSans',
+    'humanist-sans': 'Folio-HumanistSans',
+    'book-slab': 'Folio-BookSlab',
+    'press-serif': 'Folio-PressSerif',
   };
   const sizeSuffixes: Record<string, string> = {
     small: 'Small',
@@ -374,10 +382,30 @@ test('interactive Folio tutorial has 6 steps and steps forward, backward, and co
   assert.deepEqual(stepTutorial(5, 1), { nextStep: 5, completed: true });
 });
 
-test('all 220 Playdate .fnt files (Regular, Italic, Bold + PT Sans UI/HUD) include 272 multilingual glyphs, tracking=0, valid PNG tables, and kerning pairs', () => {
+test('all 220 Playdate .fnt files (Regular, Italic, Bold + UI/HUD) honour RFN rules, include 272 multilingual glyphs, valid PNG tables, kerning, and verbatim licences', () => {
   const fontDir = path.resolve(process.cwd(), 'source/fonts/folio');
   const fntFiles = fs.readdirSync(fontDir).filter((f) => f.endsWith('.fnt')).sort();
   assert.equal(fntFiles.length, 220);
+
+  // Verify zero Playdate bitmap filenames infringe upstream Reserved Font Names / trademarks
+  const forbiddenRfnTokens = ['PTSerif', 'PTSans', 'ParaType', 'Liberation', 'Ubuntu', 'Bitter', 'Merriweather'];
+  for (const fntName of fntFiles) {
+    for (const token of forbiddenRfnTokens) {
+      assert.ok(!fntName.includes(token), `RFN/trademark token '${token}' must not appear in bitmap font filename: ${fntName}`);
+    }
+  }
+
+  // Verify full verbatim licence bundles exist in Folio.pdx (source/fonts/), scripts/fonts/, and repo root
+  const pdxLicenses = fs.readFileSync(path.resolve(process.cwd(), 'source/fonts/LICENSES.txt'), 'utf-8');
+  assert.ok(pdxLicenses.includes('SIL OPEN FONT LICENSE Version 1.1'));
+  assert.ok(pdxLicenses.includes('UBUNTU FONT LICENCE Version 1.0'));
+  assert.ok(pdxLicenses.includes('Bitstream Vera Fonts Copyright'));
+  assert.ok(pdxLicenses.includes('GNU GENERAL PUBLIC LICENSE'));
+  const scriptsLicenses = fs.readFileSync(path.resolve(process.cwd(), 'scripts/fonts/LICENSES.txt'), 'utf-8');
+  assert.ok(scriptsLicenses.includes('SIL OPEN FONT LICENSE Version 1.1'));
+  assert.ok(scriptsLicenses.includes('UBUNTU FONT LICENCE Version 1.0'));
+  const rootLicenses = fs.readFileSync(path.resolve(process.cwd(), 'THIRD_PARTY_LICENSES.md'), 'utf-8');
+  assert.ok(rootLicenses.includes('ParaType Ltd.') && rootLicenses.includes('Dalton Maag') && rootLicenses.includes('Sol Matas') && rootLicenses.includes('Eben Sorkin'));
 
   const requiredChars = ['space', 'f', 'u', 'é', 'ü', 'ñ', 'ß', 'œ', 'ł', 'ž', 'ș', 'ğ', 'Æ', '«', '—', '’', '€'];
 
@@ -908,13 +936,21 @@ test('source/main.lua stays strictly under Playdate Lua 220-local chunk limit wi
   assert.ok(luaSrc.includes('fontListV5 = true'));
   assert.ok(!luaSrc.includes('Folio-Literata'));
   assert.ok(!luaSrc.includes('Folio-Atkinson'));
+  assert.ok(!luaSrc.includes('Folio-PTSerif'));
+  assert.ok(!luaSrc.includes('Folio-Liberation'));
+  assert.ok(!luaSrc.includes('Folio-Ubuntu'));
+  assert.ok(!luaSrc.includes('Folio-Bitter'));
+  assert.ok(!luaSrc.includes('Folio-Merriweather'));
   assert.ok(luaSrc.includes('Folio-DejaVuSerifBold'));
-  assert.ok(luaSrc.includes('Folio-PTSerif'));
-  assert.ok(luaSrc.includes('Folio-PTSerifBold'));
-  assert.ok(luaSrc.includes('Folio-PTSans'));
-  assert.ok(luaSrc.includes('Folio-LiberationSerifBold'));
-  assert.ok(luaSrc.includes('Folio-LiberationSans'));
-  assert.ok(luaSrc.includes('Folio-Ubuntu'));
+  assert.ok(luaSrc.includes('Folio-NevaSerif'));
+  assert.ok(luaSrc.includes('Folio-NevaSerifBold'));
+  assert.ok(luaSrc.includes('Folio-NevaSans'));
+  assert.ok(luaSrc.includes('Folio-ClassicSerif'));
+  assert.ok(luaSrc.includes('Folio-ClassicSerifBold'));
+  assert.ok(luaSrc.includes('Folio-ClassicSans'));
+  assert.ok(luaSrc.includes('Folio-HumanistSans'));
+  assert.ok(luaSrc.includes('Folio-BookSlab'));
+  assert.ok(luaSrc.includes('Folio-PressSerif'));
 });
 
 test('layoutBackwardPage lands cleanly at the end of the previous chapter with zero lost text and zero 1-line drift', () => {

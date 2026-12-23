@@ -385,6 +385,42 @@ export const WorkbenchPanel: React.FC<WorkbenchPanelProps> = ({
               {settings.charsPerMin} chars/min
             </span>
           </div>
+
+          <details className="rounded-lg border border-[#EBE6DC] bg-[#FAF8F3] px-3 py-2 text-[11px] text-[#666159]">
+            <summary className="cursor-pointer font-semibold text-[#1C1917] select-none">
+              Typeface Credits &amp; Licences
+            </summary>
+            <ul className="mt-2 space-y-1 leading-relaxed">
+              <li>
+                <strong className="text-[#1C1917]">DejaVu Serif &amp; Sans:</strong> Bitstream /
+                Tavmjong Bah / DejaVu Team (Bitstream Vera)
+              </li>
+              <li>
+                <strong className="text-[#1C1917]">Neva Serif, Neva Sans &amp; UI:</strong> Derived
+                from PT Serif &amp; PT Sans by ParaType Ltd. (SIL OFL 1.1)
+              </li>
+              <li>
+                <strong className="text-[#1C1917]">Classic Serif &amp; Sans:</strong> Derived from
+                Liberation 1.07 by Steve Matteson / Red Hat (GPLv2 + Font Exception)
+              </li>
+              <li>
+                <strong className="text-[#1C1917]">Humanist Sans:</strong> Derived from Ubuntu by
+                Canonical / Dalton Maag (UFL 1.0)
+              </li>
+              <li>
+                <strong className="text-[#1C1917]">Book Slab:</strong> Derived from Bitter by Sol
+                Matas / Huerta Tipográfica (SIL OFL 1.1)
+              </li>
+              <li>
+                <strong className="text-[#1C1917]">Press Serif:</strong> Derived from Merriweather
+                by Eben Sorkin / Sorkin Type (SIL OFL 1.1)
+              </li>
+            </ul>
+            <p className="mt-2 text-[10px] text-[#78716C]">
+              Full verbatim licences ship in <code>source/fonts/LICENSES.txt</code> and{' '}
+              <code>THIRD_PARTY_LICENSES.md</code>.
+            </p>
+          </details>
         </div>
       )}
 

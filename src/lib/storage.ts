@@ -41,12 +41,23 @@ export function loadPersistedState(): PersistedState {
     if (!raw) return DEFAULT_PERSISTED_STATE;
     const parsed = JSON.parse(raw) as Partial<PersistedState>;
     const rawFamily = parsed.fontFamilyId as string | undefined;
+    const legacyFamilyMap: Record<string, PersistedState['fontFamilyId']> = {
+      'pt-serif': 'neva-serif',
+      'pt-serif-bold': 'neva-serif-bold',
+      'liberation-serif': 'classic-serif',
+      'liberation-serif-bold': 'classic-serif-bold',
+      'pt-sans': 'neva-sans',
+      'liberation-sans': 'classic-sans',
+      ubuntu: 'humanist-sans',
+      bitter: 'book-slab',
+      merriweather: 'press-serif',
+      atkinson: 'dejavu-sans',
+    };
+    const mappedFamily = rawFamily ? (legacyFamilyMap[rawFamily] ?? rawFamily) : undefined;
     let validFamily =
-      parsed.fontScaleV3 && FONT_FAMILIES.some((f) => f.id === rawFamily)
-        ? (rawFamily as PersistedState['fontFamilyId'])
-        : rawFamily === 'atkinson'
-          ? 'dejavu-sans'
-          : DEFAULT_FONT_FAMILY_ID;
+      parsed.fontScaleV3 && FONT_FAMILIES.some((f) => f.id === mappedFamily)
+        ? (mappedFamily as PersistedState['fontFamilyId'])
+        : DEFAULT_FONT_FAMILY_ID;
     if (!parsed.fontDefaultV4 && rawFamily === 'literata-bold') {
       validFamily = DEFAULT_FONT_FAMILY_ID;
     }

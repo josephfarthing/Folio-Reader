@@ -8,7 +8,7 @@
       name="description"
       content="Folio is a native EPUB e-reader for Panic Playdate, with an optional in-browser converter for TXT, Markdown, HTML, and custom Folio formats."
     />
-    <link rel="stylesheet" href="./style.css?v=5" />
+    <link rel="stylesheet" href="./style.css?v=7" />
   </head>
   <body data-github-repo="josephfarthing/Folio-Reader">
     <header class="site-header">
@@ -18,6 +18,7 @@
         <nav class="site-nav" aria-label="Primary navigation">
           <a href="#download">Download</a>
           <a href="#converter">Converter</a>
+          <a href="#font-converter">Fonts</a>
           <a href="#install">Install</a>
           <a href="#calibre">Calibre</a>
           <a
@@ -53,7 +54,8 @@
               <p class="hero-lead">
                 Drop DRM-free EPUB books straight onto your Playdate and read natively on
                 its 1-bit screen. Turn pages with the crank, buttons, or D-pad, switch
-                between five built-in fonts, and pick up right where you left off.
+                between eight built-in fonts — including native 1-bit hinted book typefaces —
+                and pick up right where you left off.
               </p>
 
               <div class="hero-actions">
@@ -216,6 +218,9 @@
                         <option value="serif-regular">Editorial Serif</option>
                         <option value="slab-serif">Slab Serif</option>
                         <option value="clean-sans">Clean Sans</option>
+                        <option value="dejavu-serif">DejaVu Serif (1-Bit Hinted)</option>
+                        <option value="liberation-serif">Liberation Serif (1-Bit Classic)</option>
+                        <option value="dejavu-sans">DejaVu Sans (1-Bit Hinted)</option>
                       </optgroup>
                     </select>
                   </div>
@@ -362,6 +367,301 @@
                 >
                   Invert
                 </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2b. Playdate 1-Bit Font Converter -->
+      <section id="font-converter" class="section">
+        <div class="container">
+          <div class="section-header">
+            <h2 class="section-title">Playdate Font Converter</h2>
+            <p class="section-desc">
+              Turn any <strong>.ttf</strong>, <strong>.otf</strong>, <strong>.woff</strong>, or
+              <strong>.woff2</strong> typeface into crisp 1-bit Playdate
+              <strong>.fnt</strong> + <strong>-table-W-H.png</strong> bitmap fonts with
+              proportional widths and collision-guarded kerning — or send it straight to the Book
+              Converter for instant <strong>.xtc</strong> reading.
+            </p>
+          </div>
+
+          <div class="converter-grid">
+            <!-- Left column: Font Controls -->
+            <div class="converter-panel">
+              <div
+                id="font-dropzone"
+                class="dropzone"
+                role="region"
+                aria-label="Font file upload area"
+              >
+                <p class="dropzone-title" id="font-dropzone-title">Drop a font file here</p>
+                <p class="dropzone-sub" id="font-dropzone-sub">.ttf, .otf, .woff, or .woff2</p>
+                <div class="dropzone-actions">
+                  <button type="button" id="font-choose-btn" class="btn-secondary">
+                    Choose Font
+                  </button>
+                  <input
+                    id="font-file-input"
+                    type="file"
+                    accept=".ttf,.otf,.woff,.woff2"
+                    hidden
+                  />
+                  <select
+                    id="font-preset-select"
+                    class="select-input font-preset-inline"
+                    aria-label="Try a built-in sample typeface"
+                  >
+                    <option value="dejavu-serif" selected>Sample: DejaVu Serif</option>
+                    <option value="liberation-serif">Sample: Liberation Serif</option>
+                    <option value="dejavu-sans">Sample: DejaVu Sans</option>
+                    <option value="georgia">Sample: Georgia</option>
+                    <option value="palatino">Sample: Palatino</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="font-name-input">
+                  <span>Font name</span>
+                  <span class="field-hint" id="font-source-label">Sample preset</span>
+                </label>
+                <input
+                  id="font-name-input"
+                  type="text"
+                  class="text-input"
+                  value="DejaVuSerif"
+                  autocomplete="off"
+                />
+              </div>
+
+              <div class="field-group">
+                <span class="field-label">Export mode</span>
+                <div class="segmented-control" role="group" aria-label="Font export mode">
+                  <button
+                    type="button"
+                    id="font-mode-single-btn"
+                    class="segment-btn"
+                    aria-pressed="true"
+                  >
+                    Single Size
+                  </button>
+                  <button
+                    type="button"
+                    id="font-mode-pack-btn"
+                    class="segment-btn"
+                    aria-pressed="false"
+                  >
+                    Folio 6-Size Pack
+                  </button>
+                </div>
+                <p id="font-mode-caption" class="format-caption">
+                  Exports one Playdate .fnt file and its 1-bit sprite table at your chosen height.
+                </p>
+              </div>
+
+              <!-- Optional Italic / Bold variant loaders (for Full Folio Pack) -->
+              <div id="font-variants-row" class="font-variants-row hidden">
+                <button type="button" id="font-italic-btn" class="btn-subtle">
+                  + Italic file (optional)
+                </button>
+                <input id="font-italic-input" type="file" accept=".ttf,.otf,.woff,.woff2" hidden />
+                <button type="button" id="font-bold-btn" class="btn-subtle">
+                  + Bold file (optional)
+                </button>
+                <input id="font-bold-input" type="file" accept=".ttf,.otf,.woff,.woff2" hidden />
+              </div>
+
+              <div class="options-stack">
+                <div class="two-col-fields">
+                  <div id="font-cell-height-wrap">
+                    <label class="field-label" for="font-size-range">
+                      <span>Cell height</span>
+                      <span class="tabular field-hint" id="font-size-value">28 px</span>
+                    </label>
+                    <input
+                      id="font-size-range"
+                      type="range"
+                      min="16"
+                      max="46"
+                      step="1"
+                      value="28"
+                      class="range-input"
+                    />
+                  </div>
+                  <div>
+                    <label class="field-label" for="font-scale-range">
+                      <span>Glyph scale</span>
+                      <span class="tabular field-hint" id="font-scale-value">72%</span>
+                    </label>
+                    <input
+                      id="font-scale-range"
+                      type="range"
+                      min="56"
+                      max="88"
+                      step="1"
+                      value="72"
+                      class="range-input"
+                    />
+                  </div>
+                </div>
+
+                <div class="two-col-fields">
+                  <div>
+                    <label class="field-label" for="font-threshold-range">
+                      <span>Ink weight</span>
+                      <span class="tabular field-hint" id="font-threshold-value">124</span>
+                    </label>
+                    <input
+                      id="font-threshold-range"
+                      type="range"
+                      min="70"
+                      max="200"
+                      step="2"
+                      value="124"
+                      class="range-input"
+                    />
+                  </div>
+                  <div>
+                    <label class="field-label" for="font-tracking-range">
+                      <span>Tracking</span>
+                      <span class="tabular field-hint" id="font-tracking-value">0 px</span>
+                    </label>
+                    <input
+                      id="font-tracking-range"
+                      type="range"
+                      min="-1"
+                      max="2"
+                      step="1"
+                      value="0"
+                      class="range-input"
+                    />
+                  </div>
+                </div>
+
+                <div class="two-col-fields">
+                  <div>
+                    <span class="field-label">Character set</span>
+                    <div class="segmented-control" role="group" aria-label="Character set">
+                      <button
+                        type="button"
+                        class="segment-btn font-charset-btn"
+                        data-charset="folio"
+                        aria-pressed="true"
+                      >
+                        Folio (272)
+                      </button>
+                      <button
+                        type="button"
+                        class="segment-btn font-charset-btn"
+                        data-charset="ascii"
+                        aria-pressed="false"
+                      >
+                        ASCII (95)
+                      </button>
+                    </div>
+                  </div>
+                  <div class="font-kern-toggle-wrap">
+                    <span class="field-label">Kerning</span>
+                    <label class="checkbox-row">
+                      <input id="font-kerning-check" type="checkbox" checked />
+                      <span>Collision-guarded pairs</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <div class="summary-bar" aria-live="polite">
+                <div>
+                  <span class="summary-stat-label">Glyphs</span>
+                  <span class="summary-stat-value tabular" id="font-stat-glyphs">272</span>
+                </div>
+                <div>
+                  <span class="summary-stat-label">Kerns</span>
+                  <span class="summary-stat-value tabular" id="font-stat-kerns">0</span>
+                </div>
+                <div>
+                  <span class="summary-stat-label">Cell</span>
+                  <span class="summary-stat-value tabular" id="font-stat-cell">30×28</span>
+                </div>
+              </div>
+
+              <div class="convert-footer">
+                <div class="font-export-actions">
+                  <button type="button" id="font-download-zip-btn" class="btn-primary">
+                    Download Playdate Font (.zip)
+                  </button>
+                  <button type="button" id="font-use-xtc-btn" class="btn-secondary">
+                    Use in Book Converter (.xtc)
+                  </button>
+                </div>
+                <div id="font-quick-files" class="font-quick-files">
+                  <button type="button" id="font-download-fnt-btn" class="btn-subtle">
+                    Download .fnt
+                  </button>
+                  <button type="button" id="font-download-png-btn" class="btn-subtle">
+                    Download PNG Table
+                  </button>
+                </div>
+                <p id="font-converter-status" class="status-message" role="status" aria-live="polite">
+                  Ready — live 1-bit bitmap preview rendered from generated Playdate glyphs.
+                </p>
+              </div>
+            </div>
+
+            <!-- Right column: Pixel-for-Pixel 1-Bit Playdate Font Preview -->
+            <div class="preview-column">
+              <div class="font-preview-frame">
+                <div class="playdate-bezel">
+                  <canvas
+                    id="font-preview-canvas"
+                    class="playdate-canvas"
+                    width="400"
+                    height="240"
+                    aria-label="Live 1-bit Playdate bitmap font preview"
+                    data-testid="font-preview-canvas"
+                  ></canvas>
+                </div>
+                <div class="playdate-deck font-preview-deck">
+                  <span class="deck-label" id="font-preview-meta">1:1 PLAYDATE · 30×28</span>
+                  <span class="deck-label tabular" id="font-preview-sheet-dim">480×476 PNG</span>
+                </div>
+              </div>
+
+              <div class="preview-controls">
+                <div class="segmented-control three-col font-view-switcher" role="group" aria-label="Preview zoom mode">
+                  <button type="button" class="segment-btn font-view-btn" data-view="lcd" aria-pressed="true">
+                    1:1 LCD
+                  </button>
+                  <button type="button" class="segment-btn font-view-btn" data-view="zoom" aria-pressed="false">
+                    2× Zoom
+                  </button>
+                  <button type="button" class="segment-btn font-view-btn" data-view="sheet" aria-pressed="false">
+                    Glyph Sheet
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  id="font-invert-btn"
+                  class="btn-subtle"
+                  aria-pressed="false"
+                >
+                  Invert
+                </button>
+              </div>
+
+              <div class="font-sample-text-wrap">
+                <label class="field-label" for="font-sample-input">
+                  <span>Preview text</span>
+                  <span class="field-hint">Rendered pixel-for-pixel from generated .fnt</span>
+                </label>
+                <textarea
+                  id="font-sample-input"
+                  class="text-input font-sample-textarea"
+                  rows="3"
+                >Call me Ishmael. Some years ago—never mind how long precisely—having little or no money in my purse, I thought I would sail about a little. To Wait · ÅÉŐ gjpqyçąę 0123456789</textarea>
               </div>
             </div>
           </div>
@@ -837,6 +1137,7 @@
           <div class="footer-links">
             <a href="#download">Download</a>
             <a href="#converter">Converter</a>
+            <a href="#font-converter">Fonts</a>
             <a href="#install">Install</a>
             <a href="#calibre">Calibre</a>
             <a
@@ -860,7 +1161,8 @@
     </footer>
 
     <script src="./releases.js?v=5"></script>
-    <script src="./converter.js?v=5"></script>
-    <script src="./app.js?v=6"></script>
+    <script src="./converter.js?v=7"></script>
+    <script src="./font-converter.js?v=7"></script>
+    <script src="./app.js?v=7"></script>
   </body>
 </html>

@@ -683,6 +683,72 @@ a {
   color: var(--muted);
 }
 
+/* Font Converter Monochrome Preview & Controls */
+.font-preview-frame {
+  background-color: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  padding: 20px 20px 16px;
+  box-shadow: 0 18px 36px -22px rgba(17, 17, 17, 0.18);
+}
+
+.font-preview-deck .deck-label {
+  color: var(--muted);
+}
+
+.font-preset-inline {
+  width: auto;
+  max-width: 100%;
+  min-width: 0;
+  min-height: 46px;
+}
+
+.font-variants-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.font-kern-toggle-wrap {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.font-export-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.font-export-actions .btn-primary,
+.font-export-actions .btn-secondary {
+  flex: 1 1 200px;
+}
+
+.font-quick-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.font-view-switcher {
+  flex: 1 1 240px;
+}
+
+.font-sample-text-wrap {
+  display: flex;
+  flex-direction: column;
+}
+
+.font-sample-textarea {
+  resize: vertical;
+  min-height: 76px;
+  line-height: 1.5;
+  font-family: var(--font-sans);
+}
+
 /* ==========================================================================
  * 5. Sideloading Guide (Steps + Monochrome Disk Structure Reference)
  * ========================================================================== */
@@ -799,6 +865,8 @@ a {
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   padding: 26px;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .calibre-card .meta-line {
@@ -1407,6 +1475,17 @@ a {
   .btn-subtle,
   .segment-btn {
     min-height: 44px;
+  }
+
+  .segment-btn {
+    white-space: normal;
+    line-height: 1.25;
+    padding: 8px 6px;
+    font-size: 0.82rem;
+  }
+
+  .font-preset-inline {
+    width: 100%;
   }
 
   .hero-actions {

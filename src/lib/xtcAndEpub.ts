@@ -211,55 +211,100 @@ function stripTagsToPlainText(fragment: string): string {
     .trim();
 }
 
-function addTocEntry(tocMap: Map<string, string>, baseDir: string, rawHref: string, rawTitle: string) {
+export interface TocAnchorEntry {
+  path: string;
+  fragment: string;
+  title: string;
+}
+
+function splitHrefFragment(baseDir: string, rawHref: string): { path: string; fragment: string } {
+  const hashIdx = rawHref.indexOf('#');
+  const rawPath = hashIdx >= 0 ? rawHref.slice(0, hashIdx) : rawHref;
+  const rawFrag = hashIdx >= 0 ? rawHref.slice(hashIdx + 1) : '';
+  const path = normalizeZipPath(baseDir, rawPath).toLowerCase();
+  const fragment = safeDecodeUriComponent(rawFrag).trim().toLowerCase();
+  return { path, fragment };
+}
+
+function addTocAnchorEntry(
+  tocByPath: Map<string, TocAnchorEntry[]>,
+  baseDir: string,
+  rawHref: string,
+  rawTitle: string
+) {
   const title = stripTagsToPlainText(rawTitle);
-  const fullPath = normalizeZipPath(baseDir, rawHref).toLowerCase();
+  const { path: fullPath, fragment } = splitHrefFragment(baseDir, rawHref);
   if (!title || !fullPath) return;
-  if (!tocMap.has(fullPath)) {
-    tocMap.set(fullPath, title);
-  }
+
+  const register = (key: string) => {
+    if (!key) return;
+    let list = tocByPath.get(key);
+    if (!list) {
+      list = [];
+      tocByPath.set(key, list);
+    }
+    if (!list.some((e) => e.fragment === fragment)) {
+      list.push({ path: fullPath, fragment, title });
+    }
+  };
+
+  register(fullPath);
   const baseName = fullPath.includes('/') ? fullPath.slice(fullPath.lastIndexOf('/') + 1) : fullPath;
-  if (baseName && !tocMap.has(baseName)) {
-    tocMap.set(baseName, title);
+  if (baseName && baseName !== fullPath) {
+    register(baseName);
   }
 }
 
-export function parseEpub3NavToc(navXml: string, navDir: string): Map<string, string> {
-  const tocMap = new Map<string, string>();
-  const cleaned = navXml.replace(/<!--[\s\S]*?-->/g, '');
-
-  // Prefer <nav ... epub:type="toc">...</nav>, falling back to first <nav> or entire document
-  let scope = cleaned;
-  const navRe = /<nav\b([^>]*)>([\s\S]*?)<\/nav>/gi;
-  let navMatch: RegExpExecArray | null;
-  let firstNavBody: string | null = null;
-  while ((navMatch = navRe.exec(cleaned)) !== null) {
-    const attrs = parseTagAttributes(navMatch[1]);
-    const epubType = (attrs['epub:type'] ?? attrs['type'] ?? '').toLowerCase();
-    const role = (attrs['role'] ?? '').toLowerCase();
-    if (firstNavBody === null) firstNavBody = navMatch[2];
-    if (/\btoc\b/.test(epubType) || role === 'doc-toc') {
-      scope = navMatch[2];
-      break;
+function extractNavSectionScope(cleanedXml: string): string {
+  const tokenRe = /<(\/?)nav\b([^>]*)>/gi;
+  const stack: Array<{ start: number; isToc: boolean }> = [];
+  let firstNavContent: string | null = null;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(cleanedXml)) !== null) {
+    const isClose = m[1] === '/';
+    if (!isClose) {
+      const attrs = parseTagAttributes(m[2]);
+      const epubType = (attrs['epub:type'] ?? attrs['type'] ?? '').toLowerCase();
+      const role = (attrs['role'] ?? '').toLowerCase();
+      const isToc = /\btoc\b/.test(epubType) || role === 'doc-toc';
+      stack.push({ start: tokenRe.lastIndex, isToc });
+    } else if (stack.length > 0) {
+      const top = stack.pop()!;
+      const body = cleanedXml.slice(top.start, m.index);
+      if (firstNavContent === null) firstNavContent = body;
+      if (top.isToc) return body;
     }
   }
-  if (scope === cleaned && firstNavBody !== null) {
-    scope = firstNavBody;
-  }
+  return firstNavContent ?? cleanedXml;
+}
+
+export function parseEpub3NavTocEntries(navXml: string, navDir: string): Map<string, TocAnchorEntry[]> {
+  const tocByPath = new Map<string, TocAnchorEntry[]>();
+  const cleaned = navXml.replace(/<!--[\s\S]*?-->/g, '');
+  const scope = extractNavSectionScope(cleaned);
 
   const linkRe = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
   let m: RegExpExecArray | null;
   while ((m = linkRe.exec(scope)) !== null) {
     const attrs = parseTagAttributes(m[1]);
     if (attrs.href) {
-      addTocEntry(tocMap, navDir, attrs.href, m[2]);
+      addTocAnchorEntry(tocByPath, navDir, attrs.href, m[2]);
     }
   }
-  return tocMap;
+  return tocByPath;
 }
 
-export function parseEpub2NcxToc(ncxXml: string, ncxDir: string): Map<string, string> {
-  const tocMap = new Map<string, string>();
+export function parseEpub3NavToc(navXml: string, navDir: string): Map<string, string> {
+  const entries = parseEpub3NavTocEntries(navXml, navDir);
+  const flat = new Map<string, string>();
+  for (const [k, list] of entries.entries()) {
+    if (list.length > 0) flat.set(k, list[0].title);
+  }
+  return flat;
+}
+
+export function parseEpub2NcxTocEntries(ncxXml: string, ncxDir: string): Map<string, TocAnchorEntry[]> {
+  const tocByPath = new Map<string, TocAnchorEntry[]>();
   const cleaned = ncxXml.replace(/<!--[\s\S]*?-->/g, '');
 
   // Sequential scan handles arbitrarily nested <navPoint> elements cleanly
@@ -273,19 +318,44 @@ export function parseEpub2NcxToc(ncxXml: string, ncxDir: string): Map<string, st
     } else if (m[2] !== undefined) {
       const attrs = parseTagAttributes(m[2]);
       if (attrs.src && pendingLabel) {
-        addTocEntry(tocMap, ncxDir, attrs.src, pendingLabel);
+        addTocAnchorEntry(tocByPath, ncxDir, attrs.src, pendingLabel);
       }
       pendingLabel = '';
     }
   }
-  return tocMap;
+  return tocByPath;
 }
 
-function lookupTocTitle(tocMap: Map<string, string>, zipPath: string): string | null {
+export function parseEpub2NcxToc(ncxXml: string, ncxDir: string): Map<string, string> {
+  const entries = parseEpub2NcxTocEntries(ncxXml, ncxDir);
+  const flat = new Map<string, string>();
+  for (const [k, list] of entries.entries()) {
+    if (list.length > 0) flat.set(k, list[0].title);
+  }
+  return flat;
+}
+
+function lookupTocEntries(
+  tocByPath: Map<string, TocAnchorEntry[]>,
+  zipPath: string
+): TocAnchorEntry[] {
   const lower = zipPath.toLowerCase();
-  if (tocMap.has(lower)) return tocMap.get(lower)!;
+  if (tocByPath.has(lower)) return tocByPath.get(lower)!;
   const baseName = lower.includes('/') ? lower.slice(lower.lastIndexOf('/') + 1) : lower;
-  return tocMap.get(baseName) ?? null;
+  return tocByPath.get(baseName) ?? [];
+}
+
+function hasDrmEncryptionXml(xml: string): boolean {
+  const encBlocks = xml.match(/<(?:[a-z0-9_-]+:)?EncryptedData\b[\s\S]*?<\/(?:[a-z0-9_-]+:)?EncryptedData>/gi);
+  if (!encBlocks || encBlocks.length === 0) return false;
+  for (const block of encBlocks) {
+    // Allow standard IDPF / Adobe font obfuscation; reject actual content DRM
+    const isFontObfuscation =
+      /http:\/\/www\.idpf\.org\/2008\/embedding/i.test(block) ||
+      /http:\/\/ns\.adobe\.com\/pdf\/enc#RC/i.test(block);
+    if (!isFontObfuscation) return true;
+  }
+  return false;
 }
 
 /**
@@ -296,10 +366,12 @@ function lookupTocTitle(tocMap: Map<string, string>, zipPath: string): string | 
  * - `• ` prefix for `<li>` list items
  * - `\u0002..\u0003` inline italics (`<em>`, `<i>`, `<cite>`)
  * - `\u0004..\u0005` inline bold (`<strong>`, `<b>`)
+ * - Exact paragraph index positions for every element `id` / `name` anchor (for `#fragment` TOC entries)
  */
 export function extractRichXhtmlChapter(html: string): {
   paragraphs: string[];
   firstHeading: string | null;
+  anchorParagraphs: Map<string, number>;
 } {
   // Strip comments and non-prose sections
   let cleaned = html
@@ -312,6 +384,7 @@ export function extractRichXhtmlChapter(html: string): {
   if (bodyMatch) cleaned = bodyMatch[1];
 
   const paragraphs: string[] = [];
+  const anchorParagraphs = new Map<string, number>();
   let firstHeading: string | null = null;
 
   let curText = '';
@@ -391,7 +464,34 @@ export function extractRichXhtmlChapter(html: string): {
 
     const isClosing = m[1] === '/';
     const tag = m[2].toLowerCase();
-    const isSelfClosing = m[3].trim().endsWith('/');
+    const attrStr = m[3];
+    const isSelfClosing = attrStr.trim().endsWith('/');
+
+    // Record id/name anchor positions so multi-chapter XHTML files resolve `#fragment` TOC links accurately
+    if (!isClosing && attrStr && /\b(?:id|name)\s*=/i.test(attrStr)) {
+      const attrs = parseTagAttributes(attrStr);
+      const anchorKey = (attrs.id || attrs.name || '').trim().toLowerCase();
+      if (anchorKey && !anchorParagraphs.has(anchorKey)) {
+        const isBlockTag =
+          tag === 'section' ||
+          tag === 'div' ||
+          tag === 'article' ||
+          tag === 'p' ||
+          tag === 'h1' ||
+          tag === 'h2' ||
+          tag === 'h3' ||
+          tag === 'h4' ||
+          tag === 'h5' ||
+          tag === 'h6' ||
+          tag === 'blockquote' ||
+          tag === 'li' ||
+          tag === 'a';
+        if (isBlockTag && curText.length > 0 && tag !== 'a') {
+          flushParagraph();
+        }
+        anchorParagraphs.set(anchorKey, paragraphs.length);
+      }
+    }
 
     if (tag === 'hr') {
       flushParagraph();
@@ -459,13 +559,14 @@ export function extractRichXhtmlChapter(html: string): {
   }
 
   flushParagraph();
-  return { paragraphs, firstHeading };
+  return { paragraphs, firstHeading, anchorParagraphs };
 }
 
 /**
  * Extracts chapters and rich prose from a real `.epub` ArrayBuffer (browser or Node),
- * resolving real EPUB3 `nav` / EPUB2 `toc.ncx` chapter titles and preserving headings,
- * scene breaks, blockquotes, lists, and inline italic/bold markers.
+ * resolving real EPUB3 `nav` / EPUB2 `toc.ncx` chapter titles (including multi-chapter
+ * `#fragment` anchors inside a single XHTML file) and preserving headings, scene breaks,
+ * blockquotes, lists, and inline italic/bold markers.
  */
 export async function parseEpubArrayBuffer(buffer: ArrayBuffer): Promise<{
   parsed: ParsedBook;
@@ -480,11 +581,20 @@ export async function parseEpubArrayBuffer(buffer: ArrayBuffer): Promise<{
 }> {
   const zip = await JSZip.loadAsync(buffer);
 
+  // Reject DRM-encrypted EPUBs cleanly rather than outputting garbled bytes
+  const encEntry = zip.file('META-INF/encryption.xml');
+  if (encEntry) {
+    const encXml = await encEntry.async('string');
+    if (hasDrmEncryptionXml(encXml)) {
+      throw new Error('This EPUB is DRM-protected and cannot be opened.');
+    }
+  }
+
   let opfPath: string | null = null;
   const containerEntry = zip.file('META-INF/container.xml');
   if (containerEntry) {
     const containerXml = await containerEntry.async('string');
-    const rfMatch = containerXml.match(/<rootfile\b([^>]*)\/?>/i);
+    const rfMatch = containerXml.match(/<(?:[a-z0-9_-]+:)?rootfile\b([^>]*)\/?>/i);
     if (rfMatch) {
       const attrs = parseTagAttributes(rfMatch[1]);
       if (attrs['full-path']) opfPath = attrs['full-path'];
@@ -510,7 +620,7 @@ export async function parseEpubArrayBuffer(buffer: ArrayBuffer): Promise<{
   let navHref: string | null = null;
   let ncxHref: string | null = null;
 
-  const itemRe = /<item\b([^>]*?)\/?>/gi;
+  const itemRe = /<(?:[a-z0-9_-]+:)?item\b([^>]*?)\/?>/gi;
   let itemMatch: RegExpExecArray | null;
   while ((itemMatch = itemRe.exec(opfXml)) !== null) {
     const attrs = parseTagAttributes(itemMatch[1]);
@@ -527,7 +637,7 @@ export async function parseEpubArrayBuffer(buffer: ArrayBuffer): Promise<{
     }
   }
 
-  const spineTagMatch = opfXml.match(/<spine\b([^>]*)>/i);
+  const spineTagMatch = opfXml.match(/<(?:[a-z0-9_-]+:)?spine\b([^>]*)>/i);
   if (spineTagMatch) {
     const spineAttrs = parseTagAttributes(spineTagMatch[1]);
     if (spineAttrs.toc && manifest[spineAttrs.toc]) {
@@ -536,24 +646,24 @@ export async function parseEpubArrayBuffer(buffer: ArrayBuffer): Promise<{
   }
 
   const spineIds: string[] = [];
-  const itemrefRe = /<itemref\b([^>]*?)\/?>/gi;
+  const itemrefRe = /<(?:[a-z0-9_-]+:)?itemref\b([^>]*?)\/?>/gi;
   let refMatch: RegExpExecArray | null;
   while ((refMatch = itemrefRe.exec(opfXml)) !== null) {
     const attrs = parseTagAttributes(refMatch[1]);
     if (attrs.idref) spineIds.push(attrs.idref);
   }
 
-  // Resolve real TOC titles from EPUB3 nav first, falling back to EPUB2 toc.ncx
-  let tocMap = new Map<string, string>();
+  // Resolve real TOC titles (preserving #fragment anchors) from EPUB3 nav first, falling back to EPUB2 toc.ncx
+  let tocByPath = new Map<string, TocAnchorEntry[]>();
   if (navHref) {
     const navFull = normalizeZipPath(opfDir, navHref);
     const navEntry = zip.file(navFull) || zip.file(navHref);
     if (navEntry) {
       const navXml = await navEntry.async('string');
-      tocMap = parseEpub3NavToc(navXml, getDirPrefix(navEntry.name));
+      tocByPath = parseEpub3NavTocEntries(navXml, getDirPrefix(navEntry.name));
     }
   }
-  if (tocMap.size === 0) {
+  if (tocByPath.size === 0) {
     let ncxEntry = ncxHref ? zip.file(normalizeZipPath(opfDir, ncxHref)) || zip.file(ncxHref) : null;
     if (!ncxEntry) {
       const fallbackNcx = Object.keys(zip.files).find((k) => k.toLowerCase().endsWith('.ncx'));
@@ -561,7 +671,7 @@ export async function parseEpubArrayBuffer(buffer: ArrayBuffer): Promise<{
     }
     if (ncxEntry) {
       const ncxXml = await ncxEntry.async('string');
-      tocMap = parseEpub2NcxToc(ncxXml, getDirPrefix(ncxEntry.name));
+      tocByPath = parseEpub2NcxTocEntries(ncxXml, getDirPrefix(ncxEntry.name));
     }
   }
 
@@ -579,20 +689,56 @@ export async function parseEpubArrayBuffer(buffer: ArrayBuffer): Promise<{
     if (!entry) continue;
 
     const html = await entry.async('string');
-    const { paragraphs, firstHeading } = extractRichXhtmlChapter(html);
+    const { paragraphs, firstHeading, anchorParagraphs } = extractRichXhtmlChapter(html);
     if (paragraphs.length === 0) continue;
 
-    const title =
-      lookupTocTitle(tocMap, entry.name) ||
-      firstHeading ||
-      `Section ${chapters.length + 1}`;
+    // Precompute char & UTF-8 byte offsets for every paragraph inside this spine file
+    const paraCharOffsets: number[] = new Array(paragraphs.length);
+    const paraByteOffsets: number[] = new Array(paragraphs.length);
+    let localChar = fullText.length;
+    let localByte = currentByteIndex;
+    for (let pIdx = 0; pIdx < paragraphs.length; pIdx++) {
+      paraCharOffsets[pIdx] = localChar;
+      paraByteOffsets[pIdx] = localByte;
+      const chunk = `${paragraphs[pIdx]}\n\n`;
+      localChar += chunk.length;
+      localByte += encoder.encode(chunk).length;
+    }
 
-    const charIndex = fullText.length;
-    chapters.push({ title, index: charIndex, rawByteIndex: currentByteIndex });
-    metaChapters.push({ title, index: currentByteIndex });
+    const fileTocEntries = lookupTocEntries(tocByPath, entry.name);
+    const resolvedForFile: Array<{ title: string; paraIdx: number }> = [];
+    for (const tocItem of fileTocEntries) {
+      if (!tocItem.fragment) {
+        resolvedForFile.push({ title: tocItem.title, paraIdx: 0 });
+      } else if (anchorParagraphs.has(tocItem.fragment)) {
+        const pIdx = Math.min(paragraphs.length - 1, anchorParagraphs.get(tocItem.fragment)!);
+        resolvedForFile.push({ title: tocItem.title, paraIdx: pIdx });
+      }
+    }
+
+    if (resolvedForFile.length > 0) {
+      // Keep reading order and collapse identical byte positions to avoid duplicate chapter rows
+      resolvedForFile.sort((a, b) => a.paraIdx - b.paraIdx);
+      let lastByte = -1;
+      for (const ch of resolvedForFile) {
+        const byteIdx = paraByteOffsets[ch.paraIdx];
+        if (byteIdx === lastByte) continue;
+        lastByte = byteIdx;
+        chapters.push({ title: ch.title, index: paraCharOffsets[ch.paraIdx], rawByteIndex: byteIdx });
+        metaChapters.push({ title: ch.title, index: byteIdx });
+      }
+    } else {
+      const title =
+        fileTocEntries[0]?.title ||
+        firstHeading ||
+        `Section ${chapters.length + 1}`;
+      chapters.push({ title, index: paraCharOffsets[0], rawByteIndex: paraByteOffsets[0] });
+      metaChapters.push({ title, index: paraByteOffsets[0] });
+    }
+
     const sectionStr = paragraphs.join('\n\n') + '\n\n';
     fullText += sectionStr;
-    currentByteIndex += encoder.encode(sectionStr).length;
+    currentByteIndex = localByte;
   }
 
   if (!fullText.trim()) {

@@ -1478,6 +1478,7 @@ export function App() {
               [
                 { id: 'display', label: 'Display & Reading' },
                 { id: 'studio', label: 'EPUB / XTC2 Studio' },
+                { id: 'fonts', label: 'Font Converter' },
                 { id: 'power', label: 'Battery & Storage' },
               ] as const
             ).map((item) => (

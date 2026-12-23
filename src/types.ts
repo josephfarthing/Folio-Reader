@@ -13,7 +13,15 @@ export interface JumpOrigin {
   label: string;
 }
 
-export type FontFamilyId = 'literata-bold' | 'literata' | 'bitter' | 'merriweather' | 'atkinson';
+export type FontFamilyId =
+  | 'literata-bold'
+  | 'literata'
+  | 'bitter'
+  | 'merriweather'
+  | 'atkinson'
+  | 'dejavu-serif'
+  | 'liberation-serif'
+  | 'dejavu-sans';
 export type FontSizeId = 'small' | 'medium' | 'large' | 'xlarge' | 'jumbo' | 'max';
 
 export interface FontFamilyOption {
@@ -238,6 +246,33 @@ export const FONT_FAMILIES: FontFamilyOption[] = [
     fontWeight: 500,
     boldWeight: 700,
     sizeScale: 0.74,
+  },
+  {
+    id: 'dejavu-serif',
+    name: 'DejaVu Serif',
+    styleNote: '1-bit hinted serif',
+    fontFamily: "'DejaVu Serif', Georgia, serif",
+    fontWeight: 400,
+    boldWeight: 700,
+    sizeScale: 0.70,
+  },
+  {
+    id: 'liberation-serif',
+    name: 'Liberation Serif',
+    styleNote: '1-bit classic serif',
+    fontFamily: "'Liberation Serif', 'Times New Roman', Georgia, serif",
+    fontWeight: 400,
+    boldWeight: 700,
+    sizeScale: 0.79,
+  },
+  {
+    id: 'dejavu-sans',
+    name: 'DejaVu Sans',
+    styleNote: '1-bit hinted sans',
+    fontFamily: "'DejaVu Sans', system-ui, sans-serif",
+    fontWeight: 400,
+    boldWeight: 700,
+    sizeScale: 0.69,
   },
 ];
 

@@ -4,8 +4,16 @@ import { deflateRawSync } from 'node:zlib';
 import { createRequire } from 'node:module';
 import { parseBookContent } from './pdbParser';
 
+import {
+  FOLIO_CHARSET as TS_FOLIO_CHARSET,
+  sanitizeFontBaseName as tsSanitizeFontBaseName,
+  serializePlaydateFnt as tsSerializePlaydateFnt,
+  buildZipArchive as tsBuildZipArchive,
+} from './fontConverter';
+
 const require = createRequire(import.meta.url);
 const FC = require('../../public/site/converter.js');
+const FFC = require('../../public/site/font-converter.js');
 const FR = require('../../public/site/releases.js');
 
 function crc32(buf: Uint8Array): number {
@@ -487,6 +495,184 @@ test('XTC typesetter wraps CJK without artificial spaces, respects kinsoku punct
   assert.equal(bodyLine.dir, 'rtl');
   assert.equal(bodyLine.x, FC.XTC_SCREEN_W - 16);
 });
+
+test('static converter parses EPUB3 nav.xhtml & EPUB2 toc.ncx including multi-chapter #fragment anchors and rejects DRM', async () => {
+  // 1. EPUB3 with nested <nav>, role="doc-toc", and 3 chapters inside one XHTML spine file
+  const epub3Buf = buildTestZip([
+    { name: 'mimetype', content: 'application/epub+zip', deflate: false },
+    {
+      name: 'META-INF/container.xml',
+      deflate: true,
+      content: `<?xml version="1.0"?><container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>`,
+    },
+    {
+      name: 'OEBPS/content.opf',
+      deflate: true,
+      content: `<package version="3.0">
+        <metadata><dc:title>Collected Voyages</dc:title></metadata>
+        <manifest>
+          <item id="nav" href="nav.xhtml" properties="nav" media-type="application/xhtml+xml"/>
+          <item id="book" href="text/all.xhtml" media-type="application/xhtml+xml"/>
+        </manifest>
+        <spine><itemref idref="book"/></spine>
+      </package>`,
+    },
+    {
+      name: 'OEBPS/nav.xhtml',
+      deflate: true,
+      content: `<html xmlns:epub="http://www.idpf.org/2007/ops"><body>
+        <nav epub:type="landmarks"><ol><li><a href="text/all.xhtml">Start</a></li></ol></nav>
+        <nav role="doc-toc"><ol>
+          <li><a href="text/all.xhtml#c1">I. Departure</a></li>
+          <li><nav><ol><li><a href="text/all.xhtml#c2">II. Storm at Sea</a></li></ol></nav></li>
+          <li><a href="text/all.xhtml#c3">III. Landfall</a></li>
+        </ol></nav>
+      </body></html>`,
+    },
+    {
+      name: 'OEBPS/text/all.xhtml',
+      deflate: true,
+      content: `<html><body>
+        <section id="c1"><h1>Departure</h1><p>We cast off at dawn with fair winds.</p></section>
+        <section id="c2"><h1>Storm</h1><blockquote><p>Hold fast the helm!</p></blockquote><hr/></section>
+        <a name="c3"></a><h1>Landfall</h1><ul><li>Drop anchor</li><li>Lower boats</li></ul>
+      </body></html>`,
+    },
+  ]);
+
+  const book3 = await FC.parseEpubBuffer(epub3Buf, 'voyages.epub', { softHyphens: false });
+  assert.equal(book3.chapters.length, 3);
+  assert.deepEqual(
+    book3.chapters.map((c: { title: string }) => c.title),
+    ['I. Departure', 'II. Storm at Sea', 'III. Landfall']
+  );
+  assert.ok(book3.chapters[0].index < book3.chapters[1].index);
+  assert.ok(book3.chapters[1].index < book3.chapters[2].index);
+  assert.match(book3.body, /> Hold fast the helm!/);
+  assert.match(book3.body, /\* \* \*/);
+  assert.match(book3.body, /• Drop anchor/);
+
+  const pdb3 = FC.buildPdbOutput(book3);
+  const parsed3 = parseBookContent(pdb3.text, true);
+  assert.equal(parsed3.chapters.length, 3);
+  assert.equal(parsed3.chapters[2].title, 'III. Landfall');
+
+  // 2. EPUB2 toc.ncx with #fragment anchors and benign IDPF font obfuscation
+  const epub2Buf = buildTestZip([
+    { name: 'META-INF/container.xml', content: `<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>` },
+    {
+      name: 'META-INF/encryption.xml',
+      content: `<encryption><EncryptedData><EncryptionMethod Algorithm="http://www.idpf.org/2008/embedding"/></EncryptedData></encryption>`,
+    },
+    {
+      name: 'book.opf',
+      content: `<package version="2.0"><manifest>
+        <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+        <item id="main" href="main.xhtml" media-type="application/xhtml+xml"/>
+      </manifest><spine toc="ncx"><itemref idref="main"/></spine></package>`,
+    },
+    {
+      name: 'toc.ncx',
+      content: `<ncx><navMap>
+        <navPoint id="p1"><navLabel><text>Part One</text></navLabel><content src="main.xhtml#s1"/></navPoint>
+        <navPoint id="p2"><navLabel><text>Part Two</text></navLabel><content src="main.xhtml#s2"/></navPoint>
+      </navMap></ncx>`,
+    },
+    {
+      name: 'main.xhtml',
+      content: `<html><body><div id="s1"><p>Opening scene.</p></div><div id="s2"><p>Closing scene.</p></div></body></html>`,
+    },
+  ]);
+  const book2 = await FC.parseEpubBuffer(epub2Buf, 'two_parts.epub', { softHyphens: false });
+  assert.equal(book2.chapters.length, 2);
+  assert.deepEqual(
+    book2.chapters.map((c: { title: string }) => c.title),
+    ['Part One', 'Part Two']
+  );
+
+  // 3. Content DRM encryption.xml is rejected with clear message
+  const drmBuf = buildTestZip([
+    { name: 'META-INF/container.xml', content: `<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>` },
+    {
+      name: 'META-INF/encryption.xml',
+      content: `<encryption><EncryptedData><EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#aes128-cbc"/></EncryptedData></encryption>`,
+    },
+    {
+      name: 'book.opf',
+      content: `<package version="2.0"><manifest><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>`,
+    },
+    { name: 'c1.xhtml', content: `<html><body><p>Encrypted</p></body></html>` },
+  ]);
+  await assert.rejects(
+    () => FC.parseEpubBuffer(drmBuf, 'locked.epub', { softHyphens: false }),
+    /DRM/i
+  );
+});
+
+test('Playdate Font Converter serializes spec-valid .fnt, filters -- kerning, builds valid ZIP, and exposes 1-bit presets', () => {
+  // New 1-bit hinted presets are registered in Book Converter too
+  assert.ok(FC.FONT_PRESETS['dejavu-serif']);
+  assert.ok(FC.FONT_PRESETS['liberation-serif']);
+  assert.ok(FC.FONT_PRESETS['dejavu-sans']);
+
+  // Exact 272-glyph Folio charset (16x17) and 95-glyph ASCII charset with zero duplicates
+  assert.equal(FFC.FOLIO_CHARSET.length, 272);
+  assert.equal(new Set(FFC.FOLIO_CHARSET).size, 272);
+  assert.equal(FFC.ASCII_CHARS.length, 95);
+  assert.equal(TS_FOLIO_CHARSET.length, 272);
+  assert.deepEqual(FFC.FOLIO_CHARSET, TS_FOLIO_CHARSET);
+
+  // Sanitizer and cell dimension calculation
+  assert.equal(FFC.sanitizeFontBaseName('eb-garamond_regular.ttf'), 'EbGaramondRegular');
+  assert.equal(tsSanitizeFontBaseName('  my_font!.woff2 '), 'MyFont');
+  assert.deepEqual(FFC.computeCellDimensions(28), { cellW: 30, cellH: 28 });
+  assert.deepEqual(FFC.computeCellDimensions(33), { cellW: 36, cellH: 33 });
+  const customDims = FFC.computeCellDimensions(22);
+  assert.equal(customDims.cellH, 22);
+  assert.ok(customDims.cellW >= 24 && customDims.cellW % 2 === 0);
+
+  // Kerning safety rejects Playdate comment token '--' and spaces
+  assert.equal(FFC.isSafeKernPair('-', '-'), false);
+  assert.equal(FFC.isSafeKernPair(' ', 'A'), false);
+  assert.equal(FFC.isSafeKernPair('T', 'o'), true);
+  assert.equal(FFC.isSafeKernPair('r', ','), true);
+  assert.equal(FFC.isSafeKernPair('T', 'ä'), true);
+
+  // .fnt serialization strictly emits tracking -> space & glyphs -> safe non-zero kerns
+  const widths = new Map<string, number>([
+    [' ', 6],
+    ['A', 14],
+    ['V', 13],
+    ['-', 8],
+  ]);
+  const kerns = [
+    { pair: 'AV', delta: -2 },
+    { pair: '--', delta: -1 },
+    { pair: 'VA', delta: 0 },
+  ];
+  const fntStatic = FFC.serializePlaydateFnt([' ', 'A', 'V', '-'], widths, kerns, 0);
+  const fntTs = tsSerializePlaydateFnt([' ', 'A', 'V', '-'], widths, kerns, 0);
+  assert.equal(fntStatic, fntTs);
+  assert.equal(fntStatic, 'tracking=0\nspace\t6\nA\t14\nV\t13\n-\t8\nAV\t-2\n');
+
+  // Pure-JS ZIP archive builder emits valid PKZIP structure readable by standard ZIP parsers
+  const fakePng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+  const zipStatic = FFC.buildZipArchive([
+    { name: 'Custom-28.fnt', data: fntStatic },
+    { name: 'Custom-28-table-30-28.png', data: fakePng },
+  ]);
+  const zipTs = tsBuildZipArchive([
+    { name: 'Custom-28.fnt', data: fntStatic },
+    { name: 'Custom-28-table-30-28.png', data: fakePng },
+  ]);
+  assert.deepEqual(zipStatic, zipTs);
+  const dv = new DataView(zipStatic.buffer, zipStatic.byteOffset, zipStatic.byteLength);
+  assert.equal(dv.getUint32(0, true), 0x04034b50); // Local File Header signature
+  assert.equal(dv.getUint32(zipStatic.byteLength - 22, true), 0x06054b50); // EOCD signature
+  assert.equal(dv.getUint16(zipStatic.byteLength - 14, true), 2); // 2 entries
+});
+
+
 
 
 

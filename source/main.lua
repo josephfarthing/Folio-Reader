@@ -89,7 +89,7 @@ local MODAL_SETTINGS <const> = 3
 local MODAL_ALERT <const>    = 4
 local MODAL_TUTORIAL <const> = 5
 local TUTORIAL_STEP_COUNT <const> = 6
-local EPUB_CACHE_VERSION <const> = 2
+local EPUB_CACHE_VERSION <const> = 3
 local LIB_SORT_AZ <const> = 1
 local LIB_SORT_RECENT <const> = 2
 
@@ -123,13 +123,17 @@ local function setUiHudLargeFont()
     gfx.setFont(uiHudLargeFont)
 end
 
--- 5 hardware-calibrated 1-bit reading families x 6 sizes (24px–46px), lazy-loaded on demand
+-- 8 hardware-calibrated 1-bit reading families x 6 sizes (24px–46px), lazy-loaded on demand
+-- (indices 6–8 use FreeType FT_LOAD_TARGET_MONO native TrueType 1-bit bytecode hinting)
 local FONT_FAMILIES <const> = {
-    { name = "Literata Bold", prefix = "fonts/folio/Folio-LiterataBold" },
-    { name = "Literata",      prefix = "fonts/folio/Folio-Literata" },
-    { name = "Bitter",        prefix = "fonts/folio/Folio-Bitter" },
-    { name = "Merriweather",  prefix = "fonts/folio/Folio-Merriweather" },
-    { name = "Atkinson",      prefix = "fonts/folio/Folio-Atkinson" },
+    { name = "Literata Bold",    prefix = "fonts/folio/Folio-LiterataBold" },
+    { name = "Literata",         prefix = "fonts/folio/Folio-Literata" },
+    { name = "Bitter",           prefix = "fonts/folio/Folio-Bitter" },
+    { name = "Merriweather",     prefix = "fonts/folio/Folio-Merriweather" },
+    { name = "Atkinson",         prefix = "fonts/folio/Folio-Atkinson" },
+    { name = "DejaVu Serif",     prefix = "fonts/folio/Folio-DejaVuSerif" },
+    { name = "Liberation Serif", prefix = "fonts/folio/Folio-LiberationSerif" },
+    { name = "DejaVu Sans",      prefix = "fonts/folio/Folio-DejaVuSans" },
 }
 
 local FONT_SIZES <const> = {
@@ -3876,13 +3880,17 @@ function pd.update()
 
         gfx.clear(gfx.kColorWhite)
         setUiFont()
-        gfx.drawTextAligned("*Indexing EPUB*", SCREEN_W / 2, 76, kTextAlignment.center)
+        if (not done) and indexProgress.curr >= indexProgress.total then
+            gfx.drawTextAligned("*Finalizing Book*", SCREEN_W / 2, 76, kTextAlignment.center)
+        else
+            gfx.drawTextAligned("*Indexing EPUB*", SCREEN_W / 2, 76, kTextAlignment.center)
+        end
         gfx.drawTextInRect(indexingBook.book.title, 32, 106, 336, 26, nil, "...", kTextAlignment.center)
 
         local barW = 268
         local barX = (SCREEN_W - barW) / 2
         gfx.drawRoundRect(barX, 144, barW, 16, 4)
-        local fillW = floor((indexProgress.curr / indexProgress.total) * (barW - 4))
+        local fillW = floor((min(indexProgress.curr, indexProgress.total) / indexProgress.total) * (barW - 4))
         if fillW > 0 then gfx.fillRoundRect(barX + 2, 146, fillW, 12, 3) end
 
         if done then

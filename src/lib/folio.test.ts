@@ -286,8 +286,8 @@ test('XTC2 1-bit packer, Zlib container, and 4Hz power profile match c_src/epub_
   assert.equal(xtc4Hz.spiWritesPerMinIdle, 0);
 });
 
-test('5 reading font families x 6 sizes (24-46px) match Playdate .fnt assets and Large HUD viewport math', () => {
-  assert.equal(FONT_FAMILIES.length, 5);
+test('8 reading font families x 6 sizes (24-46px) match Playdate .fnt assets and Large HUD viewport math', () => {
+  assert.equal(FONT_FAMILIES.length, 8);
   assert.equal(FONT_SIZES.length, 6);
   assert.equal(SETTINGS_ROW_COUNT, 10);
   assert.ok(FOOTER_MODE_OPTIONS.some((o) => o.id === 'ch-time'));
@@ -308,6 +308,9 @@ test('5 reading font families x 6 sizes (24-46px) match Playdate .fnt assets and
     bitter: 'Folio-Bitter',
     merriweather: 'Folio-Merriweather',
     atkinson: 'Folio-Atkinson',
+    'dejavu-serif': 'Folio-DejaVuSerif',
+    'liberation-serif': 'Folio-LiberationSerif',
+    'dejavu-sans': 'Folio-DejaVuSans',
   };
   const sizeSuffixes: Record<string, string> = {
     small: 'Small',
@@ -367,10 +370,10 @@ test('interactive Folio tutorial has 6 steps and steps forward, backward, and co
   assert.deepEqual(stepTutorial(5, 1), { nextStep: 5, completed: true });
 });
 
-test('all 94 Playdate .fnt files (Regular, Italic, Bold + UI/HUD) include 272 multilingual glyphs, tracking=0, valid PNG tables, and kerning pairs', () => {
+test('all 148 Playdate .fnt files (Regular, Italic, Bold + UI/HUD) include 272 multilingual glyphs, tracking=0, valid PNG tables, and kerning pairs', () => {
   const fontDir = path.resolve(process.cwd(), 'source/fonts/folio');
   const fntFiles = fs.readdirSync(fontDir).filter((f) => f.endsWith('.fnt')).sort();
-  assert.equal(fntFiles.length, 94);
+  assert.equal(fntFiles.length, 148);
 
   const requiredChars = ['space', 'f', 'u', 'é', 'ü', 'ñ', 'ß', 'œ', 'ł', 'ž', 'ș', 'ğ', 'Æ', '«', '—', '’', '€'];
 
@@ -1317,3 +1320,126 @@ test('Calibre Playdate plugin archive is packaged cleanly and linked from the we
   assert.ok(siteHtml.includes('./downloads/Folio-Playdate-Calibre-Plugin.zip'));
   assert.ok(siteHtml.includes('id="calibre"'));
 });
+
+test('parseEpubArrayBuffer resolves multi-chapter #fragment anchors in EPUB3 nested nav and EPUB2 NCX', async () => {
+  // 1. EPUB3 with nested <nav>, role="doc-toc", and 3 chapters inside a single XHTML file
+  const zip3 = new JSZip();
+  zip3.file(
+    'META-INF/container.xml',
+    `<?xml version="1.0"?><container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>`
+  );
+  zip3.file(
+    'OEBPS/content.opf',
+    `<package version="3.0"><manifest>
+      <item id="nav" href="nav.xhtml" properties="nav" media-type="application/xhtml+xml"/>
+      <item id="all" href="book.xhtml" media-type="application/xhtml+xml"/>
+    </manifest><spine><itemref idref="all"/></spine></package>`
+  );
+  zip3.file(
+    'OEBPS/nav.xhtml',
+    `<html xmlns:epub="http://www.idpf.org/2007/ops"><body>
+      <nav epub:type="landmarks"><ol><li><a href="book.xhtml">Cover</a></li></ol></nav>
+      <nav role="doc-toc"><ol>
+        <li><a href="book.xhtml#ch1">Chapter I: Fog</a></li>
+        <li><nav><ol><li><a href="book.xhtml#ch2">Chapter II: Harbor</a></li></ol></nav></li>
+        <li><a href="book.xhtml#ch3">Chapter III: Open Sea</a></li>
+      </ol></nav>
+    </body></html>`
+  );
+  zip3.file(
+    'OEBPS/book.xhtml',
+    `<html><body>
+      <section id="ch1"><h2>One</h2><p>Thick mist rolled over the pier.</p></section>
+      <section id="ch2"><h2>Two</h2><p>Bells rang across the dark harbor.</p></section>
+      <a name="ch3"></a><h2>Three</h2><p>Morning wind filled every sail.</p>
+    </body></html>`
+  );
+
+  const res3 = await parseEpubArrayBuffer(await zip3.generateAsync({ type: 'arraybuffer' }));
+  assert.equal(res3.parsed.chapters.length, 3);
+  assert.deepEqual(
+    res3.parsed.chapters.map((c) => c.title),
+    ['Chapter I: Fog', 'Chapter II: Harbor', 'Chapter III: Open Sea']
+  );
+  assert.ok(res3.parsed.chapters[0].index < res3.parsed.chapters[1].index);
+  assert.ok(res3.parsed.chapters[1].index < res3.parsed.chapters[2].index);
+  assert.ok(res3.parsed.body.slice(res3.parsed.chapters[1].index).startsWith('*Two*'));
+  assert.ok(res3.parsed.body.slice(res3.parsed.chapters[2].index).startsWith('*Three*'));
+
+  // 2. EPUB2 toc.ncx with multiple #fragment anchors in one XHTML file + benign IDPF font obfuscation
+  const zip2 = new JSZip();
+  zip2.file(
+    'META-INF/container.xml',
+    `<?xml version="1.0"?><container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>`
+  );
+  zip2.file(
+    'META-INF/encryption.xml',
+    `<encryption><EncryptedData><EncryptionMethod Algorithm="http://www.idpf.org/2008/embedding"/></EncryptedData></encryption>`
+  );
+  zip2.file(
+    'book.opf',
+    `<package version="2.0"><manifest>
+      <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+      <item id="doc" href="combined.xhtml" media-type="application/xhtml+xml"/>
+    </manifest><spine toc="ncx"><itemref idref="doc"/></spine></package>`
+  );
+  zip2.file(
+    'toc.ncx',
+    `<ncx><navMap>
+      <navPoint id="n1"><navLabel><text>Prologue</text></navLabel><content src="combined.xhtml#p0"/></navPoint>
+      <navPoint id="n2"><navLabel><text>Epilogue</text></navLabel><content src="combined.xhtml#p1"/></navPoint>
+    </navMap></ncx>`
+  );
+  zip2.file(
+    'combined.xhtml',
+    `<html><body>
+      <div id="p0"><p>Before the journey began.</p></div>
+      <div id="p1"><p>After the journey ended.</p></div>
+    </body></html>`
+  );
+
+  const res2 = await parseEpubArrayBuffer(await zip2.generateAsync({ type: 'arraybuffer' }));
+  assert.equal(res2.parsed.chapters.length, 2);
+  assert.deepEqual(
+    res2.parsed.chapters.map((c) => c.title),
+    ['Prologue', 'Epilogue']
+  );
+  assert.ok(res2.parsed.body.slice(res2.parsed.chapters[1].index).startsWith('After the journey'));
+
+  // 3. Real DRM encryption.xml is cleanly rejected
+  const zipDrm = new JSZip();
+  zipDrm.file(
+    'META-INF/container.xml',
+    `<?xml version="1.0"?><container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>`
+  );
+  zipDrm.file(
+    'META-INF/encryption.xml',
+    `<encryption><EncryptedData><EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#aes128-cbc"/></EncryptedData></encryption>`
+  );
+  zipDrm.file(
+    'book.opf',
+    `<package version="2.0"><manifest><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>`
+  );
+  zipDrm.file('c1.xhtml', `<html><body><p>Ciphertext</p></body></html>`);
+
+  await assert.rejects(
+    async () => parseEpubArrayBuffer(await zipDrm.generateAsync({ type: 'arraybuffer' })),
+    /DRM/i
+  );
+});
+
+test('c_src/epub_bridge.c uses streaming XHTML extraction, chunked PDB finalization, DRM guard, and filtered manifest', () => {
+  const cSrc = fs.readFileSync(path.resolve(process.cwd(), 'c_src/epub_bridge.c'), 'utf-8');
+  assert.ok(!cSrc.includes('MAX_EXTRACTED_FILE_BYTES'), 'Chapter XHTML must not have a whole-file 2MB cap');
+  assert.ok(cSrc.includes('XHTML_STEP_BUDGET_BYTES'), 'Giant XHTML chapters must yield across Playdate frames');
+  assert.ok(cSrc.includes('FINAL_COPY_CHUNK_BYTES'), 'PDB finalization must copy in bounded per-frame chunks');
+  assert.ok(cSrc.includes('check_epub_drm'), 'C indexer must guard against DRM-encrypted EPUBs');
+  assert.ok(cSrc.includes('is_manifest_readable_or_toc'), 'C OPF manifest must ignore images/CSS/fonts');
+  assert.ok(cSrc.includes('find_matching_nav_close'), 'EPUB3 nav parser must track nested <nav> depth');
+  assert.ok(cSrc.includes('xs_match_anchor'), 'C streaming XHTML parser must resolve #fragment anchors');
+
+  const pdxinfo = fs.readFileSync(path.resolve(process.cwd(), 'source/pdxinfo'), 'utf-8');
+  assert.match(pdxinfo, /version=1\.0\.20/);
+  assert.match(pdxinfo, /buildNumber=20/);
+});
+

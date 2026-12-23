@@ -18,7 +18,9 @@ import {
   XTC_PAGE_BYTES,
 } from '../lib/xtcAndEpub';
 
-export type WorkbenchTab = 'display' | 'studio' | 'power';
+import { FontConverterPanel } from './FontConverterPanel';
+
+export type WorkbenchTab = 'display' | 'studio' | 'fonts' | 'power';
 
 export interface WorkbenchPanelProps {
   activeTab: WorkbenchTab;
@@ -86,7 +88,7 @@ export const WorkbenchPanel: React.FC<WorkbenchPanelProps> = ({
     >
       {/* Clean Mobile/Compact Tab Switcher (mirrors top nav links) */}
       <div
-        className="grid grid-cols-3 gap-1 p-1 bg-[#F2EEE6] rounded-lg"
+        className="grid grid-cols-4 gap-1 p-1 bg-[#F2EEE6] rounded-lg"
         role="tablist"
         aria-label="Workbench Sections"
       >
@@ -94,7 +96,8 @@ export const WorkbenchPanel: React.FC<WorkbenchPanelProps> = ({
           [
             { id: 'display', label: 'Display' },
             { id: 'studio', label: 'EPUB / XTC2' },
-            { id: 'power', label: 'Power & Disk' },
+            { id: 'fonts', label: 'Fonts' },
+            { id: 'power', label: 'Power' },
           ] as const
         ).map((tab) => (
           <button
@@ -533,6 +536,8 @@ export const WorkbenchPanel: React.FC<WorkbenchPanelProps> = ({
           </div>
         </div>
       )}
+
+      {activeTab === 'fonts' && <FontConverterPanel />}
 
       {/* PANEL 3: BATTERY & STORAGE ARCHITECTURE LAB */}
       {activeTab === 'power' && (

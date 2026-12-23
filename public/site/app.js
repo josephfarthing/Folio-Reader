@@ -760,8 +760,474 @@
     }
   }
 
+  // ==========================================================================
+  // Playdate 1-Bit Font Converter Controller
+  // ==========================================================================
+  function initFontConverter() {
+    const FFC = window.FolioFontConverter;
+    const dropzone = document.getElementById('font-dropzone');
+    const previewCanvas = document.getElementById('font-preview-canvas');
+    if (!FFC || !dropzone || !previewCanvas) return;
+
+    const fel = {
+      dropzone: dropzone,
+      dropTitle: document.getElementById('font-dropzone-title'),
+      dropSub: document.getElementById('font-dropzone-sub'),
+      chooseBtn: document.getElementById('font-choose-btn'),
+      fileInput: document.getElementById('font-file-input'),
+      presetSelect: document.getElementById('font-preset-select'),
+      nameInput: document.getElementById('font-name-input'),
+      sourceLabel: document.getElementById('font-source-label'),
+      modeSingleBtn: document.getElementById('font-mode-single-btn'),
+      modePackBtn: document.getElementById('font-mode-pack-btn'),
+      modeCaption: document.getElementById('font-mode-caption'),
+      variantsRow: document.getElementById('font-variants-row'),
+      italicBtn: document.getElementById('font-italic-btn'),
+      italicInput: document.getElementById('font-italic-input'),
+      boldBtn: document.getElementById('font-bold-btn'),
+      boldInput: document.getElementById('font-bold-input'),
+      cellHeightWrap: document.getElementById('font-cell-height-wrap'),
+      sizeRange: document.getElementById('font-size-range'),
+      sizeValue: document.getElementById('font-size-value'),
+      scaleRange: document.getElementById('font-scale-range'),
+      scaleValue: document.getElementById('font-scale-value'),
+      thresholdRange: document.getElementById('font-threshold-range'),
+      thresholdValue: document.getElementById('font-threshold-value'),
+      trackingRange: document.getElementById('font-tracking-range'),
+      trackingValue: document.getElementById('font-tracking-value'),
+      charsetBtns: Array.from(document.querySelectorAll('.font-charset-btn')),
+      kerningCheck: document.getElementById('font-kerning-check'),
+      statGlyphs: document.getElementById('font-stat-glyphs'),
+      statKerns: document.getElementById('font-stat-kerns'),
+      statCell: document.getElementById('font-stat-cell'),
+      downloadZipBtn: document.getElementById('font-download-zip-btn'),
+      useXtcBtn: document.getElementById('font-use-xtc-btn'),
+      quickFiles: document.getElementById('font-quick-files'),
+      downloadFntBtn: document.getElementById('font-download-fnt-btn'),
+      downloadPngBtn: document.getElementById('font-download-png-btn'),
+      status: document.getElementById('font-converter-status'),
+      previewCanvas: previewCanvas,
+      previewMeta: document.getElementById('font-preview-meta'),
+      previewSheetDim: document.getElementById('font-preview-sheet-dim'),
+      viewBtns: Array.from(document.querySelectorAll('.font-view-btn')),
+      invertBtn: document.getElementById('font-invert-btn'),
+      sampleInput: document.getElementById('font-sample-input'),
+    };
+
+    const fstate = {
+      presetId: 'dejavu-serif',
+      customFamily: '',
+      customItalicFamily: '',
+      customBoldFamily: '',
+      customLabel: '',
+      fontFamily: FFC.SAMPLE_FONT_PRESETS[0].family,
+      weight: 400,
+      exportMode: 'single', // 'single' | 'pack'
+      cellH: 28,
+      sizeScale: 0.70,
+      threshold: 124,
+      tracking: 0,
+      charsetMode: 'folio', // 'folio' | 'ascii'
+      enableKerning: true,
+      viewMode: 'lcd', // 'lcd' | 'zoom' | 'sheet'
+      inverted: false,
+      rendered: null,
+      isExporting: false,
+    };
+
+    function setFontStatus(msg, kind) {
+      if (!fel.status) return;
+      fel.status.textContent = msg;
+      fel.status.dataset.state = kind || 'idle';
+    }
+
+    function renderFontNow() {
+      const rendered = FFC.renderBitmapFont({
+        fontFamily: fstate.customFamily || fstate.fontFamily,
+        weight: fstate.weight,
+        style: 'normal',
+        cellH: fstate.cellH,
+        sizeScale: fstate.sizeScale,
+        threshold: fstate.threshold,
+        tracking: fstate.tracking,
+        charsetMode: fstate.charsetMode,
+        enableKerning: fstate.enableKerning,
+      });
+      fstate.rendered = rendered;
+
+      FFC.drawBitmapFontPreview(
+        fel.previewCanvas,
+        rendered,
+        fel.sampleInput ? fel.sampleInput.value : FFC.DEFAULT_PREVIEW_TEXT,
+        { inverted: fstate.inverted, viewMode: fstate.viewMode }
+      );
+
+      if (fel.statGlyphs) fel.statGlyphs.textContent = String(rendered.charset.length);
+      if (fel.statKerns) fel.statKerns.textContent = String(rendered.kerningPairs.length);
+      if (fel.statCell) fel.statCell.textContent = rendered.cellW + '×' + rendered.cellH;
+
+      if (fel.previewMeta) {
+        const modeTag =
+          fstate.viewMode === 'zoom'
+            ? '2× PIXEL ZOOM'
+            : fstate.viewMode === 'sheet'
+            ? 'GLYPH SHEET'
+            : '1:1 PLAYDATE';
+        fel.previewMeta.textContent = modeTag + ' · ' + rendered.cellW + '×' + rendered.cellH;
+      }
+      if (fel.previewSheetDim) {
+        fel.previewSheetDim.textContent =
+          rendered.sheetWidth + '×' + rendered.sheetHeight + ' PNG';
+      }
+    }
+
+    let renderTimer = null;
+    function scheduleFontRender() {
+      if (renderTimer) clearTimeout(renderTimer);
+      renderTimer = setTimeout(renderFontNow, 30);
+    }
+
+    async function loadCustomFontFile(file, variant) {
+      if (!file) return;
+      const lower = file.name.toLowerCase();
+      if (!/\.(ttf|otf|woff2?)$/.test(lower)) {
+        setFontStatus('Unsupported font file. Choose .ttf, .otf, .woff, or .woff2.', 'error');
+        return;
+      }
+      setFontStatus('Loading ' + file.name + '…', 'idle');
+      try {
+        const buf = await file.arrayBuffer();
+        const familyName = 'FolioConv_' + variant + '_' + Date.now();
+        const face = new FontFace(familyName, buf);
+        await face.load();
+        document.fonts.add(face);
+
+        const cleanName = FFC.sanitizeFontBaseName(file.name);
+        if (variant === 'regular') {
+          fstate.customFamily = '"' + familyName + '"';
+          fstate.customLabel = file.name.replace(/\.(ttf|otf|woff2?)$/i, '');
+          fstate.weight = 400;
+          if (fel.nameInput) fel.nameInput.value = cleanName;
+          if (fel.sourceLabel) fel.sourceLabel.textContent = file.name;
+          if (fel.dropTitle) fel.dropTitle.textContent = file.name;
+          if (fel.dropSub) fel.dropSub.textContent = 'Loaded — drop another font to replace';
+        } else if (variant === 'italic') {
+          fstate.customItalicFamily = '"' + familyName + '"';
+          if (fel.italicBtn) fel.italicBtn.textContent = 'Italic: ' + file.name.slice(0, 18);
+        } else if (variant === 'bold') {
+          fstate.customBoldFamily = '"' + familyName + '"';
+          if (fel.boldBtn) fel.boldBtn.textContent = 'Bold: ' + file.name.slice(0, 18);
+        }
+
+        renderFontNow();
+        setFontStatus('Loaded ' + file.name + ' — live 1-bit bitmap updated.', 'success');
+      } catch (err) {
+        setFontStatus(
+          'Could not load font: ' + (err && err.message ? err.message : 'Invalid font file'),
+          'error'
+        );
+      }
+    }
+
+    function setExportMode(mode) {
+      fstate.exportMode = mode;
+      const isSingle = mode === 'single';
+      fel.modeSingleBtn.setAttribute('aria-pressed', String(isSingle));
+      fel.modePackBtn.setAttribute('aria-pressed', String(!isSingle));
+      if (fel.variantsRow) fel.variantsRow.classList.toggle('hidden', isSingle);
+      if (fel.quickFiles) fel.quickFiles.classList.toggle('hidden', !isSingle);
+      if (fel.modeCaption) {
+        fel.modeCaption.textContent = isSingle
+          ? 'Exports one Playdate .fnt file and its 1-bit sprite table at your chosen height.'
+          : 'Exports all 6 Folio sizes (Small–Max × Regular, Italic, Bold = 18 pairs) ready for Folio custom builds.';
+      }
+      if (fel.downloadZipBtn) {
+        fel.downloadZipBtn.textContent = isSingle
+          ? 'Download Playdate Font (.zip)'
+          : 'Download Full Folio Pack (.zip)';
+      }
+    }
+
+    // Bind events
+    fel.chooseBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      fel.fileInput.click();
+    });
+    fel.dropzone.addEventListener('click', function (e) {
+      if (e.target === fel.presetSelect || e.target.closest('select') || e.target.closest('button')) return;
+      fel.fileInput.click();
+    });
+    fel.fileInput.addEventListener('change', function () {
+      if (fel.fileInput.files && fel.fileInput.files[0]) {
+        loadCustomFontFile(fel.fileInput.files[0], 'regular');
+        fel.fileInput.value = '';
+      }
+    });
+    ['dragenter', 'dragover'].forEach(function (evName) {
+      fel.dropzone.addEventListener(evName, function (e) {
+        e.preventDefault();
+        fel.dropzone.dataset.drag = 'true';
+      });
+    });
+    ['dragleave', 'drop'].forEach(function (evName) {
+      fel.dropzone.addEventListener(evName, function (e) {
+        e.preventDefault();
+        fel.dropzone.dataset.drag = 'false';
+      });
+    });
+    fel.dropzone.addEventListener('drop', function (e) {
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) {
+        loadCustomFontFile(e.dataTransfer.files[0], 'regular');
+      }
+    });
+
+    if (fel.presetSelect) {
+      fel.presetSelect.addEventListener('change', function () {
+        const preset = FFC.SAMPLE_FONT_PRESETS.find(function (p) {
+          return p.id === fel.presetSelect.value;
+        });
+        if (!preset) return;
+        fstate.presetId = preset.id;
+        fstate.customFamily = '';
+        fstate.customItalicFamily = '';
+        fstate.customBoldFamily = '';
+        fstate.customLabel = '';
+        fstate.fontFamily = preset.family;
+        fstate.weight = preset.weight;
+        fstate.sizeScale = preset.sizeScale;
+        if (fel.scaleRange) fel.scaleRange.value = String(Math.round(preset.sizeScale * 100));
+        if (fel.scaleValue) fel.scaleValue.textContent = Math.round(preset.sizeScale * 100) + '%';
+        if (fel.nameInput) fel.nameInput.value = FFC.sanitizeFontBaseName(preset.label);
+        if (fel.sourceLabel) fel.sourceLabel.textContent = 'Sample preset';
+        if (fel.dropTitle) fel.dropTitle.textContent = 'Drop a font file here';
+        if (fel.dropSub) fel.dropSub.textContent = '.ttf, .otf, .woff, or .woff2';
+        renderFontNow();
+        setFontStatus('Previewing ' + preset.label + '.', 'idle');
+      });
+    }
+
+    if (fel.italicBtn && fel.italicInput) {
+      fel.italicBtn.addEventListener('click', function () {
+        fel.italicInput.click();
+      });
+      fel.italicInput.addEventListener('change', function () {
+        if (fel.italicInput.files && fel.italicInput.files[0]) {
+          loadCustomFontFile(fel.italicInput.files[0], 'italic');
+          fel.italicInput.value = '';
+        }
+      });
+    }
+    if (fel.boldBtn && fel.boldInput) {
+      fel.boldBtn.addEventListener('click', function () {
+        fel.boldInput.click();
+      });
+      fel.boldInput.addEventListener('change', function () {
+        if (fel.boldInput.files && fel.boldInput.files[0]) {
+          loadCustomFontFile(fel.boldInput.files[0], 'bold');
+          fel.boldInput.value = '';
+        }
+      });
+    }
+
+    fel.modeSingleBtn.addEventListener('click', function () {
+      setExportMode('single');
+    });
+    fel.modePackBtn.addEventListener('click', function () {
+      setExportMode('pack');
+    });
+
+    fel.sizeRange.addEventListener('input', function () {
+      fstate.cellH = Number(fel.sizeRange.value);
+      fel.sizeValue.textContent = fstate.cellH + ' px';
+      scheduleFontRender();
+    });
+    fel.scaleRange.addEventListener('input', function () {
+      const pct = Number(fel.scaleRange.value);
+      fstate.sizeScale = pct / 100;
+      fel.scaleValue.textContent = pct + '%';
+      scheduleFontRender();
+    });
+    fel.thresholdRange.addEventListener('input', function () {
+      fstate.threshold = Number(fel.thresholdRange.value);
+      fel.thresholdValue.textContent = String(fstate.threshold);
+      scheduleFontRender();
+    });
+    fel.trackingRange.addEventListener('input', function () {
+      fstate.tracking = Number(fel.trackingRange.value);
+      fel.trackingValue.textContent = (fstate.tracking > 0 ? '+' : '') + fstate.tracking + ' px';
+      scheduleFontRender();
+    });
+
+    fel.charsetBtns.forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        const next = btn.dataset.charset || 'folio';
+        fstate.charsetMode = next;
+        fel.charsetBtns.forEach(function (b) {
+          b.setAttribute('aria-pressed', String(b.dataset.charset === next));
+        });
+        renderFontNow();
+      });
+    });
+
+    fel.kerningCheck.addEventListener('change', function () {
+      fstate.enableKerning = fel.kerningCheck.checked;
+      renderFontNow();
+    });
+
+    fel.viewBtns.forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        const next = btn.dataset.view || 'lcd';
+        fstate.viewMode = next;
+        fel.viewBtns.forEach(function (b) {
+          b.setAttribute('aria-pressed', String(b.dataset.view === next));
+        });
+        if (fstate.rendered) {
+          FFC.drawBitmapFontPreview(
+            fel.previewCanvas,
+            fstate.rendered,
+            fel.sampleInput ? fel.sampleInput.value : FFC.DEFAULT_PREVIEW_TEXT,
+            { inverted: fstate.inverted, viewMode: fstate.viewMode }
+          );
+          if (fel.previewMeta) {
+            const modeTag =
+              next === 'zoom' ? '2× PIXEL ZOOM' : next === 'sheet' ? 'GLYPH SHEET' : '1:1 PLAYDATE';
+            fel.previewMeta.textContent =
+              modeTag + ' · ' + fstate.rendered.cellW + '×' + fstate.rendered.cellH;
+          }
+        }
+      });
+    });
+
+    fel.invertBtn.addEventListener('click', function () {
+      fstate.inverted = !fstate.inverted;
+      fel.invertBtn.setAttribute('aria-pressed', String(fstate.inverted));
+      if (fstate.rendered) {
+        FFC.drawBitmapFontPreview(
+          fel.previewCanvas,
+          fstate.rendered,
+          fel.sampleInput ? fel.sampleInput.value : FFC.DEFAULT_PREVIEW_TEXT,
+          { inverted: fstate.inverted, viewMode: fstate.viewMode }
+        );
+      }
+    });
+
+    if (fel.sampleInput) {
+      fel.sampleInput.addEventListener('input', function () {
+        if (fstate.rendered) {
+          FFC.drawBitmapFontPreview(fel.previewCanvas, fstate.rendered, fel.sampleInput.value, {
+            inverted: fstate.inverted,
+            viewMode: fstate.viewMode,
+          });
+        }
+      });
+    }
+
+    fel.downloadZipBtn.addEventListener('click', async function () {
+      if (fstate.isExporting) return;
+      fstate.isExporting = true;
+      fel.downloadZipBtn.disabled = true;
+      try {
+        const fontName = fel.nameInput ? fel.nameInput.value : 'CustomFont';
+        setFontStatus(
+          fstate.exportMode === 'pack'
+            ? 'Generating 18 Playdate bitmap fonts (6 sizes × Regular/Italic/Bold)…'
+            : 'Packaging Playdate .fnt + PNG table…',
+          'idle'
+        );
+        const result = await FFC.exportPlaydateFontZip({
+          fontName: fontName,
+          exportMode: fstate.exportMode,
+          rendered: fstate.exportMode === 'single' ? fstate.rendered : null,
+          fontFamily: fstate.customFamily || fstate.fontFamily,
+          regularFamily: fstate.customFamily || fstate.fontFamily,
+          italicFamily: fstate.customItalicFamily || fstate.customFamily || fstate.fontFamily,
+          boldFamily: fstate.customBoldFamily || fstate.customFamily || fstate.fontFamily,
+          regularWeight: fstate.weight,
+          boldWeight: 700,
+          cellH: fstate.cellH,
+          sizeScale: fstate.sizeScale,
+          threshold: fstate.threshold,
+          tracking: fstate.tracking,
+          charsetMode: fstate.charsetMode,
+          enableKerning: fstate.enableKerning,
+          onProgress: function (done, total, stem) {
+            setFontStatus('Rendering ' + done + '/' + total + ': ' + stem + '…', 'idle');
+          },
+        });
+        triggerBlobDownload(result.zipBytes, result.fileName, 'application/zip');
+        setFontStatus(
+          'Downloaded ' + result.fileName + ' (' + formatBytes(result.zipBytes.byteLength) + ').',
+          'success'
+        );
+      } catch (err) {
+        setFontStatus('Export failed: ' + (err && err.message ? err.message : 'Unknown error'), 'error');
+      } finally {
+        fstate.isExporting = false;
+        fel.downloadZipBtn.disabled = false;
+      }
+    });
+
+    fel.downloadFntBtn.addEventListener('click', function () {
+      if (!fstate.rendered) return;
+      const base = FFC.sanitizeFontBaseName(fel.nameInput ? fel.nameInput.value : 'CustomFont');
+      const name = base + '-' + fstate.rendered.cellH + '.fnt';
+      triggerBlobDownload(new TextEncoder().encode(fstate.rendered.fntText), name, 'text/plain;charset=utf-8');
+      setFontStatus('Downloaded ' + name + '.', 'success');
+    });
+
+    fel.downloadPngBtn.addEventListener('click', async function () {
+      if (!fstate.rendered) return;
+      const base = FFC.sanitizeFontBaseName(fel.nameInput ? fel.nameInput.value : 'CustomFont');
+      const pngBytes = await FFC.canvasToPngBytes(fstate.rendered.sheetCanvas);
+      const name =
+        base +
+        '-' +
+        fstate.rendered.cellH +
+        '-table-' +
+        fstate.rendered.cellW +
+        '-' +
+        fstate.rendered.cellH +
+        '.png';
+      triggerBlobDownload(pngBytes, name, 'image/png');
+      setFontStatus('Downloaded ' + name + '.', 'success');
+    });
+
+    fel.useXtcBtn.addEventListener('click', function () {
+      const fam = fstate.customFamily || fstate.fontFamily;
+      const label = fstate.customLabel || (fel.nameInput ? fel.nameInput.value : 'Converted Font');
+      state.xtcStyle.customFontFamily = fam.replace(/^"|"$/g, '');
+      state.xtcStyle.fontPreset = 'custom';
+      state.xtcStyle.threshold = Math.max(110, Math.min(190, fstate.threshold));
+      if (el.xtcThresholdRange) el.xtcThresholdRange.value = String(state.xtcStyle.threshold);
+      if (el.xtcThresholdValue) el.xtcThresholdValue.textContent = String(state.xtcStyle.threshold);
+
+      let customOpt = el.xtcFontSelect.querySelector('option[value="custom"]');
+      if (!customOpt) {
+        customOpt = document.createElement('option');
+        customOpt.value = 'custom';
+        el.xtcFontSelect.insertBefore(customOpt, el.xtcFontSelect.firstChild);
+      }
+      customOpt.textContent = 'Custom: ' + label.slice(0, 28);
+      el.xtcFontSelect.value = 'custom';
+      if (el.xtcCustomFontName) el.xtcCustomFontName.textContent = label + ' (from Font Converter)';
+
+      setFormat('xtc', false);
+      setStatus('Applied "' + label + '" from Font Converter to 1-Bit Pages (.xtc).', 'success');
+      const convSec = document.getElementById('converter');
+      if (convSec && typeof convSec.scrollIntoView === 'function') {
+        convSec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    });
+
+    // Initial live bitmap render
+    if (fel.scaleRange) fel.scaleRange.value = String(Math.round(fstate.sizeScale * 100));
+    if (fel.scaleValue) fel.scaleValue.textContent = Math.round(fstate.sizeScale * 100) + '%';
+    renderFontNow();
+  }
+
   // Initial render with sample book so preview is immediately alive
   loadSampleBook();
+  initFontConverter();
   syncGitHubRelease();
   bindCopyButtons();
 })();

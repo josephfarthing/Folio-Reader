@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   CRANK_MODE_OPTIONS,
   FONT_FAMILIES,
@@ -9,6 +9,8 @@ import {
   type Bookmark,
   type Chapter,
   type FolioSettings,
+  type FontOption,
+  type Footnote,
   type JumpOrigin,
   type LibrarySortMode,
   type MarginPreset,
@@ -24,7 +26,8 @@ export type ActiveModal =
   | 'settings'
   | 'folder-assign'
   | 'new-folder'
-  | 'tutorial';
+  | 'tutorial'
+  | 'footnote';
 
 export interface ScreenModalsProps {
   modal: ActiveModal;
@@ -67,6 +70,12 @@ export interface ScreenModalsProps {
   onReindexEpub?: (bookName: string) => void;
   onCreateFolder: (name: string) => void;
   onDeleteCurrentFolder: () => void;
+  pageFootnotes?: Footnote[];
+  footnoteScrollPx?: number;
+  onFootnoteScrollDelta?: (deltaPx: number) => void;
+  onFootnoteMaxScrollChange?: (maxScrollPx: number) => void;
+  onStepFootnote?: (delta: number) => void;
+  activeFont?: FontOption;
 }
 
 const MARGIN_KEYS: MarginPreset[] = ['compact', 'normal', 'wide'];
@@ -225,9 +234,37 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
   onReindexEpub,
   onCreateFolder,
   onDeleteCurrentFolder,
+  pageFootnotes = [],
+  footnoteScrollPx = 0,
+  onFootnoteScrollDelta,
+  onFootnoteMaxScrollChange,
+  onStepFootnote,
+  activeFont,
 }) => {
   const [folderNameInput, setFolderNameInput] = useState('');
   const [folderError, setFolderError] = useState<string | null>(null);
+  const footnoteBodyRef = useRef<HTMLDivElement | null>(null);
+  const [footnoteMaxScroll, setFootnoteMaxScroll] = useState<number>(0);
+
+  const activeNoteIdx =
+    pageFootnotes.length > 0
+      ? Math.max(0, Math.min(pageFootnotes.length - 1, selectedIndex))
+      : 0;
+  const activeNote = pageFootnotes[activeNoteIdx] ?? null;
+
+  useEffect(() => {
+    if (modal !== 'footnote') {
+      setFootnoteMaxScroll(0);
+      onFootnoteMaxScrollChange?.(0);
+      return;
+    }
+    const el = footnoteBodyRef.current;
+    if (!el) return;
+    const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+    setFootnoteMaxScroll(maxScroll);
+    onFootnoteMaxScrollChange?.(maxScroll);
+    el.scrollTop = Math.max(0, Math.min(maxScroll, footnoteScrollPx));
+  }, [modal, activeNoteIdx, activeNote?.text, activeFont?.fontFamily, activeFont?.fontSizePx, footnoteScrollPx, onFootnoteMaxScrollChange]);
 
   if (modal === 'none') return null;
 
@@ -1088,6 +1125,126 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
             >
               {isLast ? 'Start Reading' : 'Next'}
             </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // 7. Footnote Popover Card (1:1 parity with source/main.lua MODAL_FOOTNOTE)
+  if (modal === 'footnote' && activeNote) {
+    const totalNotes = pageFootnotes.length;
+    const clampedScroll = Math.max(0, Math.min(footnoteMaxScroll, footnoteScrollPx));
+    const hasScroll = footnoteMaxScroll > 2;
+    const trackH = 128;
+    const thumbH = hasScroll
+      ? Math.max(18, Math.round((trackH / (trackH + footnoteMaxScroll)) * trackH))
+      : trackH;
+    const thumbY = hasScroll
+      ? Math.round((clampedScroll / Math.max(1, footnoteMaxScroll)) * (trackH - thumbH))
+      : 0;
+
+    let footerHint = '[A/B] or [▶] Close';
+    if (totalNotes > 1 && hasScroll) {
+      footerHint = '[L/R] Note · [U/D] Scroll · [B] Close';
+    } else if (totalNotes > 1) {
+      footerHint = '[L/R] Switch Note · [A/B] Close';
+    } else if (hasScroll) {
+      footerHint = '[U/D] or Crank Scroll · [A/B] Close';
+    }
+
+    const noteFontSize = activeFont
+      ? Number(Math.max(13, Math.min(17.5, activeFont.fontSizePx * 0.85)).toFixed(2))
+      : 15;
+
+    return (
+      <div
+        className="absolute inset-0 z-20 flex items-center justify-center p-2 bg-[#B7B5AD]/88 [.playdate-lcd-inverted_&]:bg-[#1A1918]/88"
+        style={{ fontFamily: "'PT Sans', system-ui, sans-serif" }}
+        role="dialog"
+        aria-label={`Footnote ${activeNote.mark}`}
+        data-testid="footnote-modal"
+      >
+        <div className={`w-[368px] h-[206px] px-2.5 py-2 flex flex-col justify-between ${modalShellClass}`}>
+          {/* Header */}
+          <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-current">
+            <span className="text-[13.5px] font-bold truncate" data-testid="footnote-modal-title">
+              Footnote {activeNote.mark}
+            </span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {totalNotes > 1 && (
+                <div className="flex items-center gap-1 text-[11px] font-bold font-mono-tabular">
+                  <button
+                    type="button"
+                    onClick={() => onStepFootnote?.(-1)}
+                    aria-label="Previous footnote"
+                    className={`px-1 py-0.5 rounded-[3px] border border-current leading-none cursor-pointer ${hoverInvertBtnClass}`}
+                  >
+                    ◀
+                  </button>
+                  <span data-testid="footnote-counter">
+                    {activeNoteIdx + 1}/{totalNotes}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onStepFootnote?.(1)}
+                    aria-label="Next footnote"
+                    className={`px-1 py-0.5 rounded-[3px] border border-current leading-none cursor-pointer ${hoverInvertBtnClass}`}
+                  >
+                    ▶
+                  </button>
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Close Footnote"
+                className="text-[11px] font-bold px-1.5 py-0.5 border border-current rounded-[3px] leading-none cursor-pointer"
+              >
+                [B]
+              </button>
+            </div>
+          </div>
+
+          {/* Scrollable Footnote Prose Body */}
+          <div className="relative flex-1 min-h-0 my-1.5">
+            <div
+              ref={footnoteBodyRef}
+              onWheel={(e) => {
+                if (footnoteMaxScroll <= 0) return;
+                e.preventDefault();
+                onFootnoteScrollDelta?.(Math.round(e.deltaY * 0.6));
+              }}
+              className={`h-full overflow-hidden ${hasScroll ? 'pr-[10px]' : ''}`}
+              style={{
+                fontFamily: activeFont?.fontFamily ?? "'DejaVu Serif', Georgia, serif",
+                fontSize: `${noteFontSize}px`,
+                fontWeight: activeFont?.fontWeight ?? 400,
+                lineHeight: 1.4,
+              }}
+              data-testid="footnote-modal-body"
+            >
+              <p className="whitespace-pre-wrap break-words">{activeNote.text}</p>
+            </div>
+
+            {hasScroll && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute top-0 right-0 w-[3px]"
+                style={{ height: `${trackH}px` }}
+              >
+                <div className="absolute left-[1px] top-0 bottom-0 w-[1px] bg-current/35" />
+                <div
+                  className="absolute left-0 w-[3px] rounded-full bg-current folio-glide"
+                  style={{ height: `${thumbH}px`, transform: `translateY(${thumbY}px)` }}
+                />
+              </div>
+            )}
+          </div>
+
+          {/* Footer Hint */}
+          <div className="pt-1 border-t border-current text-center text-[11px] font-semibold opacity-85">
+            {footerHint}
           </div>
         </div>
       </div>

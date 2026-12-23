@@ -22,6 +22,7 @@ import {
 import {
   findCurrentChapter,
   findCurrentChapterIndex,
+  findFootnotesInRange,
   formatChapterRemainingTime,
   formatRemainingTime,
   getNavInitialSelectedIndex,
@@ -116,6 +117,14 @@ test('parseBookContent extracts Folio User Guide PDB chapters accurately with UT
     ch7Slice.includes('CREDITS & FONT LICENCES'),
     `Expected chapter 7 slice to start at CREDITS & FONT LICENCES, got: ${ch7Slice}`
   );
+  assert.equal(parsed.notes.length, 1);
+  assert.equal(parsed.notes[0].mark, '*');
+  assert.ok(
+    parsed.notes[0].index >= parsed.chapters[3].index &&
+      parsed.notes[0].index < parsed.chapters[4].index,
+    'Sample footnote should sit inside Chapter 4 (Reading Controls)'
+  );
+  assert.ok(parsed.notes[0].text.includes('Discworld'));
   const sourceGuide = fs.readFileSync(path.resolve(process.cwd(), 'source/books/Folio User Guide.pdb'), 'utf-8');
   assert.equal(sourceGuide, raw, 'source/ and public/ Folio User Guide.pdb must stay in sync');
 });
@@ -640,7 +649,7 @@ test('parseEpubArrayBuffer resolves real EPUB3 nav and EPUB2 toc.ncx chapter tit
   assert.equal(res3.parsed.chapters.length, 2);
   assert.equal(res3.parsed.chapters[0].title, 'I. The Loomings');
   assert.equal(res3.parsed.chapters[1].title, 'II. The Carpet-Bag');
-  assert.ok(res3.rawPdbText.startsWith('{"v":2,"chapters":'));
+  assert.ok(res3.rawPdbText.startsWith('{"v":4,"chapters":'));
   assert.ok(res3.parsed.body.includes('*Chapter One*'));
   assert.ok(res3.parsed.body.includes(`${INLINE_ITALIC_ON}Ishmael${INLINE_ITALIC_OFF}`));
   assert.ok(res3.parsed.body.includes(`${INLINE_BOLD_ON}this night${INLINE_BOLD_OFF}`));
@@ -1488,9 +1497,115 @@ test('c_src/epub_bridge.c uses streaming XHTML extraction, chunked PDB finalizat
   assert.ok(cSrc.includes('is_manifest_readable_or_toc'), 'C OPF manifest must ignore images/CSS/fonts');
   assert.ok(cSrc.includes('find_matching_nav_close'), 'EPUB3 nav parser must track nested <nav> depth');
   assert.ok(cSrc.includes('xs_match_anchor'), 'C streaming XHTML parser must resolve #fragment anchors');
+  assert.match(cSrc, /#define\s+EPUB_PDB_VERSION\s+4/, 'C EPUB bridge must emit v4 PDB headers');
+  assert.ok(cSrc.includes('step_resolve_footnote_file'), 'C EPUB bridge must resolve footnote targets in a streaming pass');
+  assert.ok(cSrc.includes('\\"notes\\":['), 'C EPUB bridge must serialize notes array in PDB header');
+
+  const luaSrc = fs.readFileSync(path.resolve(process.cwd(), 'source/main.lua'), 'utf-8');
+  assert.ok(luaSrc.includes('EPUB_CACHE_VERSION <const> = 4'), 'Lua reader must bump EPUB cache version to 4');
+  assert.ok(luaSrc.includes('MODAL_FOOTNOTE <const> = 6'), 'Lua reader must define MODAL_FOOTNOTE');
+  assert.ok(luaSrc.includes('ui.getPageFootnotes'), 'Lua reader must detect footnotes on current page');
+  assert.ok(luaSrc.includes('ui.drawFootnoteModal'), 'Lua reader must render footnote popover card');
 
   const pdxinfo = fs.readFileSync(path.resolve(process.cwd(), 'source/pdxinfo'), 'utf-8');
-  assert.match(pdxinfo, /version=1\.0\.23/);
-  assert.match(pdxinfo, /buildNumber=23/);
+  assert.match(pdxinfo, /version=1\.0\.24/);
+  assert.match(pdxinfo, /buildNumber=24/);
 });
+
+test('parseEpubArrayBuffer extracts EPUB2 (Discworld-style) and EPUB3 footnotes, skips back-links, and round-trips through parseBookContent', async () => {
+  // 1. EPUB2 with asterisk, superscript number, inline anchor inside <p>, empty anchor before <p>, and back-links
+  const zip2 = new JSZip();
+  zip2.file(
+    'META-INF/container.xml',
+    `<?xml version="1.0"?><container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>`
+  );
+  zip2.file(
+    'OEBPS/content.opf',
+    `<package version="2.0"><manifest>
+      <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+      <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+      <item id="notes" href="endnotes.xhtml" media-type="application/xhtml+xml"/>
+    </manifest><spine toc="ncx"><itemref idref="ch1"/><itemref idref="notes"/></spine></package>`
+  );
+  zip2.file(
+    'OEBPS/toc.ncx',
+    `<ncx><navMap><navPoint id="n1"><navLabel><text>Reaper Man</text></navLabel><content src="ch1.xhtml"/></navPoint></navMap></ncx>`
+  );
+  zip2.file(
+    'OEBPS/ch1.xhtml',
+    `<html><body>
+      <h1>Reaper Man</h1>
+      <p>The Auditor looked down at the hourglass<a id="ref1" href="endnotes.xhtml#fn1">*</a> and frowned.</p>
+      <p>Bill Door sharpened his scythe<sup><a id="ref2" href="endnotes.xhtml#fn2">2</a></sup> in the barn.</p>
+      <p>Meanwhile the Wizards argued<a id="ref3" href="endnotes.xhtml#fn3">[3]</a> over dinner.</p>
+      <p>Death himself paused<a id="ref4" href="endnotes.xhtml#fn4">†</a> at the gate.</p>
+    </body></html>`
+  );
+  zip2.file(
+    'OEBPS/endnotes.xhtml',
+    `<html><body>
+      <h2>Notes</h2>
+      <p id="fn1">* Specifically, the hourglass with the glowing blue sand. <a href="ch1.xhtml#ref1">↑</a></p>
+      <div id="fn2"><p>2. It was a very sharp scythe indeed.</p><a epub:type="backlink" href="ch1.xhtml#ref2">Back</a></div>
+      <p><a id="fn3" href="ch1.xhtml#ref3">[3]</a> Mostly about whether cheese counts as a course.</p>
+      <a id="fn4"></a><p>† Because gates are traditional.</p>
+    </body></html>`
+  );
+
+  const res2 = await parseEpubArrayBuffer(await zip2.generateAsync({ type: 'arraybuffer' }));
+  assert.equal(res2.parsed.notes.length, 4, 'All 4 forward footnote refs should resolve and back-links must be skipped');
+  assert.deepEqual(
+    res2.parsed.notes.map((n) => n.mark),
+    ['*', '2', '[3]', '†']
+  );
+  assert.equal(res2.parsed.notes[0].text, 'Specifically, the hourglass with the glowing blue sand.');
+  assert.equal(res2.parsed.notes[1].text, 'It was a very sharp scythe indeed.');
+  assert.equal(res2.parsed.notes[2].text, 'Mostly about whether cheese counts as a course.');
+  assert.equal(res2.parsed.notes[3].text, 'Because gates are traditional.');
+
+  // Round-trip through parseBookContent & verify page range lookup
+  const roundTripped = parseBookContent(res2.rawPdbText, true);
+  assert.equal(roundTripped.notes.length, 4);
+  assert.equal(roundTripped.notes[0].text, res2.parsed.notes[0].text);
+  const firstTwo = findFootnotesInRange(
+    roundTripped.notes,
+    roundTripped.notes[0].index,
+    roundTripped.notes[1].index + 1
+  );
+  assert.deepEqual(
+    firstTwo.map((n) => n.mark),
+    ['*', '2']
+  );
+
+  // 2. EPUB3 semantic epub:type="noteref" pointing to same-file <aside epub:type="footnote">
+  const zip3 = new JSZip();
+  zip3.file(
+    'META-INF/container.xml',
+    `<?xml version="1.0"?><container><rootfiles><rootfile full-path="OEBPS/package.opf"/></rootfiles></container>`
+  );
+  zip3.file(
+    'OEBPS/package.opf',
+    `<package version="3.0"><manifest>
+      <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+      <item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>
+    </manifest><spine><itemref idref="c1"/></spine></package>`
+  );
+  zip3.file(
+    'OEBPS/nav.xhtml',
+    `<html xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc"><ol><li><a href="c1.xhtml">Chapter 1</a></li></ol></nav></body></html>`
+  );
+  zip3.file(
+    'OEBPS/c1.xhtml',
+    `<html xmlns:epub="http://www.idpf.org/2007/ops"><body>
+      <p>Ankh-Morpork is famous for its river<a epub:type="noteref" href="#note-river">1</a>.</p>
+      <aside epub:type="footnote" id="note-river"><p>1. You can walk across it in a dry summer.</p></aside>
+    </body></html>`
+  );
+
+  const res3 = await parseEpubArrayBuffer(await zip3.generateAsync({ type: 'arraybuffer' }));
+  assert.equal(res3.parsed.notes.length, 1);
+  assert.equal(res3.parsed.notes[0].mark, '1');
+  assert.equal(res3.parsed.notes[0].text, 'You can walk across it in a dry summer.');
+});
+
 

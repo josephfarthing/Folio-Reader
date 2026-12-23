@@ -876,7 +876,232 @@
     return false;
   }
 
-  function stripXhtmlToChapter(xhtml, fallbackTitle) {
+  const MAX_FOOTNOTE_REFS = 1024;
+  const MAX_FOOTNOTE_TEXT_LEN = 1000;
+
+  function isPlausibleFootnoteMark(raw) {
+    const s = String(raw || '').replace(/\s+/g, '').trim();
+    if (!s || s.length > 12) return false;
+    if (/^[*†‡§¶#°¹²³⁰⁴⁵⁶⁷⁸⁹]+$/.test(s)) return true;
+    if (/^[\[(](?:[*†‡§¶]+|\d{1,4}|[a-zA-Z]{1,3}|[ivxlcdmIVXLCDM]{1,5})[\])]$/.test(s)) {
+      return true;
+    }
+    if (/^\d{1,4}[.)]?$/.test(s)) return true;
+    if (/^(?:fn|n|note)\d{1,4}$/i.test(s)) return true;
+    return false;
+  }
+
+  function isBacklinkText(raw) {
+    const s = String(raw || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    if (!s) return false;
+    if (/^[↑↩↵←↖^«<]+$/.test(s)) return true;
+    return s === 'back' || s === 'return' || s === 'return to text' || s === 'back to text';
+  }
+
+  function isBacklinkAttrText(attrText) {
+    const epubType = (extractXmlAttribute(attrText, 'type') || '').toLowerCase();
+    const role = (extractXmlAttribute(attrText, 'role') || '').toLowerCase();
+    const cls = (extractXmlAttribute(attrText, 'class') || '').toLowerCase();
+    if (/\bbacklink\b/.test(epubType)) return true;
+    if (role === 'doc-backlink') return true;
+    return /\b(backlink|fn-back|noteback|footnote-back|return-link)\b/.test(cls);
+  }
+
+  function isNoterefAttrText(attrText) {
+    const epubType = (extractXmlAttribute(attrText, 'type') || '').toLowerCase();
+    const role = (extractXmlAttribute(attrText, 'role') || '').toLowerCase();
+    const cls = (extractXmlAttribute(attrText, 'class') || '').toLowerCase();
+    if (/\bnoteref\b/.test(epubType)) return true;
+    if (role === 'doc-noteref') return true;
+    return /\b(noteref|footnote-ref|fnref|fn-ref|endnoteref|endnote-ref)\b/.test(cls);
+  }
+
+  function isFootnoteDefAttrText(tag, attrText) {
+    const epubType = (extractXmlAttribute(attrText, 'type') || '').toLowerCase();
+    const role = (extractXmlAttribute(attrText, 'role') || '').toLowerCase();
+    const cls = (extractXmlAttribute(attrText, 'class') || '').toLowerCase();
+    if (/\b(footnote|endnote|rearnote|note)\b/.test(epubType)) return true;
+    if (role === 'doc-footnote' || role === 'doc-endnote') return true;
+    return tag === 'aside' && /\b(note|footnote|endnote)\b/.test(cls);
+  }
+
+  function stripLeadingFootnoteMarker(rawText, mark) {
+    let out = String(rawText || '')
+      .replace(/[\u0001-\u0006]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    out = out.replace(/(?:\s*(?:[↑↩↵←↖^]|\[(?:back|return)\]|back to text|return to text))+$/i, '').trim();
+    out = out.replace(/^(?:[↑↩↵←↖^]\s*)+/, '').trim();
+
+    const cleanMark = String(mark || '').replace(/\s+/g, '').trim();
+    const bareMark = cleanMark.replace(/^[\[(]+|[\]).:]+$/g, '');
+    if (cleanMark) {
+      const escapedExact = cleanMark.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const exactRe = new RegExp('^' + escapedExact + '(?:[.):\\]]|\\s)+');
+      if (exactRe.test(out)) {
+        const stripped = out.replace(exactRe, '').trim();
+        if (stripped.length >= 2) out = stripped;
+      } else if (bareMark) {
+        const escapedBare = bareMark.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const wrappedRe = new RegExp(
+          '^(?:\\[' + escapedBare + '\\]|\\(' + escapedBare + '\\)|' + escapedBare + '[.):])\\s*'
+        );
+        if (wrappedRe.test(out)) {
+          const stripped = out.replace(wrappedRe, '').trim();
+          if (stripped.length >= 2) out = stripped;
+        }
+      }
+    }
+    if (out.length > MAX_FOOTNOTE_TEXT_LEN) {
+      out = out.slice(0, MAX_FOOTNOTE_TEXT_LEN - 1).trimEnd() + '…';
+    }
+    return out;
+  }
+
+  function extractFootnoteTargetsFromXhtml(xhtml, wantedFrags) {
+    const results = new Map();
+    if (!wantedFrags || wantedFrags.size === 0) return results;
+
+    let clean = String(xhtml || '').replace(/^\uFEFF/, '');
+    clean = clean.replace(/<!--[\s\S]*?-->/g, ' ');
+    clean = clean.replace(/<(head|style|script|title)(?:\s[^>]*)?>[\s\S]*?<\/\1\s*>/gi, ' ');
+    const bodyMatch = clean.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i);
+    if (bodyMatch) clean = bodyMatch[1];
+
+    if (wantedFrags.has('')) {
+      const plain = stripTagsToPlainText(clean);
+      if (plain) results.set('', plain);
+    }
+
+    const BLOCK_TAGS = new Set(['p', 'aside', 'div', 'li', 'dd', 'blockquote', 'section', 'article', 'tr']);
+    const activeCaptures = [];
+    let enclosingBlockTag = null;
+    let enclosingBlockDepth = 0;
+    let enclosingBlockText = '';
+    let enclosingBlockFrags = [];
+    let pendingNextBlockFrags = [];
+    let inBacklinkAnchor = 0;
+
+    function commitText(frag, raw) {
+      const text = String(raw || '').replace(/\s+/g, ' ').trim();
+      if (text && !results.has(frag)) {
+        results.set(frag, text);
+      }
+    }
+
+    const tokenRe = /<(\/?)([a-zA-Z][a-zA-Z0-9:-]*)\b([^>]*)>|([^<]+)/g;
+    let m;
+    while ((m = tokenRe.exec(clean)) !== null) {
+      if (m[4] !== undefined) {
+        if (inBacklinkAnchor > 0) continue;
+        const decoded = decodeHtmlEntities(m[4]).replace(/\s+/g, ' ');
+        if (!decoded) continue;
+        for (let i = 0; i < activeCaptures.length; i++) {
+          if (activeCaptures[i].text.length < MAX_FOOTNOTE_TEXT_LEN + 128) {
+            activeCaptures[i].text += decoded;
+          }
+        }
+        if (enclosingBlockTag && enclosingBlockText.length < MAX_FOOTNOTE_TEXT_LEN + 128) {
+          enclosingBlockText += decoded;
+        }
+        continue;
+      }
+
+      const isClosing = m[1] === '/';
+      const tag = m[2].toLowerCase();
+      const attrStr = m[3] || '';
+      const isSelfClosing = attrStr.trim().endsWith('/');
+
+      if (tag === 'a') {
+        if (!isClosing && !isSelfClosing && attrStr && isBacklinkAttrText(attrStr)) {
+          inBacklinkAnchor++;
+        } else if (isClosing && inBacklinkAnchor > 0) {
+          inBacklinkAnchor--;
+        }
+      }
+
+      for (let i = activeCaptures.length - 1; i >= 0; i--) {
+        const cap = activeCaptures[i];
+        if (tag === cap.tag && !isSelfClosing) {
+          if (!isClosing) {
+            cap.depth++;
+          } else {
+            cap.depth--;
+            if (cap.depth <= 0) {
+              commitText(cap.frag, cap.text);
+              activeCaptures.splice(i, 1);
+            }
+          }
+        } else if (cap.isContainer && !isClosing && (tag === 'p' || tag === 'br' || tag === 'li')) {
+          if (cap.text.length > 0 && !cap.text.endsWith(' ')) cap.text += ' ';
+        }
+      }
+
+      if (tag === 'p' || tag === 'li' || tag === 'dd') {
+        if (!isClosing && !isSelfClosing) {
+          if (!enclosingBlockTag) {
+            enclosingBlockTag = tag;
+            enclosingBlockDepth = 1;
+            enclosingBlockText = '';
+            enclosingBlockFrags = pendingNextBlockFrags.slice();
+            pendingNextBlockFrags = [];
+          } else if (enclosingBlockTag === tag) {
+            enclosingBlockDepth++;
+          }
+        } else if (isClosing && enclosingBlockTag === tag) {
+          enclosingBlockDepth--;
+          if (enclosingBlockDepth <= 0) {
+            for (let f = 0; f < enclosingBlockFrags.length; f++) {
+              commitText(enclosingBlockFrags[f], enclosingBlockText);
+            }
+            enclosingBlockTag = null;
+            enclosingBlockDepth = 0;
+            enclosingBlockText = '';
+            enclosingBlockFrags = [];
+          }
+        }
+      }
+
+      if (!isClosing && attrStr && /\b(?:id|name)\s*=/i.test(attrStr)) {
+        const rawId = extractXmlAttribute(attrStr, 'id') || extractXmlAttribute(attrStr, 'name');
+        const key = rawId ? rawId.trim().toLowerCase() : '';
+        if (key && wantedFrags.has(key) && !results.has(key)) {
+          if (BLOCK_TAGS.has(tag) && !isSelfClosing) {
+            activeCaptures.push({
+              frag: key,
+              tag: tag,
+              depth: 1,
+              text: '',
+              isContainer:
+                tag === 'aside' ||
+                tag === 'div' ||
+                tag === 'section' ||
+                tag === 'article' ||
+                tag === 'blockquote',
+            });
+          } else if (enclosingBlockTag) {
+            if (enclosingBlockFrags.indexOf(key) === -1) {
+              enclosingBlockFrags.push(key);
+            }
+          } else {
+            if (pendingNextBlockFrags.indexOf(key) === -1) {
+              pendingNextBlockFrags.push(key);
+            }
+          }
+        }
+      }
+    }
+
+    for (let i = 0; i < activeCaptures.length; i++) {
+      commitText(activeCaptures[i].frag, activeCaptures[i].text);
+    }
+    for (let f = 0; f < enclosingBlockFrags.length; f++) {
+      commitText(enclosingBlockFrags[f], enclosingBlockText);
+    }
+    return results;
+  }
+
+  function stripXhtmlToChapter(xhtml, fallbackTitle, currentZipPath) {
     let clean = String(xhtml || '').replace(/^\uFEFF/, '');
     clean = clean.replace(/<!--[\s\S]*?-->/g, ' ');
     // Strip <head>, <style>, <script>, <title> blocks (avoiding self-closing tags and <header>)
@@ -887,12 +1112,21 @@
 
     const paragraphs = [];
     const anchorParagraphs = new Map();
+    const rawFootnotes = [];
+    const curPath = String(currentZipPath || '');
+    const curDir = curPath.includes('/') ? curPath.slice(0, curPath.lastIndexOf('/') + 1) : '';
+    const curPathLower = curPath.toLowerCase();
+
     let detectedTitle = '';
     let curText = '';
     let curKind = 'p';
     let headingDepth = 0;
     let blockquoteDepth = 0;
     let listItemDepth = 0;
+    let navDepth = 0;
+    let supDepth = 0;
+    const noteDefTagStack = [];
+    let activeLink = null;
 
     function ensureKind() {
       if (curText.length > 0) return;
@@ -923,6 +1157,9 @@
     while ((m = tokenRe.exec(clean)) !== null) {
       if (m[4] !== undefined) {
         const decoded = decodeHtmlEntities(m[4]).replace(/\s+/g, ' ');
+        if (activeLink) {
+          activeLink.text += decoded;
+        }
         if (!decoded || (decoded === ' ' && curText.length === 0)) continue;
         ensureKind();
         if (decoded === ' ' && curText.endsWith(' ')) continue;
@@ -934,6 +1171,103 @@
       const tag = m[2].toLowerCase();
       const attrStr = m[3] || '';
       const isSelfClosing = attrStr.trim().endsWith('/');
+
+      if (tag === 'nav' && !isSelfClosing) {
+        navDepth = isClosing ? Math.max(0, navDepth - 1) : navDepth + 1;
+      }
+      if (tag === 'sup' && !isSelfClosing) {
+        supDepth = isClosing ? Math.max(0, supDepth - 1) : supDepth + 1;
+      }
+      if (!isSelfClosing) {
+        if (
+          !isClosing &&
+          (tag === 'aside' || tag === 'div' || tag === 'section' || tag === 'li' || tag === 'p')
+        ) {
+          if (attrStr && /\b(?:epub:type|type|role|class)\s*=/i.test(attrStr)) {
+            if (isFootnoteDefAttrText(tag, attrStr)) {
+              noteDefTagStack.push(tag);
+            }
+          }
+        } else if (
+          isClosing &&
+          noteDefTagStack.length > 0 &&
+          noteDefTagStack[noteDefTagStack.length - 1] === tag
+        ) {
+          noteDefTagStack.pop();
+        }
+      }
+
+      if (tag === 'a') {
+        if (!isClosing && !isSelfClosing) {
+          if (
+            navDepth === 0 &&
+            headingDepth === 0 &&
+            noteDefTagStack.length === 0 &&
+            attrStr &&
+            /\bhref\s*=/i.test(attrStr)
+          ) {
+            const rawHref = (extractXmlAttribute(attrStr, 'href') || '').trim();
+            const isExternal = /^(?:https?:|mailto:|tel:|javascript:)/i.test(rawHref);
+            const isNoteref = isNoterefAttrText(attrStr);
+            const isBacklink = isBacklinkAttrText(attrStr);
+            if (rawHref && !isExternal && !isBacklink) {
+              const hashIdx = rawHref.indexOf('#');
+              let targetPath = '';
+              let targetFrag = '';
+              if (hashIdx === 0) {
+                targetPath = curPathLower;
+                let frag = rawHref.slice(1);
+                try {
+                  frag = decodeURIComponent(frag);
+                } catch (_) {
+                  // keep raw
+                }
+                targetFrag = frag.trim().toLowerCase();
+              } else if (hashIdx > 0) {
+                const parts = splitHrefWithFragment(curDir, rawHref);
+                targetPath = parts.path;
+                targetFrag = parts.fragment;
+              } else if (isNoteref) {
+                targetPath = normalizeZipPath(curDir, rawHref).toLowerCase();
+                targetFrag = '';
+              }
+              if (targetFrag || isNoteref) {
+                const rawSrcId = extractXmlAttribute(attrStr, 'id') || extractXmlAttribute(attrStr, 'name') || '';
+                activeLink = {
+                  targetPath: targetPath || curPathLower,
+                  targetFrag: targetFrag,
+                  srcId: rawSrcId.trim().toLowerCase(),
+                  isNoteref: isNoteref,
+                  inSup: supDepth > 0,
+                  paraIdx: paragraphs.length,
+                  offsetInPara: curText.length,
+                  text: '',
+                };
+              }
+            }
+          }
+        } else if (isClosing && activeLink) {
+          const markText = activeLink.text.replace(/\s+/g, ' ').trim();
+          const eligible =
+            !isBacklinkText(markText) &&
+            (activeLink.isNoteref ||
+              (activeLink.inSup && markText.length > 0 && markText.length <= 14) ||
+              isPlausibleFootnoteMark(markText));
+          if (eligible && rawFootnotes.length < MAX_FOOTNOTE_REFS) {
+            rawFootnotes.push({
+              paraIdx: activeLink.paraIdx,
+              offsetInPara: activeLink.offsetInPara,
+              mark: (markText || '*').slice(0, 16),
+              targetPath: activeLink.targetPath,
+              targetFrag: activeLink.targetFrag,
+              srcPath: curPathLower,
+              srcId: activeLink.srcId,
+              isNoteref: activeLink.isNoteref,
+            });
+          }
+          activeLink = null;
+        }
+      }
 
       if (!isClosing && attrStr && /\b(?:id|name)\s*=/i.test(attrStr)) {
         const rawId = extractXmlAttribute(attrStr, 'id') || extractXmlAttribute(attrStr, 'name');
@@ -981,6 +1315,7 @@
         tag === 'div' ||
         tag === 'section' ||
         tag === 'article' ||
+        tag === 'aside' ||
         tag === 'ul' ||
         tag === 'ol' ||
         tag === 'h4' ||
@@ -1002,6 +1337,7 @@
       detectedTitle,
       paragraphs,
       anchorParagraphs,
+      rawFootnotes,
     };
   }
 
@@ -1172,13 +1508,37 @@
 
     const chapters = [];
     const bodyParts = [];
+    const spineHtmlCache = new Map();
+    const tocTargetKeys = new Set();
+    for (const list of tocByPath.values()) {
+      for (let t = 0; t < list.length; t++) {
+        if (list[t].fragment) {
+          tocTargetKeys.add(list[t].path + '#' + list[t].fragment);
+        }
+      }
+    }
+    const pendingFootnotes = [];
     let currentByteIndex = 1;
+
+    function mapOffsetAcrossSoftHyphens(hyphenatedStr, plainOffset) {
+      if (!opts.softHyphens || plainOffset <= 0) {
+        return Math.min(hyphenatedStr.length, Math.max(0, plainOffset));
+      }
+      let seen = 0;
+      for (let idx = 0; idx < hyphenatedStr.length; idx++) {
+        if (seen >= plainOffset) return idx;
+        if (hyphenatedStr.charCodeAt(idx) !== 0x00ad) seen++;
+      }
+      return hyphenatedStr.length;
+    }
 
     for (let i = 0; i < spineHrefs.length; i++) {
       const zipHref = spineHrefs[i];
       const html = await readZipEntryText(zip, zipHref);
       if (!html) continue;
-      const chap = stripXhtmlToChapter(html, 'Section ' + (chapters.length + 1));
+      spineHtmlCache.set(zipHref.toLowerCase(), html);
+
+      const chap = stripXhtmlToChapter(html, 'Section ' + (chapters.length + 1), zipHref);
       if (chap.paragraphs.length === 0) continue;
 
       const processedParas = opts.softHyphens
@@ -1193,6 +1553,24 @@
       for (let pIdx = 0; pIdx < processedParas.length; pIdx++) {
         paraByteOffsets[pIdx] = localByte;
         localByte += textEncoder.encode(processedParas[pIdx] + '\n\n').byteLength;
+      }
+
+      // Record footnote references with exact UTF-8 byte positions
+      for (let f = 0; f < chap.rawFootnotes.length && pendingFootnotes.length < MAX_FOOTNOTE_REFS; f++) {
+        const rf = chap.rawFootnotes[f];
+        const pIdx = Math.min(processedParas.length - 1, Math.max(0, rf.paraIdx));
+        const mappedOff = mapOffsetAcrossSoftHyphens(processedParas[pIdx], rf.offsetInPara);
+        const byteIdx =
+          paraByteOffsets[pIdx] + textEncoder.encode(processedParas[pIdx].slice(0, mappedOff)).byteLength;
+        pendingFootnotes.push({
+          pos: byteIdx,
+          mark: rf.mark,
+          targetPath: rf.targetPath,
+          targetFrag: rf.targetFrag,
+          srcPath: rf.srcPath,
+          srcId: rf.srcId,
+          isNoteref: rf.isNoteref,
+        });
       }
 
       const fileTocEntries = lookupTocEntries(tocByPath, zipHref);
@@ -1241,10 +1619,63 @@
       throw new Error('EPUB archive contained no readable text paragraphs.');
     }
 
+    // Post-spine footnote resolution pass
+    const seenSrcKeys = new Set();
+    const filteredPending = pendingFootnotes.filter(function (pf) {
+      const key = pf.targetPath + '#' + pf.targetFrag;
+      if (!pf.isNoteref && tocTargetKeys.has(key)) return false;
+      if (pf.targetFrag && seenSrcKeys.has(key)) return false;
+      if (pf.srcId) {
+        seenSrcKeys.add(pf.srcPath + '#' + pf.srcId);
+      }
+      return true;
+    });
+
+    const wantedByFile = new Map();
+    for (let i = 0; i < filteredPending.length; i++) {
+      const pf = filteredPending[i];
+      let set = wantedByFile.get(pf.targetPath);
+      if (!set) {
+        set = new Set();
+        wantedByFile.set(pf.targetPath, set);
+      }
+      set.add(pf.targetFrag);
+    }
+
+    const resolvedTargetsByFile = new Map();
+    for (const entry of wantedByFile.entries()) {
+      const targetPath = entry[0];
+      const fragSet = entry[1];
+      let html = spineHtmlCache.get(targetPath);
+      if (html === undefined) {
+        html = await readZipEntryText(zip, targetPath);
+      }
+      if (html) {
+        resolvedTargetsByFile.set(targetPath, extractFootnoteTargetsFromXhtml(html, fragSet));
+      }
+    }
+
+    const notes = [];
+    for (let i = 0; i < filteredPending.length; i++) {
+      const pf = filteredPending[i];
+      const targetMap = resolvedTargetsByFile.get(pf.targetPath);
+      const rawTargetText = targetMap && targetMap.get(pf.targetFrag);
+      if (!rawTargetText) continue;
+      const cleanNoteText = stripLeadingFootnoteMarker(rawTargetText, pf.mark);
+      if (!cleanNoteText) continue;
+      notes.push({
+        pos: pf.pos,
+        mark: pf.mark,
+        text: cleanNoteText,
+      });
+    }
+    notes.sort(function (a, b) { return a.pos - b.pos; });
+
     return {
       title: bookTitle,
       sourceFormat: 'epub',
       chapters,
+      notes,
       body,
       wordCount: body.trim().split(/\s+/).length,
     };
@@ -1342,7 +1773,24 @@
         index: Math.max(1, Math.floor(ch.index || 1)),
       };
     });
-    const text = JSON.stringify({ chapters: cleanChapters }) + '\n---PDB---\n' + book.body;
+    const cleanNotes = Array.isArray(book.notes)
+      ? book.notes
+          .map(function (n) {
+            const text = String(n.text || '').replace(/[\u0001-\u0006\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+            if (!text) return null;
+            return {
+              pos: Math.max(1, Math.floor(n.pos || 1)),
+              mark: String(n.mark || '*').replace(/[\u0001-\u0006\r\n\t]+/g, ' ').trim().slice(0, 16) || '*',
+              text: text,
+            };
+          })
+          .filter(Boolean)
+      : [];
+    const headerObj =
+      cleanNotes.length > 0
+        ? { v: 4, chapters: cleanChapters, notes: cleanNotes }
+        : { chapters: cleanChapters };
+    const text = JSON.stringify(headerObj) + '\n---PDB---\n' + book.body;
     const bytes = textEncoder.encode(text);
     return {
       text,

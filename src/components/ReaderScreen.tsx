@@ -6,6 +6,7 @@ import {
   getReflowContentHeight,
   type FontOption,
   type FooterMode,
+  type Footnote,
   type LayoutLine,
   type MarginPreset,
   MARGIN_PRESET_MAP,
@@ -43,6 +44,8 @@ export interface ReaderScreenProps {
   skimProgress: number;
   skimChapter: string | null;
   isLoading: boolean;
+  pageFootnotes?: Footnote[];
+  onOpenFootnotes?: () => void;
   onXtcSampleMetrics?: (compressedBytes: number) => void;
 }
 
@@ -69,6 +72,8 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
   skimProgress,
   skimChapter,
   isLoading,
+  pageFootnotes = [],
+  onOpenFootnotes,
   onXtcSampleMetrics,
 }) => {
   const xtcCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -402,9 +407,9 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
       </div>
 
       {/* Dynamic Editorial Footer HUD (18px Standard or 24px Accessible Large HUD) */}
-      {footerMode !== 'hidden' && (
+      {footerMode !== 'hidden' ? (
         <div
-          className="absolute bottom-0 left-0 right-0 flex items-center justify-between overflow-hidden bg-[#B7B5AD] [.playdate-lcd-inverted_&]:bg-[#1A1918]"
+          className="absolute bottom-0 left-0 right-0 flex items-center justify-between gap-2 overflow-hidden bg-[#B7B5AD] [.playdate-lcd-inverted_&]:bg-[#1A1918]"
           style={{
             height: `${footerHeight}px`,
             paddingLeft: `${margin.x}px`,
@@ -417,23 +422,82 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
           <span
             className={`${
               hudLarge ? 'text-[14.5px] font-semibold' : 'text-[11.5px] font-semibold'
-            } truncate pr-2 opacity-90`}
+            } min-w-0 flex-1 truncate opacity-90`}
           >
             {currentChapter ?? ''}
           </span>
-          <span
-            className={`${
-              hudLarge ? 'text-[14.5px] font-semibold' : 'text-[11.5px] font-semibold'
-            } font-mono-tabular whitespace-nowrap shrink-0`}
-          >
-            {footerRight}
-          </span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {pageFootnotes.length > 0 && (
+              <button
+                type="button"
+                onClick={onOpenFootnotes}
+                aria-label={
+                  pageFootnotes.length === 1
+                    ? `Open footnote ${pageFootnotes[0].mark}`
+                    : `Open ${pageFootnotes.length} footnotes on this page`
+                }
+                data-testid="footer-footnote-cue"
+                className={`inline-flex items-center gap-1 rounded-[3px] border border-current px-1.5 leading-none font-bold cursor-pointer hover:bg-[#1A1918] hover:text-[#B7B5AD] [.playdate-lcd-inverted_&]:hover:bg-[#B7B5AD] [.playdate-lcd-inverted_&]:hover:text-[#1A1918] ${
+                  hudLarge ? 'h-[17px] text-[11.5px]' : 'h-[13px] text-[9.5px]'
+                }`}
+              >
+                <span>
+                  {pageFootnotes.length === 1
+                    ? `Note${pageFootnotes[0].mark.length <= 4 ? ` ${pageFootnotes[0].mark}` : ''}`
+                    : `${pageFootnotes.length} Notes`}
+                </span>
+                <svg
+                  width="5"
+                  height="7"
+                  viewBox="0 0 5 7"
+                  aria-hidden="true"
+                  className="shrink-0"
+                >
+                  <polygon points="0,0 5,3.5 0,7" fill="currentColor" />
+                </svg>
+              </button>
+            )}
+            <span
+              className={`${
+                hudLarge ? 'text-[14.5px] font-semibold' : 'text-[11.5px] font-semibold'
+              } font-mono-tabular whitespace-nowrap shrink-0`}
+            >
+              {footerRight}
+            </span>
+          </div>
           {/* 2px Editorial Progress Hairline */}
           <div
             className="absolute bottom-0 left-0 h-[2px] bg-current"
             style={{ width: `${Math.round(Math.min(1, Math.max(0, progress)) * DEVICE_WIDTH)}px` }}
           />
         </div>
+      ) : (
+        pageFootnotes.length > 0 && (
+          <button
+            type="button"
+            onClick={onOpenFootnotes}
+            aria-label={
+              pageFootnotes.length === 1
+                ? `Open footnote ${pageFootnotes[0].mark}`
+                : `Open ${pageFootnotes.length} footnotes on this page`
+            }
+            data-testid="footer-footnote-cue"
+            style={{
+              right: `${margin.x}px`,
+              fontFamily: "'PT Sans', system-ui, sans-serif",
+            }}
+            className="absolute bottom-[3px] inline-flex items-center gap-1 h-[14px] px-1.5 rounded-[3px] border border-current bg-[#B7B5AD] [.playdate-lcd-inverted_&]:bg-[#1A1918] text-[9.5px] leading-none font-bold cursor-pointer hover:bg-[#1A1918] hover:text-[#B7B5AD] [.playdate-lcd-inverted_&]:hover:bg-[#B7B5AD] [.playdate-lcd-inverted_&]:hover:text-[#1A1918]"
+          >
+            <span>
+              {pageFootnotes.length === 1
+                ? `Note${pageFootnotes[0].mark.length <= 4 ? ` ${pageFootnotes[0].mark}` : ''}`
+                : `${pageFootnotes.length} Notes`}
+            </span>
+            <svg width="5" height="7" viewBox="0 0 5 7" aria-hidden="true" className="shrink-0">
+              <polygon points="0,0 5,3.5 0,7" fill="currentColor" />
+            </svg>
+          </button>
+        )
       )}
 
       {/* Fast Skim Overlay Card (Hold Left + Crank) */}

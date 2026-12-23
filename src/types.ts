@@ -75,10 +75,18 @@ export interface Chapter {
   rawByteIndex: number; // 1-based UTF-8 byte offset from PDB/EPUB
 }
 
+export interface Footnote {
+  index: number; // 0-based char offset in parsed body
+  rawByteIndex: number; // 1-based UTF-8 byte offset from PDB/EPUB
+  mark: string; // Display marker ("*", "1", "†", etc.)
+  text: string; // Resolved footnote prose
+}
+
 export interface ParsedBook {
   isPDB: boolean;
   body: string;
   chapters: Chapter[];
+  notes: Footnote[];
   totalChars: number;
 }
 

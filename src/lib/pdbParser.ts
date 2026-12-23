@@ -1,4 +1,4 @@
-import type { Chapter, ParsedBook } from '../types';
+import type { Chapter, Footnote, ParsedBook } from '../types';
 
 const PDB_SEPARATOR = '\n---PDB---\n';
 
@@ -43,7 +43,7 @@ export function mapUtf8ByteOffsetsToCharIndices(
 }
 
 /**
- * Extracts only the `chapters` metadata from a `.pdb` header (mirroring Folio's
+ * Extracts `chapters` and optional `notes` metadata from a `.pdb` header (mirroring Folio's
  * memory-safe Lua parser that avoids loading multi-megabyte glossary blobs into RAM).
  */
 export function parseBookContent(rawText: string, isPDB: boolean): ParsedBook {
@@ -54,6 +54,7 @@ export function parseBookContent(rawText: string, isPDB: boolean): ParsedBook {
       isPDB: false,
       body: normalized,
       chapters: [],
+      notes: [],
       totalChars: normalized.length,
     };
   }
@@ -64,6 +65,7 @@ export function parseBookContent(rawText: string, isPDB: boolean): ParsedBook {
       isPDB: true,
       body: normalized,
       chapters: [],
+      notes: [],
       totalChars: normalized.length,
     };
   }
@@ -72,19 +74,28 @@ export function parseBookContent(rawText: string, isPDB: boolean): ParsedBook {
   const body = normalized.slice(sepIdx + PDB_SEPARATOR.length);
 
   let rawChapters: Array<{ title?: string; index?: number }> = [];
+  let rawNotes: Array<{ pos?: number; mark?: string; text?: string }> = [];
   try {
     const metadata = JSON.parse(headerJson) as {
       chapters?: Array<{ title?: string; index?: number }>;
+      notes?: Array<{ pos?: number; mark?: string; text?: string }>;
     };
     if (Array.isArray(metadata.chapters)) {
       rawChapters = metadata.chapters;
+    }
+    if (Array.isArray(metadata.notes)) {
+      rawNotes = metadata.notes;
     }
   } catch {
     // Graceful fallback if header JSON is malformed
   }
 
-  const byteOffsets = rawChapters.map((c) => Math.max(1, Number(c.index ?? 1)));
-  const offsetMap = mapUtf8ByteOffsetsToCharIndices(body, byteOffsets);
+  const chapterByteOffsets = rawChapters.map((c) => Math.max(1, Number(c.index ?? 1)));
+  const noteByteOffsets = rawNotes.map((n) => Math.max(1, Number(n.pos ?? 1)));
+  const offsetMap = mapUtf8ByteOffsetsToCharIndices(body, [
+    ...chapterByteOffsets,
+    ...noteByteOffsets,
+  ]);
 
   const chapters: Chapter[] = rawChapters.map((c, idx) => {
     const rawByteIndex = Math.max(1, Number(c.index ?? 1));
@@ -96,12 +107,55 @@ export function parseBookContent(rawText: string, isPDB: boolean): ParsedBook {
     };
   });
 
+  const notes: Footnote[] = [];
+  for (const n of rawNotes) {
+    const cleanText = (n.text ?? '').replace(/[\u0001-\u0006]/g, '').replace(/\s+/g, ' ').trim();
+    if (!cleanText) continue;
+    const rawByteIndex = Math.max(1, Number(n.pos ?? 1));
+    const cleanMark = (n.mark ?? '*').replace(/[\u0001-\u0006]/g, '').replace(/\s+/g, ' ').trim() || '*';
+    notes.push({
+      index: offsetMap.get(rawByteIndex) ?? 0,
+      rawByteIndex,
+      mark: cleanMark.slice(0, 16),
+      text: cleanText,
+    });
+  }
+  notes.sort((a, b) => a.index - b.index || a.rawByteIndex - b.rawByteIndex);
+
   return {
     isPDB: true,
     body,
     chapters,
+    notes,
     totalChars: body.length,
   };
+}
+
+/**
+ * Binary-searches sorted footnotes to return all footnotes anchored on the visible page [startChar, endChar].
+ */
+export function findFootnotesInRange(
+  notes: Footnote[],
+  startChar: number,
+  endChar: number
+): Footnote[] {
+  if (!notes || notes.length === 0 || endChar < startChar) return [];
+  let lo = 0;
+  let hi = notes.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (notes[mid].index < startChar) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  const result: Footnote[] = [];
+  for (let i = lo; i < notes.length; i++) {
+    if (notes[i].index > endChar) break;
+    result.push(notes[i]);
+  }
+  return result;
 }
 
 /**

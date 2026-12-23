@@ -88,8 +88,9 @@ local MODAL_FOLDER <const>   = 2
 local MODAL_SETTINGS <const> = 3
 local MODAL_ALERT <const>    = 4
 local MODAL_TUTORIAL <const> = 5
+local MODAL_FOOTNOTE <const> = 6
 local TUTORIAL_STEP_COUNT <const> = 6
-local EPUB_CACHE_VERSION <const> = 3
+local EPUB_CACHE_VERSION <const> = 4
 local LIB_SORT_AZ <const> = 1
 local LIB_SORT_RECENT <const> = 2
 
@@ -274,6 +275,7 @@ local usingCBlitter = false
 local bookLength = 0
 local textStartOffset = 0 -- Byte offset where text (PDB) or frame 1 (XTC1) begins in `bookFile`
 local chapters = {}       -- Ordered `{ title, index }` array (1-based byte offset or page number)
+local footnotes = {}      -- Ordered `{ pos, mark, text }` array (1-based byte offset in reflowable books)
 
 -- 3-Buffer 1-Bit Page Cache (3 * 11.2KB = ~33.6KB RAM).
 -- Turning a page rotates these 3 references in O(1) without allocating new `LCDBitmap`s.
@@ -2223,18 +2225,51 @@ end
 -- 9. MEMORY-SAFE PDB HEADER PARSER & LIBRARY MANAGEMENT
 ----------------------------------------------------------------------
 -- Streams a `.pdb` header in 64 KB chunks (up to 8 MB) to find `\n---PDB---\n`
--- while extracting *only* the `"chapters":[...]` JSON array via a bracket-depth
--- + string-escape scanner. Keeping large optional metadata (e.g. glossaries) out
--- of `json.decode` prevents OOM spikes on Playdate's 16 MB heap.
+-- while extracting only `"chapters":[...]` and optional `"notes":[...]` JSON arrays
+-- via a bracket-depth + string-escape scanner. Keeping large optional metadata (e.g.
+-- glossaries) out of `json.decode` prevents OOM spikes on Playdate's 16 MB heap.
 -- Uses a 16-byte `prevTail` overlap so the separator is found even if split across chunks.
 local function parsePdbChaptersOnly(file)
     local extractedChapters = {}
+    local extractedNotes = {}
     local sepPos = nil
     local chunks = {}
     local prevTail = ""
     local totalRead = 0
     local foundChapters = false
+    local foundNotes = false
     local chaptersJson = nil
+    local notesJson = nil
+
+    local function extractJsonArray(probe, keyPattern)
+        local kStart = find(probe, keyPattern)
+        if not kStart then return nil end
+        local bracketStart = find(probe, '%[', kStart)
+        if not bracketStart then return nil end
+        local depth = 0
+        local inStr = false
+        local esc = false
+        for i = bracketStart, #probe do
+            local ch = sub(probe, i, i)
+            if esc then
+                esc = false
+            elseif ch == '\\' and inStr then
+                esc = true
+            elseif ch == '"' then
+                inStr = not inStr
+            elseif not inStr then
+                if ch == '[' then
+                    depth = depth + 1
+                elseif ch == ']' then
+                    depth = depth - 1
+                    if depth == 0 then
+                        return sub(probe, bracketStart, i)
+                    end
+                end
+            end
+        end
+        return nil
+    end
 
     file:seek(0)
     while totalRead < 8 * 1024 * 1024 do
@@ -2243,48 +2278,44 @@ local function parsePdbChaptersOnly(file)
         local chunkStart = totalRead + 1
         totalRead = totalRead + #c
 
-        if not foundChapters and totalRead <= 256 * 1024 then
-            insert(chunks, c)
-            local probe = table.concat(chunks)
-            local cStart = find(probe, '"chapters"%s*:%s*%[')
-            if cStart then
-                local bracketStart = find(probe, '%[', cStart)
-                if bracketStart then
-                    local depth = 0
-                    local inStr = false
-                    local esc = false
-                    for i = bracketStart, #probe do
-                        local ch = sub(probe, i, i)
-                        if esc then
-                            esc = false
-                        elseif ch == '\\' and inStr then
-                            esc = true
-                        elseif ch == '"' then
-                            inStr = not inStr
-                        elseif not inStr then
-                            if ch == '[' then
-                                depth = depth + 1
-                            elseif ch == ']' then
-                                depth = depth - 1
-                                if depth == 0 then
-                                    chaptersJson = sub(probe, bracketStart, i)
-                                    foundChapters = true
-                                    chunks = {}
-                                    break
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
-
         local scanStr = (#prevTail > 0) and (prevTail .. c) or c
         local s = find(scanStr, "\n%-%-%-PDB%-%-%-\n")
         if s then
             sepPos = (chunkStart - #prevTail) + s - 1
-            break
         end
+
+        if (not foundChapters or not foundNotes) and totalRead <= 512 * 1024 then
+            if sepPos then
+                local keepLen = sepPos - (chunkStart - 1)
+                if keepLen > 0 then
+                    insert(chunks, sub(c, 1, keepLen))
+                end
+            else
+                insert(chunks, c)
+            end
+            local probe = table.concat(chunks)
+            if not foundChapters then
+                local cj = extractJsonArray(probe, '"chapters"%s*:%s*%[')
+                if cj then
+                    chaptersJson = cj
+                    foundChapters = true
+                end
+            end
+            if not foundNotes then
+                local nj = extractJsonArray(probe, '"notes"%s*:%s*%[')
+                if nj then
+                    notesJson = nj
+                    foundNotes = true
+                end
+            end
+            if foundChapters and foundNotes then
+                chunks = {}
+            end
+        elseif chunks and #chunks > 0 then
+            chunks = {}
+        end
+
+        if sepPos then break end
         prevTail = sub(c, -16)
     end
 
@@ -2300,7 +2331,26 @@ local function parsePdbChaptersOnly(file)
         collectgarbage("collect")
     end
 
-    return extractedChapters, sepPos and (sepPos + 10) or 0
+    if notesJson then
+        local ok, parsed = pcall(json.decode, notesJson)
+        if ok and type(parsed) == "table" then
+            for i = 1, #parsed do
+                local n = parsed[i]
+                if type(n) == "table" and type(n.text) == "string" and #n.text > 0 then
+                    insert(extractedNotes, {
+                        pos = max(1, tonumber(n.pos) or 1),
+                        mark = (type(n.mark) == "string" and #n.mark > 0) and n.mark or "*",
+                        text = n.text
+                    })
+                end
+            end
+            table.sort(extractedNotes, function(a, b) return a.pos < b.pos end)
+        end
+        notesJson = nil
+        collectgarbage("collect")
+    end
+
+    return extractedChapters, sepPos and (sepPos + 10) or 0, extractedNotes
 end
 
 local function syncLibrarySelection(animate)
@@ -2761,6 +2811,7 @@ local function openBookStream(book, filePath)
     state.books[book.title].lastReadAt = state.readSeq
     textStartOffset = 0
     chapters = {}
+    footnotes = {}
     lastJumpPos = nil
     isXTC = (lower(sub(filePath, -4)) == ".xtc")
     usingCBlitter = false
@@ -2814,7 +2865,7 @@ local function openBookStream(book, filePath)
     if not bookFile then return end
 
     if lower(sub(filePath, -4)) == ".pdb" then
-        chapters, textStartOffset = parsePdbChaptersOnly(bookFile)
+        chapters, textStartOffset, footnotes = parsePdbChaptersOnly(bookFile)
     end
 
     bookFile:seek(0, pd.file.kSeekFromEnd)
@@ -3471,6 +3522,180 @@ function ui.drawNavModal(now)
     setUiFont()
 end
 
+----------------------------------------------------------------------
+-- 10B. FOOTNOTE POPOVER CARD (`MODAL_FOOTNOTE` ON D-PAD RIGHT)
+----------------------------------------------------------------------
+ui.fnModal = {
+    list = {},
+    idx = 1,
+    scrollY = 0,
+    maxScroll = 0,
+    wrappedLines = nil,
+    wrappedKey = "",
+    lineH = 20
+}
+
+function ui.getPageFootnotes()
+    if isXTC or #footnotes == 0 then return {} end
+    local sByte = currPageMeta.startByte or 1
+    local eByte = currPageMeta.endByte or sByte
+    local lo, hi = 1, #footnotes
+    local firstIdx = #footnotes + 1
+    while lo <= hi do
+        local mid = floor((lo + hi) / 2)
+        if footnotes[mid].pos >= sByte then
+            firstIdx = mid
+            hi = mid - 1
+        else
+            lo = mid + 1
+        end
+    end
+    local found = {}
+    for i = firstIdx, #footnotes do
+        if footnotes[i].pos > eByte then break end
+        insert(found, footnotes[i])
+    end
+    return found
+end
+
+function ui.openFootnoteModal()
+    local pageNotes = ui.getPageFootnotes()
+    if #pageNotes == 0 then return false end
+    ui.fnModal.list = pageNotes
+    ui.fnModal.idx = 1
+    ui.fnModal.scrollY = 0
+    ui.fnModal.maxScroll = 0
+    ui.fnModal.wrappedLines = nil
+    ui.fnModal.wrappedKey = ""
+    openModal(MODAL_FOOTNOTE)
+    return true
+end
+
+function ui.stepFootnoteSelection(delta)
+    local total = #ui.fnModal.list
+    if total <= 1 then
+        closeModal()
+        return
+    end
+    ui.fnModal.idx = ((ui.fnModal.idx - 1 + delta) % total) + 1
+    ui.fnModal.scrollY = 0
+    ui.fnModal.wrappedKey = ""
+end
+
+function ui.scrollFootnoteBy(deltaPx)
+    if ui.fnModal.maxScroll <= 0 then return end
+    ui.fnModal.scrollY = max(0, min(ui.fnModal.maxScroll, ui.fnModal.scrollY + deltaPx))
+end
+
+function ui.wrapFootnoteText(text, font, maxW)
+    local lines = {}
+    local clean = gsub(sanitizeDisplayText(text or ""), "\r\n", "\n")
+    local pos = 1
+    local len = #clean
+    while pos <= len do
+        local nl = find(clean, "\n", pos, true)
+        local para = nl and sub(clean, pos, nl - 1) or sub(clean, pos)
+        pos = nl and (nl + 1) or (len + 1)
+
+        if #para == 0 then
+            if #lines > 0 and lines[#lines] ~= "" then
+                insert(lines, "")
+            end
+        else
+            local cur = ""
+            for word in string.gmatch(para, "%S+") do
+                local cand = (cur == "") and word or (cur .. " " .. word)
+                if font:getTextWidth(cand) <= maxW then
+                    cur = cand
+                else
+                    if cur ~= "" then
+                        insert(lines, cur)
+                    end
+                    cur = word
+                end
+            end
+            if cur ~= "" then
+                insert(lines, cur)
+            end
+        end
+    end
+    if #lines == 0 then insert(lines, "") end
+    return lines
+end
+
+function ui.drawFootnoteModal(now)
+    local fn = ui.fnModal
+    local note = fn.list[fn.idx]
+    if not note then
+        closeModal()
+        return
+    end
+
+    local my = floor(evalTween(anim.modalY, now))
+    ui.drawCard(16, 14 + my, 368, 212)
+
+    -- Header bar: Footnote marker + counter when multiple notes share this page
+    setUiFont()
+    local titleStr = "*Footnote " .. sanitizeDisplayText(note.mark or "*") .. "*"
+    gfx.drawTextInRect(titleStr, 28, 21 + my, 240, UI_FONT_H + 2, nil, "...", kTextAlignment.left)
+    setUiMetaFont()
+    if #fn.list > 1 then
+        gfx.drawTextAligned(fn.idx .. " / " .. #fn.list, 372, 23 + my, kTextAlignment.right)
+    else
+        gfx.drawTextAligned("[B] Close", 372, 23 + my, kTextAlignment.right)
+    end
+    gfx.drawLine(26, 44 + my, 374, 44 + my)
+
+    -- Choose crisp body font: use readerFont when comfortable (<= 34px), else uiRegularFont
+    local bodyFont = (readerFont and lineHeight <= 34) and readerFont or uiRegularFont
+    local bodyLineH = max(bodyFont:getHeight() + 3, 20)
+    local viewX = 28
+    local viewY = 50 + my
+    local viewW = 332
+    local viewH = 140
+    local wrapKey = tostring(fn.idx) .. "|" .. tostring(bodyLineH) .. "|" .. tostring(#(note.text or ""))
+    if fn.wrappedKey ~= wrapKey or not fn.wrappedLines then
+        fn.wrappedLines = ui.wrapFootnoteText(note.text, bodyFont, viewW)
+        fn.wrappedKey = wrapKey
+        fn.lineH = bodyLineH
+    end
+
+    local totalH = #fn.wrappedLines * bodyLineH
+    fn.maxScroll = max(0, totalH - viewH)
+    if fn.scrollY > fn.maxScroll then fn.scrollY = fn.maxScroll end
+
+    gfx.setFont(bodyFont)
+    gfx.setClipRect(viewX - 2, viewY, viewW + 4, viewH)
+    local drawY = viewY - fn.scrollY
+    for i = 1, #fn.wrappedLines do
+        if drawY + bodyLineH >= viewY and drawY <= viewY + viewH then
+            gfx.drawText(fn.wrappedLines[i], viewX, drawY)
+        end
+        drawY = drawY + bodyLineH
+    end
+    gfx.clearClipRect()
+
+    if fn.maxScroll > 0 then
+        ui.drawScrollBar(371, 50 + my, viewH - 2, totalH, viewH, fn.scrollY + 1)
+    end
+
+    -- Context-aware bottom control hint
+    gfx.drawLine(26, 195 + my, 374, 195 + my)
+    setUiMetaFont()
+    local hintStr
+    if #fn.list > 1 and fn.maxScroll > 0 then
+        hintStr = "[U/D] Scroll · [L/R] Switch · [B] Close"
+    elseif #fn.list > 1 then
+        hintStr = "[L/R] Switch Note · [A/B] Close"
+    elseif fn.maxScroll > 0 then
+        hintStr = "[U/D / Crank] Scroll · [B] Close"
+    else
+        hintStr = "[A/B/Right] Close"
+    end
+    gfx.drawTextAligned(hintStr, SCREEN_W / 2, 200 + my, kTextAlignment.center)
+    setUiFont()
+end
+
 function ui.drawLibrary(now)
     gfx.clear(gfx.kColorWhite)
     setUiFont()
@@ -3615,10 +3840,27 @@ end
 
 function ui.drawDynamicFooterHud()
     local hudH = getFooterHeight()
+    local pageNotes = ui.getPageFootnotes()
+    local noteCount = #pageNotes
     if hudH == 0 then
-        -- Hidden footer mode: clear bottom 16px strip cleanly
+        -- Hidden footer mode: clear bottom 16px strip cleanly, with a subtle bottom-right
+        -- footnote chip when the current page contains footnotes.
         gfx.setColor(gfx.kColorWhite)
         gfx.fillRect(0, CONTENT_H, SCREEN_W, SCREEN_H - CONTENT_H)
+        if noteCount > 0 then
+            gfx.setColor(gfx.kColorBlack)
+            setUiMetaFont()
+            local badgeLabel = (noteCount == 1)
+                and ((#pageNotes[1].mark <= 3) and ("Note " .. sanitizeDisplayText(pageNotes[1].mark)) or "Note")
+                or (noteCount .. " Notes")
+            local bw = uiMetaFont:getTextWidth(badgeLabel) + 15
+            local bx = SCREEN_W - config.marginX - bw
+            local by = CONTENT_H + 1
+            gfx.drawRoundRect(bx, by, bw, 14, 3)
+            gfx.drawText(badgeLabel, bx + 4, by + floor((14 - UI_META_H) / 2))
+            gfx.fillTriangle(bx + bw - 8, by + 4, bx + bw - 8, by + 10, bx + bw - 3, by + 7)
+            setUiFont()
+        end
         return
     end
 
@@ -3651,13 +3893,32 @@ function ui.drawDynamicFooterHud()
     local hudTy = hudY + floor((hudH - 2 - activeHudFontH) / 2)
     gfx.drawText(rightStr, SCREEN_W - config.marginX - rw, hudTy)
 
+    -- Footnote cue chip sits neatly to the left of the right-hand reading metric
+    local noteReserve = 0
+    if noteCount > 0 then
+        local badgeLabel = (noteCount == 1)
+            and ((#pageNotes[1].mark <= 3) and ("Note " .. sanitizeDisplayText(pageNotes[1].mark)) or "Note")
+            or (noteCount .. " Notes")
+        local badgeH = state.hudLarge and 18 or 14
+        local badgeW = activeHudFont:getTextWidth(badgeLabel) + 15
+        local bx = SCREEN_W - config.marginX - rw - badgeW - 8
+        local by = hudY + floor((hudH - 2 - badgeH) / 2)
+        if bx > config.marginX + 44 then
+            gfx.drawRoundRect(bx, by, badgeW, badgeH, 3)
+            gfx.drawText(badgeLabel, bx + 4, by + floor((badgeH - activeHudFontH) / 2))
+            local triY = by + floor(badgeH / 2)
+            gfx.fillTriangle(bx + badgeW - 8, triY - 3, bx + badgeW - 8, triY + 3, bx + badgeW - 3, triY)
+            noteReserve = badgeW + 10
+        end
+    end
+
     local chapTitle = getChapterTitleAtByte(currPageMeta.startByte)
     if chapTitle then
         gfx.drawTextInRect(
             sanitizeDisplayText(chapTitle),
             config.marginX,
             hudTy,
-            max(40, SCREEN_W - (config.marginX * 2) - rw - 12),
+            max(40, SCREEN_W - (config.marginX * 2) - rw - noteReserve - 12),
             activeHudFontH + 1,
             nil,
             "...",
@@ -3754,6 +4015,8 @@ function ui.drawReader(now)
 
     if activeModal == MODAL_NAV then
         ui.drawNavModal(now)
+    elseif activeModal == MODAL_FOOTNOTE then
+        ui.drawFootnoteModal(now)
     elseif activeModal == MODAL_SETTINGS then
         ui.drawSettingsModal(now)
     elseif activeModal == MODAL_ALERT then
@@ -3949,7 +4212,7 @@ function pd.AButtonDown()
     if pd.keyboard.isVisible() then return end
     resetCrankAccum()
     wakeDisplay()
-    if activeModal == MODAL_ALERT then
+    if activeModal == MODAL_ALERT or activeModal == MODAL_FOOTNOTE then
         closeModal()
         return
     end
@@ -4084,6 +4347,10 @@ function pd.upButtonDown()
     if pd.keyboard.isVisible() then return end
     resetCrankAccum()
     wakeDisplay()
+    if activeModal == MODAL_FOOTNOTE then
+        ui.scrollFootnoteBy(-(ui.fnModal.lineH * 2))
+        return
+    end
     if activeModal == MODAL_SETTINGS then
         ui.moveSettingsSelection(((settingsSelectedRow - 2) % SETTINGS_ROW_COUNT) + 1)
         return
@@ -4114,6 +4381,10 @@ function pd.downButtonDown()
     if pd.keyboard.isVisible() then return end
     resetCrankAccum()
     wakeDisplay()
+    if activeModal == MODAL_FOOTNOTE then
+        ui.scrollFootnoteBy(ui.fnModal.lineH * 2)
+        return
+    end
     if activeModal == MODAL_SETTINGS then
         ui.moveSettingsSelection((settingsSelectedRow % SETTINGS_ROW_COUNT) + 1)
         return
@@ -4144,6 +4415,10 @@ function pd.leftButtonDown()
     if pd.keyboard.isVisible() then return end
     resetCrankAccum()
     wakeDisplay()
+    if activeModal == MODAL_FOOTNOTE then
+        ui.stepFootnoteSelection(-1)
+        return
+    end
     if activeModal == MODAL_TUTORIAL then
         tutorialStep = max(1, tutorialStep - 1)
         return
@@ -4188,6 +4463,10 @@ function pd.rightButtonDown()
     if pd.keyboard.isVisible() then return end
     resetCrankAccum()
     wakeDisplay()
+    if activeModal == MODAL_FOOTNOTE then
+        ui.stepFootnoteSelection(1)
+        return
+    end
     if activeModal == MODAL_TUTORIAL then
         tutorialStep = min(TUTORIAL_STEP_COUNT, tutorialStep + 1)
         return
@@ -4199,8 +4478,12 @@ function pd.rightButtonDown()
     if scene == SCENE_LIBRARY and activeModal == MODAL_NONE then
         local maxTab = (#state.folders < MAX_CUSTOM_FOLDERS) and (#state.folders + 1) or #state.folders
         ui.switchShelfTab(min(maxTab, currentTabIdx + 1))
-    elseif scene == SCENE_READER and activeModal == MODAL_NAV then
-        ui.focusNavTab((navTab == 1) and 2 or 1)
+    elseif scene == SCENE_READER then
+        if activeModal == MODAL_NAV then
+            ui.focusNavTab((navTab == 1) and 2 or 1)
+        elseif activeModal == MODAL_NONE and not isSkimming then
+            ui.openFootnoteModal()
+        end
     end
 end
 
@@ -4221,6 +4504,13 @@ end
 function pd.cranked(change, _)
     if pd.keyboard.isVisible() or pd.isCrankDocked() then
         resetCrankAccum()
+        return
+    end
+    if activeModal == MODAL_FOOTNOTE then
+        if abs(change) >= CRANK_READ_DEADZONE then
+            wakeDisplay()
+            ui.scrollFootnoteBy(floor(change * 1.1))
+        end
         return
     end
     if activeModal == MODAL_TUTORIAL then

@@ -680,6 +680,67 @@ test('Playdate Font Converter serializes spec-valid .fnt, filters -- kerning, bu
   assert.equal(dv.getUint16(zipStatic.byteLength - 14, true), 2); // 2 entries
 });
 
+test('site converter extracts EPUB2 and EPUB3 footnotes, skips back-links, and emits v4 PDB notes header', async () => {
+  const epubBuf = buildTestZip([
+    {
+      name: 'META-INF/container.xml',
+      content: `<container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>`,
+    },
+    {
+      name: 'OEBPS/content.opf',
+      content: `<package version="2.0"><manifest>
+        <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+        <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+        <item id="end" href="endnotes.xhtml" media-type="application/xhtml+xml"/>
+      </manifest><spine toc="ncx"><itemref idref="ch1"/><itemref idref="end"/></spine></package>`,
+    },
+    {
+      name: 'OEBPS/toc.ncx',
+      content: `<ncx><navMap><navPoint id="n1"><navLabel><text>Chapter One</text></navLabel><content src="ch1.xhtml"/></navPoint></navMap></ncx>`,
+    },
+    {
+      name: 'OEBPS/ch1.xhtml',
+      content: `<html xmlns:epub="http://www.idpf.org/2007/ops"><body>
+        <h1>Chapter One</h1>
+        <p>The Librarian said Ook<a id="r1" href="endnotes.xhtml#fn1">*</a> and adjusted his glasses.</p>
+        <p>Rincewind ran faster<sup><a id="r2" href="endnotes.xhtml#fn2">2</a></sup> than usual.</p>
+        <p>The luggage followed<a epub:type="noteref" href="#fn3">3</a> faithfully.</p>
+        <p>Nanny Ogg winked<a id="r4" href="endnotes.xhtml#fn4">[4]</a> at the room.</p>
+        <aside epub:type="footnote" id="fn3"><p>3. On hundreds of little legs.</p></aside>
+      </body></html>`,
+    },
+    {
+      name: 'OEBPS/endnotes.xhtml',
+      content: `<html><body>
+        <p id="fn1">* Which translates loosely as "mind the banana." <a href="ch1.xhtml#r1">↑</a></p>
+        <div id="fn2"><p>2. Which is saying something.</p><a href="ch1.xhtml#r2">↩</a></div>
+        <p><a id="fn4" href="ch1.xhtml#r4">[4]</a> Everyone immediately looked away.</p>
+      </body></html>`,
+    },
+  ]);
+
+  const parsed = await FC.parseEpubBuffer(epubBuf, 'discworld_sample.epub', { softHyphens: false });
+  assert.equal(parsed.notes.length, 4);
+  assert.deepEqual(
+    parsed.notes.map((n: { mark: string }) => n.mark),
+    ['*', '2', '3', '[4]']
+  );
+  assert.equal(parsed.notes[0].text, 'Which translates loosely as "mind the banana."');
+  assert.equal(parsed.notes[1].text, 'Which is saying something.');
+  assert.equal(parsed.notes[2].text, 'On hundreds of little legs.');
+  assert.equal(parsed.notes[3].text, 'Everyone immediately looked away.');
+
+  const pdbOut = FC.buildPdbOutput(parsed);
+  const pdbText = pdbOut.text;
+  assert.ok(pdbText.startsWith('{"v":4,"chapters":'), 'PDB with footnotes should emit v4 header');
+  const roundTripped = parseBookContent(pdbText, true);
+  assert.equal(roundTripped.notes.length, 4);
+  assert.equal(roundTripped.notes[0].mark, '*');
+  assert.equal(roundTripped.notes[0].text, 'Which translates loosely as "mind the banana."');
+  assert.equal(roundTripped.notes[3].text, 'Everyone immediately looked away.');
+});
+
+
 
 
 

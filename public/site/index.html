@@ -952,10 +952,17 @@
                       <rect class="pd-dpad-arm" x="41" y="177" width="24" height="22" rx="2" />
                       <path class="pd-arrow" d="M48 188 L55 183.5 V192.5 Z" />
                     </g>
-                    <!-- D-Pad Right (Library shelf tabs) -->
-                    <g class="pd-dpad-passive" aria-hidden="true">
+                    <!-- D-Pad Right (Footnotes on current page) -->
+                    <g
+                      class="pd-part"
+                      data-part="dpad-right"
+                      data-activates="footnotes"
+                      tabindex="0"
+                      role="button"
+                      aria-label="D-Pad Right: open footnotes on this page"
+                    >
                       <rect class="pd-dpad-arm" x="87" y="177" width="24" height="22" rx="2" />
-                      <path class="pd-arrow pd-arrow-muted" d="M104 188 L97 183.5 V192.5 Z" />
+                      <path class="pd-arrow" d="M104 188 L97 183.5 V192.5 Z" />
                     </g>
                     <circle class="pd-dpad-center" cx="76" cy="188" r="6" />
                   </g>
@@ -1090,6 +1097,24 @@
                     <button
                       type="button"
                       class="control-row"
+                      data-control="footnotes"
+                      data-targets="dpad-right"
+                      aria-pressed="false"
+                    >
+                      <span class="control-keys">
+                        <span class="key-glyph">D-Pad ▶</span>
+                      </span>
+                      <span class="control-copy">
+                        <strong class="control-action">Footnotes</strong>
+                        <span class="control-detail">Open a popover card for any footnotes on the current page without losing your place.</span>
+                      </span>
+                    </button>
+                  </li>
+
+                  <li>
+                    <button
+                      type="button"
+                      class="control-row"
                       data-control="menu"
                       data-targets="menu"
                       aria-pressed="false"
@@ -1125,7 +1150,7 @@
               </div>
               <div class="format-item">
                 <dt class="tabular">.pdb</dt>
-                <dd>Folio’s custom text format (Playdate Book). Pre-indexed with chapters and soft hyphens so large books open instantly using device fonts.</dd>
+                <dd>Folio’s custom text format (Playdate Book). Pre-indexed with chapters, footnotes, and soft hyphens so large books open instantly using device fonts.</dd>
               </div>
               <div class="format-item">
                 <dt class="tabular">.xtc</dt>
@@ -1239,7 +1264,7 @@
     </footer>
 
     <script src="./releases.js?v=5"></script>
-    <script src="./converter.js?v=10"></script>
+    <script src="./converter.js?v=11"></script>
     <script src="./font-converter.js?v=8"></script>
     <script src="./app.js?v=8"></script>
   </body>

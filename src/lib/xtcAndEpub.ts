@@ -1,13 +1,13 @@
 import JSZip from 'jszip';
 import { deflate } from 'pako';
-import type { Chapter, ParsedBook } from '../types';
+import type { Chapter, Footnote, ParsedBook } from '../types';
 import { parseMetadataOpfXml } from './calibreMetadata';
 
 export const XTC_SCREEN_W = 400;
 export const XTC_PAGE_H = 224;
 export const XTC_ROW_BYTES = 50;
 export const XTC_PAGE_BYTES = XTC_ROW_BYTES * XTC_PAGE_H; // 11,200 bytes
-export const EPUB_PDB_VERSION = 2;
+export const EPUB_PDB_VERSION = 4;
 
 const INLINE_ITALIC_ON = '\u0002';
 const INLINE_ITALIC_OFF = '\u0003';
@@ -358,6 +358,107 @@ function hasDrmEncryptionXml(xml: string): boolean {
   return false;
 }
 
+export interface RawFootnoteRef {
+  paraIdx: number;
+  offsetInPara: number;
+  mark: string;
+  targetPath: string;
+  targetFrag: string;
+  srcPath: string;
+  srcId: string;
+  isNoteref: boolean;
+}
+
+const MAX_FOOTNOTE_REFS = 1024;
+const MAX_FOOTNOTE_TEXT_LEN = 1000;
+
+function isPlausibleFootnoteMark(raw: string): boolean {
+  const s = raw.replace(/\s+/g, '').trim();
+  if (!s || s.length > 12) return false;
+  // Common symbolic markers: *, **, ***, †, ‡, §, ¶, #, º, ª, superscript digits
+  if (/^[*†‡§¶#°¹²³⁰⁴⁵⁶⁷⁸⁹]+$/.test(s)) return true;
+  // Bracketed or parenthesized short markers: [1], (1), [*], [a], [iv], (iv)
+  if (/^[\[(](?:[*†‡§¶]+|\d{1,4}|[a-zA-Z]{1,3}|[ivxlcdmIVXLCDM]{1,5})[\])]$/.test(s)) {
+    return true;
+  }
+  // Plain number or number with trailing dot/paren: 1, 12, 1., 1)
+  if (/^\d{1,4}[.)]?$/.test(s)) return true;
+  // Short explicit note prefix: fn1, n1, note1
+  if (/^(?:fn|n|note)\d{1,4}$/i.test(s)) return true;
+  return false;
+}
+
+function isBacklinkText(raw: string): boolean {
+  const s = raw.replace(/\s+/g, ' ').trim().toLowerCase();
+  if (!s) return false;
+  if (/^[↑↩↵←↖^«<]+$/.test(s)) return true;
+  if (s === 'back' || s === 'return' || s === 'return to text' || s === 'back to text') return true;
+  return false;
+}
+
+function isBacklinkAttrs(attrs: Record<string, string>): boolean {
+  const epubType = (attrs['epub:type'] ?? attrs['type'] ?? '').toLowerCase();
+  const role = (attrs['role'] ?? '').toLowerCase();
+  const cls = (attrs['class'] ?? '').toLowerCase();
+  if (/\bbacklink\b/.test(epubType)) return true;
+  if (role === 'doc-backlink') return true;
+  if (/\b(backlink|fn-back|noteback|footnote-back|return-link)\b/.test(cls)) return true;
+  return false;
+}
+
+function isNoterefAttrs(attrs: Record<string, string>): boolean {
+  const epubType = (attrs['epub:type'] ?? attrs['type'] ?? '').toLowerCase();
+  const role = (attrs['role'] ?? '').toLowerCase();
+  const cls = (attrs['class'] ?? '').toLowerCase();
+  if (/\bnoteref\b/.test(epubType)) return true;
+  if (role === 'doc-noteref') return true;
+  if (/\b(noteref|footnote-ref|fnref|fn-ref|endnoteref|endnote-ref)\b/.test(cls)) return true;
+  return false;
+}
+
+function isFootnoteDefAttrs(tag: string, attrs: Record<string, string>): boolean {
+  const epubType = (attrs['epub:type'] ?? attrs['type'] ?? '').toLowerCase();
+  const role = (attrs['role'] ?? '').toLowerCase();
+  const cls = (attrs['class'] ?? '').toLowerCase();
+  if (/\b(footnote|endnote|rearnote|note)\b/.test(epubType)) return true;
+  if (role === 'doc-footnote' || role === 'doc-endnote') return true;
+  if (tag === 'aside' && /\b(note|footnote|endnote)\b/.test(cls)) return true;
+  return false;
+}
+
+function stripLeadingFootnoteMarker(rawText: string, mark: string): string {
+  let out = rawText
+    .replace(/[\u0001-\u0006]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  // Strip trailing back-link arrows or "[back]" markers
+  out = out.replace(/(?:\s*(?:[↑↩↵←↖^]|\[(?:back|return)\]|back to text|return to text))+$/i, '').trim();
+  // Strip leading back-link arrows
+  out = out.replace(/^(?:[↑↩↵←↖^]\s*)+/, '').trim();
+
+  const cleanMark = mark.replace(/\s+/g, '').trim();
+  const bareMark = cleanMark.replace(/^[\[(]+|[\]).:]+$/g, '');
+  if (cleanMark) {
+    const escapedExact = cleanMark.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const exactRe = new RegExp(`^${escapedExact}(?:[.):\\]]|\\s)+`);
+    if (exactRe.test(out)) {
+      const stripped = out.replace(exactRe, '').trim();
+      if (stripped.length >= 2) out = stripped;
+    } else if (bareMark) {
+      const escapedBare = bareMark.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const wrappedRe = new RegExp(`^(?:\\[${escapedBare}\\]|\\(${escapedBare}\\)|${escapedBare}[.):])\\s*`);
+      if (wrappedRe.test(out)) {
+        const stripped = out.replace(wrappedRe, '').trim();
+        if (stripped.length >= 2) out = stripped;
+      }
+    }
+  }
+  if (out.length > MAX_FOOTNOTE_TEXT_LEN) {
+    out = out.slice(0, MAX_FOOTNOTE_TEXT_LEN - 1).trimEnd() + '…';
+  }
+  return out;
+}
+
 /**
  * Extracts structured paragraphs from an EPUB XHTML chapter while preserving:
  * - `*Heading*` for h1-h3 (also captures first heading text for TOC fallback)
@@ -367,11 +468,16 @@ function hasDrmEncryptionXml(xml: string): boolean {
  * - `\u0002..\u0003` inline italics (`<em>`, `<i>`, `<cite>`)
  * - `\u0004..\u0005` inline bold (`<strong>`, `<b>`)
  * - Exact paragraph index positions for every element `id` / `name` anchor (for `#fragment` TOC entries)
+ * - EPUB2 & EPUB3 footnote references (`rawFootnotes`)
  */
-export function extractRichXhtmlChapter(html: string): {
+export function extractRichXhtmlChapter(
+  html: string,
+  currentZipPath = ''
+): {
   paragraphs: string[];
   firstHeading: string | null;
   anchorParagraphs: Map<string, number>;
+  rawFootnotes: RawFootnoteRef[];
 } {
   // Strip comments and non-prose sections
   let cleaned = html
@@ -385,7 +491,10 @@ export function extractRichXhtmlChapter(html: string): {
 
   const paragraphs: string[] = [];
   const anchorParagraphs = new Map<string, number>();
+  const rawFootnotes: RawFootnoteRef[] = [];
   let firstHeading: string | null = null;
+  const currentDir = getDirPrefix(currentZipPath);
+  const currentPathLower = currentZipPath.toLowerCase();
 
   let curText = '';
   let curKind: 'p' | 'heading' | 'blockquote' | 'li' = 'p';
@@ -396,6 +505,21 @@ export function extractRichXhtmlChapter(html: string): {
   let boldDepth = 0;
   let openItalicInBuf = false;
   let openBoldInBuf = false;
+  let navDepth = 0;
+  let supDepth = 0;
+  const noteDefTagStack: string[] = [];
+
+  let activeLink: {
+    targetPath: string;
+    targetFrag: string;
+    srcId: string;
+    isNoteref: boolean;
+    isBacklink: boolean;
+    inSup: boolean;
+    paraIdx: number;
+    offsetInPara: number;
+    text: string;
+  } | null = null;
 
   const ensureKind = () => {
     if (curText.length > 0) return;
@@ -454,6 +578,9 @@ export function extractRichXhtmlChapter(html: string): {
   while ((m = tokenRe.exec(cleaned)) !== null) {
     if (m[4] !== undefined) {
       const decoded = decodeXmlEntities(m[4]).replace(/\s+/g, ' ');
+      if (activeLink) {
+        activeLink.text += decoded;
+      }
       if (!decoded || (decoded === ' ' && curText.length === 0)) continue;
       ensureKind();
       syncInlineStyles();
@@ -466,10 +593,102 @@ export function extractRichXhtmlChapter(html: string): {
     const tag = m[2].toLowerCase();
     const attrStr = m[3];
     const isSelfClosing = attrStr.trim().endsWith('/');
+    let parsedAttrs: Record<string, string> | null = null;
+    const getAttrs = () => {
+      if (parsedAttrs === null) parsedAttrs = attrStr ? parseTagAttributes(attrStr) : {};
+      return parsedAttrs;
+    };
+
+    // Track <nav> and footnote definition containers so we never treat TOC or back-links as noterefs
+    if (tag === 'nav' && !isSelfClosing) {
+      navDepth = isClosing ? Math.max(0, navDepth - 1) : navDepth + 1;
+    }
+    if (tag === 'sup' && !isSelfClosing) {
+      supDepth = isClosing ? Math.max(0, supDepth - 1) : supDepth + 1;
+    }
+    if (!isSelfClosing) {
+      if (!isClosing && (tag === 'aside' || tag === 'div' || tag === 'section' || tag === 'li' || tag === 'p')) {
+        if (attrStr && /\b(?:epub:type|type|role|class)\s*=/i.test(attrStr)) {
+          if (isFootnoteDefAttrs(tag, getAttrs())) {
+            noteDefTagStack.push(tag);
+          }
+        }
+      } else if (isClosing && noteDefTagStack.length > 0 && noteDefTagStack[noteDefTagStack.length - 1] === tag) {
+        noteDefTagStack.pop();
+      }
+    }
+
+    // Track <a> tags for EPUB2 & EPUB3 footnote references
+    if (tag === 'a') {
+      if (!isClosing && !isSelfClosing) {
+        if (
+          navDepth === 0 &&
+          headingDepth === 0 &&
+          noteDefTagStack.length === 0 &&
+          attrStr &&
+          /\bhref\s*=/i.test(attrStr)
+        ) {
+          const attrs = getAttrs();
+          const rawHref = (attrs.href ?? '').trim();
+          const isExternal = /^(?:https?:|mailto:|tel:|javascript:)/i.test(rawHref);
+          const isNoteref = isNoterefAttrs(attrs);
+          const isBacklink = isBacklinkAttrs(attrs);
+          if (rawHref && !isExternal && !isBacklink) {
+            const hashIdx = rawHref.indexOf('#');
+            let targetPath = '';
+            let targetFrag = '';
+            if (hashIdx === 0) {
+              targetPath = currentPathLower;
+              targetFrag = safeDecodeUriComponent(rawHref.slice(1)).trim().toLowerCase();
+            } else if (hashIdx > 0) {
+              const parts = splitHrefFragment(currentDir, rawHref);
+              targetPath = parts.path;
+              targetFrag = parts.fragment;
+            } else if (isNoteref) {
+              targetPath = normalizeZipPath(currentDir, rawHref).toLowerCase();
+              targetFrag = '';
+            }
+            if (targetFrag || isNoteref) {
+              activeLink = {
+                targetPath: targetPath || currentPathLower,
+                targetFrag,
+                srcId: (attrs.id || attrs.name || '').trim().toLowerCase(),
+                isNoteref,
+                isBacklink: false,
+                inSup: supDepth > 0,
+                paraIdx: paragraphs.length,
+                offsetInPara: curText.replace(/[\u0001-\u0006]/g, '').length,
+                text: '',
+              };
+            }
+          }
+        }
+      } else if (isClosing && activeLink) {
+        const markText = activeLink.text.replace(/\s+/g, ' ').trim();
+        const eligible =
+          !isBacklinkText(markText) &&
+          (activeLink.isNoteref ||
+            (activeLink.inSup && markText.length > 0 && markText.length <= 14) ||
+            isPlausibleFootnoteMark(markText));
+        if (eligible && rawFootnotes.length < MAX_FOOTNOTE_REFS) {
+          rawFootnotes.push({
+            paraIdx: activeLink.paraIdx,
+            offsetInPara: activeLink.offsetInPara,
+            mark: (markText || '*').slice(0, 16),
+            targetPath: activeLink.targetPath,
+            targetFrag: activeLink.targetFrag,
+            srcPath: currentPathLower,
+            srcId: activeLink.srcId,
+            isNoteref: activeLink.isNoteref,
+          });
+        }
+        activeLink = null;
+      }
+    }
 
     // Record id/name anchor positions so multi-chapter XHTML files resolve `#fragment` TOC links accurately
     if (!isClosing && attrStr && /\b(?:id|name)\s*=/i.test(attrStr)) {
-      const attrs = parseTagAttributes(attrStr);
+      const attrs = getAttrs();
       const anchorKey = (attrs.id || attrs.name || '').trim().toLowerCase();
       if (anchorKey && !anchorParagraphs.has(anchorKey)) {
         const isBlockTag =
@@ -547,19 +766,194 @@ export function extractRichXhtmlChapter(html: string): {
       tag === 'div' ||
       tag === 'section' ||
       tag === 'article' ||
+      tag === 'aside' ||
       tag === 'ul' ||
       tag === 'ol' ||
       tag === 'h4' ||
       tag === 'h5' ||
       tag === 'h6' ||
-      tag === 'tr'
+      tag === 'tr' ||
+      tag === 'dd' ||
+      tag === 'dt'
     ) {
       flushParagraph();
     }
   }
 
   flushParagraph();
-  return { paragraphs, firstHeading, anchorParagraphs };
+  return { paragraphs, firstHeading, anchorParagraphs, rawFootnotes };
+}
+
+/**
+ * Extracts resolved footnote text blocks from an EPUB XHTML target file for a set of
+ * target `#fragment` IDs (supporting `<p id>`, `<aside id>`, `<div id>`, `<li id>`,
+ * inline `<a id>` inside a `<p>`, and empty `<a id></a>` immediately before `<p>`).
+ */
+export function extractFootnoteTargetsFromXhtml(
+  html: string,
+  wantedFrags: Set<string>
+): Map<string, string> {
+  const results = new Map<string, string>();
+  if (wantedFrags.size === 0) return results;
+
+  let cleaned = html
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<head\b[^>]*>[\s\S]*?<\/head>/gi, '')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '');
+
+  const bodyMatch = cleaned.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i);
+  if (bodyMatch) cleaned = bodyMatch[1];
+
+  const BLOCK_TAGS = new Set(['p', 'aside', 'div', 'li', 'dd', 'blockquote', 'section', 'article', 'tr']);
+  const SKIP_BACKLINK_TEXT = true;
+
+  // Track active open block captures (may nest e.g. <aside id="fn1"><p>...</p></aside>)
+  interface CaptureFrame {
+    frag: string;
+    tag: string;
+    depth: number;
+    text: string;
+    isContainer: boolean;
+  }
+
+  const activeCaptures: CaptureFrame[] = [];
+  let enclosingBlockTag: string | null = null;
+  let enclosingBlockDepth = 0;
+  let enclosingBlockText = '';
+  let enclosingBlockFrags: string[] = [];
+  let pendingNextBlockFrags: string[] = [];
+  let inBacklinkAnchor = 0;
+
+  const commitText = (frag: string, raw: string) => {
+    const clean = raw.replace(/\s+/g, ' ').trim();
+    if (clean && !results.has(frag)) {
+      results.set(frag, clean);
+    }
+  };
+
+  // Handle empty-fragment whole-file note target if explicitly requested
+  if (wantedFrags.has('')) {
+    const plain = stripTagsToPlainText(cleaned);
+    if (plain) results.set('', plain);
+  }
+
+  const tokenRe = /<(\/?)([a-zA-Z][a-zA-Z0-9:-]*)\b([^>]*)>|([^<]+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(cleaned)) !== null) {
+    if (m[4] !== undefined) {
+      if (inBacklinkAnchor > 0) continue;
+      const decoded = decodeXmlEntities(m[4]).replace(/\s+/g, ' ');
+      if (!decoded) continue;
+      for (const cap of activeCaptures) {
+        if (cap.text.length < MAX_FOOTNOTE_TEXT_LEN + 128) {
+          cap.text += decoded;
+        }
+      }
+      if (enclosingBlockTag) {
+        if (enclosingBlockText.length < MAX_FOOTNOTE_TEXT_LEN + 128) {
+          enclosingBlockText += decoded;
+        }
+      }
+      continue;
+    }
+
+    const isClosing = m[1] === '/';
+    const tag = m[2].toLowerCase();
+    const attrStr = m[3];
+    const isSelfClosing = attrStr.trim().endsWith('/');
+
+    if (tag === 'a' && SKIP_BACKLINK_TEXT) {
+      if (!isClosing && !isSelfClosing) {
+        const attrs = attrStr ? parseTagAttributes(attrStr) : {};
+        if (isBacklinkAttrs(attrs)) {
+          inBacklinkAnchor++;
+        }
+      } else if (isClosing && inBacklinkAnchor > 0) {
+        inBacklinkAnchor--;
+      }
+    }
+
+    // Track depth of active container captures
+    for (let i = activeCaptures.length - 1; i >= 0; i--) {
+      const cap = activeCaptures[i];
+      if (tag === cap.tag && !isSelfClosing) {
+        if (!isClosing) {
+          cap.depth++;
+        } else {
+          cap.depth--;
+          if (cap.depth <= 0) {
+            commitText(cap.frag, cap.text);
+            activeCaptures.splice(i, 1);
+          }
+        }
+      } else if (cap.isContainer && !isClosing && (tag === 'p' || tag === 'br' || tag === 'li')) {
+        if (cap.text.length > 0 && !cap.text.endsWith(' ')) cap.text += ' ';
+      }
+    }
+
+    // Track enclosing prose block (<p>, <li>, <dd>) for inline `<a id="fn1">` or preceding empty `<a id="fn1"></a>`
+    if (tag === 'p' || tag === 'li' || tag === 'dd') {
+      if (!isClosing && !isSelfClosing) {
+        if (!enclosingBlockTag) {
+          enclosingBlockTag = tag;
+          enclosingBlockDepth = 1;
+          enclosingBlockText = '';
+          enclosingBlockFrags = pendingNextBlockFrags.slice();
+          pendingNextBlockFrags = [];
+        } else if (enclosingBlockTag === tag) {
+          enclosingBlockDepth++;
+        }
+      } else if (isClosing && enclosingBlockTag === tag) {
+        enclosingBlockDepth--;
+        if (enclosingBlockDepth <= 0) {
+          for (const frag of enclosingBlockFrags) {
+            commitText(frag, enclosingBlockText);
+          }
+          enclosingBlockTag = null;
+          enclosingBlockDepth = 0;
+          enclosingBlockText = '';
+          enclosingBlockFrags = [];
+        }
+      }
+    }
+
+    // Check if this opening tag carries a wanted id / name
+    if (!isClosing && attrStr && /\b(?:id|name)\s*=/i.test(attrStr)) {
+      const attrs = parseTagAttributes(attrStr);
+      const key = (attrs.id || attrs.name || '').trim().toLowerCase();
+      if (key && wantedFrags.has(key) && !results.has(key)) {
+        if (BLOCK_TAGS.has(tag) && !isSelfClosing) {
+          activeCaptures.push({
+            frag: key,
+            tag,
+            depth: 1,
+            text: '',
+            isContainer: tag === 'aside' || tag === 'div' || tag === 'section' || tag === 'article' || tag === 'blockquote',
+          });
+        } else if (enclosingBlockTag) {
+          // Inline <a id="fn1"> or <span id="fn1"> inside an open <p>/<li>/<dd>
+          if (!enclosingBlockFrags.includes(key)) {
+            enclosingBlockFrags.push(key);
+          }
+        } else {
+          // Standalone <a id="fn1"></a> right before the footnote paragraph
+          if (!pendingNextBlockFrags.includes(key)) {
+            pendingNextBlockFrags.push(key);
+          }
+        }
+      }
+    }
+  }
+
+  for (const cap of activeCaptures) {
+    commitText(cap.frag, cap.text);
+  }
+  for (const frag of enclosingBlockFrags) {
+    commitText(frag, enclosingBlockText);
+  }
+
+  return results;
 }
 
 /**
@@ -678,6 +1072,34 @@ export async function parseEpubArrayBuffer(buffer: ArrayBuffer): Promise<{
   const encoder = new TextEncoder();
   const chapters: Chapter[] = [];
   const metaChapters: Array<{ title: string; index: number }> = [];
+  const spineHtmlCache = new Map<string, string>();
+  const zipEntryByLower = new Map<string, JSZip.JSZipObject>();
+  for (const [pathKey, obj] of Object.entries(zip.files)) {
+    zipEntryByLower.set(pathKey.toLowerCase(), obj);
+  }
+
+  // Track TOC targets so TOC jumps are never mistaken for footnotes
+  const tocTargetKeys = new Set<string>();
+  for (const list of tocByPath.values()) {
+    for (const item of list) {
+      if (item.fragment) {
+        tocTargetKeys.add(`${item.path}#${item.fragment}`);
+      }
+    }
+  }
+
+  interface PendingFootnote {
+    charIndex: number;
+    byteIndex: number;
+    mark: string;
+    targetPath: string;
+    targetFrag: string;
+    srcPath: string;
+    srcId: string;
+    isNoteref: boolean;
+  }
+
+  const pendingFootnotes: PendingFootnote[] = [];
   let fullText = '';
   let currentByteIndex = 1;
 
@@ -689,7 +1111,13 @@ export async function parseEpubArrayBuffer(buffer: ArrayBuffer): Promise<{
     if (!entry) continue;
 
     const html = await entry.async('string');
-    const { paragraphs, firstHeading, anchorParagraphs } = extractRichXhtmlChapter(html);
+    const entryLower = entry.name.toLowerCase();
+    spineHtmlCache.set(entryLower, html);
+
+    const { paragraphs, firstHeading, anchorParagraphs, rawFootnotes } = extractRichXhtmlChapter(
+      html,
+      entry.name
+    );
     if (paragraphs.length === 0) continue;
 
     // Precompute char & UTF-8 byte offsets for every paragraph inside this spine file
@@ -703,6 +1131,26 @@ export async function parseEpubArrayBuffer(buffer: ArrayBuffer): Promise<{
       const chunk = `${paragraphs[pIdx]}\n\n`;
       localChar += chunk.length;
       localByte += encoder.encode(chunk).length;
+    }
+
+    // Resolve each footnote reference's exact char & UTF-8 byte offset within its paragraph
+    for (const rf of rawFootnotes) {
+      if (pendingFootnotes.length >= MAX_FOOTNOTE_REFS) break;
+      const pIdx = Math.min(paragraphs.length - 1, Math.max(0, rf.paraIdx));
+      const paraStr = paragraphs[pIdx];
+      const clampedOff = Math.min(paraStr.length, Math.max(0, rf.offsetInPara));
+      const charIdx = paraCharOffsets[pIdx] + clampedOff;
+      const byteIdx = paraByteOffsets[pIdx] + encoder.encode(paraStr.slice(0, clampedOff)).length;
+      pendingFootnotes.push({
+        charIndex: charIdx,
+        byteIndex: byteIdx,
+        mark: rf.mark,
+        targetPath: rf.targetPath,
+        targetFrag: rf.targetFrag,
+        srcPath: rf.srcPath,
+        srcId: rf.srcId,
+        isNoteref: rf.isNoteref,
+      });
     }
 
     const fileTocEntries = lookupTocEntries(tocByPath, entry.name);
@@ -745,13 +1193,83 @@ export async function parseEpubArrayBuffer(buffer: ArrayBuffer): Promise<{
     throw new Error('No readable text found inside EPUB spine');
   }
 
-  const rawPdbText = `${JSON.stringify({ v: EPUB_PDB_VERSION, chapters: metaChapters })}\n---PDB---\n${fullText}`;
+  // Post-spine footnote resolution pass: resolve unique target XHTML files & filter back-links/TOC jumps
+  const wantedByFile = new Map<string, Set<string>>();
+  const seenSrcKeys = new Set<string>();
+  const filteredPending = pendingFootnotes.filter((pf) => {
+    const key = `${pf.targetPath}#${pf.targetFrag}`;
+    if (!pf.isNoteref && tocTargetKeys.has(key)) return false;
+    // Exclude back-links pointing back to an earlier recorded footnote reference source id
+    if (pf.targetFrag && seenSrcKeys.has(key)) return false;
+    if (pf.srcId) {
+      seenSrcKeys.add(`${pf.srcPath}#${pf.srcId}`);
+    }
+    return true;
+  });
+
+  for (const pf of filteredPending) {
+    let set = wantedByFile.get(pf.targetPath);
+    if (!set) {
+      set = new Set<string>();
+      wantedByFile.set(pf.targetPath, set);
+    }
+    set.add(pf.targetFrag);
+  }
+
+  const resolvedTargetsByFile = new Map<string, Map<string, string>>();
+  for (const [targetPath, fragSet] of wantedByFile.entries()) {
+    let html = spineHtmlCache.get(targetPath);
+    if (html === undefined) {
+      const targetEntry = zip.file(targetPath) || zipEntryByLower.get(targetPath);
+      if (targetEntry) {
+        html = await targetEntry.async('string');
+      }
+    }
+    if (html) {
+      resolvedTargetsByFile.set(targetPath, extractFootnoteTargetsFromXhtml(html, fragSet));
+    }
+  }
+
+  const notes: Footnote[] = [];
+  const metaNotes: Array<{ pos: number; mark: string; text: string }> = [];
+  for (const pf of filteredPending) {
+    const targetMap = resolvedTargetsByFile.get(pf.targetPath);
+    const rawTargetText = targetMap?.get(pf.targetFrag);
+    if (!rawTargetText) continue;
+    const cleanNoteText = stripLeadingFootnoteMarker(rawTargetText, pf.mark);
+    if (!cleanNoteText) continue;
+    notes.push({
+      index: pf.charIndex,
+      rawByteIndex: pf.byteIndex,
+      mark: pf.mark,
+      text: cleanNoteText,
+    });
+    metaNotes.push({
+      pos: pf.byteIndex,
+      mark: pf.mark,
+      text: cleanNoteText,
+    });
+  }
+  notes.sort((a, b) => a.index - b.index || a.rawByteIndex - b.rawByteIndex);
+  metaNotes.sort((a, b) => a.pos - b.pos);
+
+  const headerObj: {
+    v: number;
+    chapters: Array<{ title: string; index: number }>;
+    notes?: Array<{ pos: number; mark: string; text: string }>;
+  } = { v: EPUB_PDB_VERSION, chapters: metaChapters };
+  if (metaNotes.length > 0) {
+    headerObj.notes = metaNotes;
+  }
+
+  const rawPdbText = `${JSON.stringify(headerObj)}\n---PDB---\n${fullText}`;
 
   return {
     parsed: {
       isPDB: true,
       body: fullText,
       chapters,
+      notes,
       totalChars: fullText.length,
     },
     rawPdbText,

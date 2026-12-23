@@ -23,6 +23,7 @@ import {
 import {
   findCurrentChapter,
   findCurrentChapterIndex,
+  findFootnotesInRange,
   formatChapterRemainingTime,
   formatRemainingTime,
   getNavInitialSelectedIndex,
@@ -55,6 +56,7 @@ import { stepTutorial, TUTORIAL_STEPS } from './lib/tutorialSteps';
 import {
   compress1BitPage,
   encodeXtc2Container,
+  EPUB_PDB_VERSION,
   packRgbaTo1Bit,
   parseEpubArrayBuffer,
   XTC_PAGE_H,
@@ -92,6 +94,8 @@ export function App() {
   const [scrollYOffset, setScrollYOffset] = useState<number>(0);
   const [crankAngle, setCrankAngle] = useState<number>(0);
   const [lastJumpOrigin, setLastJumpOrigin] = useState<JumpOrigin | null>(null);
+  const [footnoteScrollPx, setFootnoteScrollPx] = useState<number>(0);
+  const footnoteMaxScrollRef = useRef<number>(0);
 
   // Fast Skim state (Hold Left + Crank)
   const [isSkimming, setIsSkimming] = useState(false);
@@ -387,6 +391,38 @@ export function App() {
     () => isRangeBookmarked(activeBookmarks, pageStartChar, pageEndChar),
     [activeBookmarks, pageStartChar, pageEndChar]
   );
+
+  const pageFootnotes = useMemo(
+    () => (parsedBook ? findFootnotesInRange(parsedBook.notes, pageStartChar, pageEndChar) : []),
+    [parsedBook, pageStartChar, pageEndChar]
+  );
+
+  const handleOpenFootnotes = useCallback(() => {
+    if (pageFootnotes.length === 0) return;
+    setModalSelectedIdx(0);
+    setFootnoteScrollPx(0);
+    setActiveModal('footnote');
+  }, [pageFootnotes.length]);
+
+  const handleStepFootnote = useCallback(
+    (delta: number) => {
+      if (pageFootnotes.length <= 1) {
+        setActiveModal('none');
+        return;
+      }
+      setModalSelectedIdx((idx) => wrapListIndex(idx, delta, pageFootnotes.length));
+      setFootnoteScrollPx(0);
+    },
+    [pageFootnotes.length]
+  );
+
+  const handleFootnoteScrollDelta = useCallback((deltaPx: number) => {
+    setFootnoteScrollPx((y) => Math.max(0, Math.min(footnoteMaxScrollRef.current, Math.round(y + deltaPx))));
+  }, []);
+
+  const handleFootnoteMaxScrollChange = useCallback((maxScrollPx: number) => {
+    footnoteMaxScrollRef.current = Math.max(0, maxScrollPx);
+  }, []);
 
   // Persist reading position cleanly (with monotonic readSeq for Recent sorting)
   const saveProgressForBook = useCallback(
@@ -764,6 +800,10 @@ export function App() {
         }
         return;
       }
+      if (activeModal === 'footnote') {
+        handleFootnoteScrollDelta(deltaDeg * 0.75);
+        return;
+      }
       if (activeModal !== 'none') return;
 
       if (scene === 'LIBRARY') {
@@ -840,12 +880,17 @@ export function App() {
       effectiveLineHeight,
       goToNextPage,
       goToPrevPage,
+      handleFootnoteScrollDelta,
     ]
   );
 
   // Playdate hardware button handlers
   const handleUp = useCallback(() => {
     crankAccumRef.current = 0;
+    if (activeModal === 'footnote') {
+      handleFootnoteScrollDelta(-26);
+      return;
+    }
     if (activeModal === 'settings') {
       setModalSelectedIdx((i) => (i + SETTINGS_ROW_COUNT - 1) % SETTINGS_ROW_COUNT);
       return;
@@ -867,10 +912,14 @@ export function App() {
     } else {
       goToPrevPage();
     }
-  }, [activeModal, navTab, bookOptionsCount, activeBookmarks.length, lastJumpOrigin, parsedBook?.chapters.length, scene, visibleBooks.length, goToPrevPage]);
+  }, [activeModal, handleFootnoteScrollDelta, navTab, bookOptionsCount, activeBookmarks.length, lastJumpOrigin, parsedBook?.chapters.length, scene, visibleBooks.length, goToPrevPage]);
 
   const handleDown = useCallback(() => {
     crankAccumRef.current = 0;
+    if (activeModal === 'footnote') {
+      handleFootnoteScrollDelta(26);
+      return;
+    }
     if (activeModal === 'settings') {
       setModalSelectedIdx((i) => (i + 1) % SETTINGS_ROW_COUNT);
       return;
@@ -892,9 +941,13 @@ export function App() {
     } else {
       goToNextPage();
     }
-  }, [activeModal, navTab, bookOptionsCount, activeBookmarks.length, lastJumpOrigin, parsedBook?.chapters.length, scene, visibleBooks.length, goToNextPage]);
+  }, [activeModal, handleFootnoteScrollDelta, navTab, bookOptionsCount, activeBookmarks.length, lastJumpOrigin, parsedBook?.chapters.length, scene, visibleBooks.length, goToNextPage]);
 
   const handleLeftDown = useCallback(() => {
+    if (activeModal === 'footnote') {
+      handleStepFootnote(-1);
+      return;
+    }
     if (activeModal === 'tutorial') {
       setModalSelectedIdx((idx) => stepTutorial(idx, -1, TUTORIAL_STEPS.length).nextStep);
       return;
@@ -915,7 +968,7 @@ export function App() {
       skimmedDuringHoldRef.current = false;
       setSkimProgress(progress);
     }
-  }, [activeModal, adjustSettingRow, modalSelectedIdx, navTab, focusNavTab, scene, progress]);
+  }, [activeModal, handleStepFootnote, adjustSettingRow, modalSelectedIdx, navTab, focusNavTab, scene, progress]);
 
   const handleLeftUp = useCallback(() => {
     if (scene === 'READER' && leftHeldRef.current) {
@@ -932,6 +985,10 @@ export function App() {
   }, [scene, parsedBook, skimProgress, activeModal, jumpToCharIndex, focusNavTab]);
 
   const handleRightDown = useCallback(() => {
+    if (activeModal === 'footnote') {
+      handleStepFootnote(1);
+      return;
+    }
     if (activeModal === 'tutorial') {
       setModalSelectedIdx((idx) =>
         Math.min(TUTORIAL_STEPS.length - 1, idx + 1)
@@ -950,12 +1007,18 @@ export function App() {
     if (scene === 'LIBRARY') {
       const maxTab = getMaxTabIndex(resolvedShelves.folders);
       setCurrentTabIdx((t) => Math.min(maxTab, t + 1));
+    } else if (scene === 'READER' && !isSkimming && pageFootnotes.length > 0) {
+      handleOpenFootnotes();
     }
-  }, [activeModal, adjustSettingRow, modalSelectedIdx, navTab, focusNavTab, scene, resolvedShelves.folders]);
+  }, [activeModal, handleStepFootnote, adjustSettingRow, modalSelectedIdx, navTab, focusNavTab, scene, resolvedShelves.folders, isSkimming, pageFootnotes.length, handleOpenFootnotes]);
 
   const handleRightUp = useCallback(() => {}, []);
 
   const handleADown = useCallback(() => {
+    if (activeModal === 'footnote') {
+      setActiveModal('none');
+      return;
+    }
     if (activeModal === 'tutorial') {
       const res = stepTutorial(modalSelectedIdx, 1, TUTORIAL_STEPS.length);
       if (res.completed) {
@@ -1032,6 +1095,7 @@ export function App() {
     modalSelectedIdx,
     assignTargetBook,
     persisted.folders,
+    resolvedShelves.folders,
     handleAssignFolder,
     handleToggleBookFinished,
     handleResetBookProgress,
@@ -1212,9 +1276,11 @@ export function App() {
           setScene('READER');
           setActiveModal('none');
           saveProgressForBook(baseName, 0, parsed.totalChars, true, true);
+          const noteSummary =
+            parsed.notes.length > 0 ? `, ${parsed.notes.length} footnotes` : '';
           setImportStatus({
             kind: 'ok',
-            message: `Indexed "${baseName}" (${parsed.chapters.length} chapters) — ready to read or export.`,
+            message: `Indexed "${baseName}" (${parsed.chapters.length} chapters${noteSummary}) — ready to read or export.`,
           });
           return;
         }
@@ -1418,7 +1484,7 @@ export function App() {
     }
   }, [parsedBook, activeBook, isExportingXtc, linesPerScreen, layoutConfig, marginCfg, activeFont, effectiveLineHeight, persisted.xtcThreshold]);
 
-  // Export clean Playdate-ready .pdb (chapters only, zero glossary bloat)
+  // Export clean Playdate-ready .pdb (chapters + footnotes, zero glossary bloat)
   const handleExportPdb = useCallback(() => {
     if (!parsedBook || !activeBook) return;
     const encoder = new TextEncoder();
@@ -1426,7 +1492,20 @@ export function App() {
       title: ch.title,
       index: encoder.encode(parsedBook.body.slice(0, ch.index)).length + 1,
     }));
-    const rawPdb = `${JSON.stringify({ v: 2, chapters: metaChapters })}\n---PDB---\n${parsedBook.body}`;
+    const metaNotes = parsedBook.notes.map((n) => ({
+      pos: encoder.encode(parsedBook.body.slice(0, n.index)).length + 1,
+      mark: n.mark,
+      text: n.text,
+    }));
+    const headerObj: {
+      v: number;
+      chapters: Array<{ title: string; index: number }>;
+      notes?: Array<{ pos: number; mark: string; text: string }>;
+    } = { v: EPUB_PDB_VERSION, chapters: metaChapters };
+    if (metaNotes.length > 0) {
+      headerObj.notes = metaNotes;
+    }
+    const rawPdb = `${JSON.stringify(headerObj)}\n---PDB---\n${parsedBook.body}`;
     const blob = new Blob([rawPdb], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -1625,6 +1704,8 @@ export function App() {
                   skimProgress={skimProgress}
                   skimChapter={skimChapter}
                   isLoading={isLoadingBook}
+                  pageFootnotes={pageFootnotes}
+                  onOpenFootnotes={handleOpenFootnotes}
                   onXtcSampleMetrics={setLastXtcCompressedBytes}
                 />
               )}
@@ -1680,6 +1761,12 @@ export function App() {
                 onResetBookProgress={handleResetBookProgress}
                 onCreateFolder={handleCreateFolder}
                 onDeleteCurrentFolder={handleDeleteCurrentFolder}
+                pageFootnotes={pageFootnotes}
+                footnoteScrollPx={footnoteScrollPx}
+                onFootnoteScrollDelta={handleFootnoteScrollDelta}
+                onFootnoteMaxScrollChange={handleFootnoteMaxScrollChange}
+                onStepFootnote={handleStepFootnote}
+                activeFont={activeFont}
               />
             </PlaydateConsole>
 

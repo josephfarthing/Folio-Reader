@@ -1,4 +1,4 @@
-{"chapters":[{"title":"Welcome to Folio","index":1},{"title":"Adding Books & Formats","index":355},{"title":"Library & Custom Shelves","index":786},{"title":"Reading Controls","index":1139},{"title":"Typography & Large HUD","index":1563},{"title":"Battery & Sleep Card","index":2154},{"title":"Credits & Font Licences","index":2530}]}
+{"v":4,"chapters":[{"title":"Welcome to Folio","index":1},{"title":"Adding Books & Formats","index":355},{"title":"Library & Custom Shelves","index":786},{"title":"Reading Controls","index":1139},{"title":"Typography & Large HUD","index":1517},{"title":"Battery & Sleep Card","index":2108},{"title":"Credits & Font Licences","index":2484}],"notes":[{"pos":1287,"mark":"*","text":"Just like this! Use Up, Down, or the Crank to scroll long notes, Left or Right to step between multiple notes on a page, and A or B to drop right back to your line — handy for footnote-heavy novels like Discworld."}]}
 ---PDB---
 *WELCOME TO FOLIO*
 
@@ -20,7 +20,7 @@ Press Left or Right to switch be­tween Reading, All Books, and up to five cus­
 
 *READING CONTROLS*
 
-Press A or Down to turn for­ward one page, and B or Up to turn back. Ro­tate the Crank for smooth, gap­less scroll­ing be­tween pre-ren­dered page buf­fers, or switch to Page Flip in Ty­pog­ra­phy.
+Press A or Down to turn for­ward, B or Up to turn back, or ro­tate the Crank to scroll. Tap Right when a page has a foot­note* to read it in a pop­over card.
 
 Hold B for half a sec­ond to drop or re­move a book­mark rib­bon. Tap Left to open Book­marks and Chap­ters, or hold Left while turn­ing the Crank to Fast Skim through the en­tire book.
 

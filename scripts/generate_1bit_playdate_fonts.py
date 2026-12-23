@@ -4,13 +4,8 @@ Folio Native 1-Bit Monochrome Bytecode-Hinted Playdate Font Generator
 =====================================================================
 Uses FreeType 2's native TrueType monochrome bytecode hinter
 (`FT_LOAD_RENDER | FT_LOAD_TARGET_MONO | FT_LOAD_MONOCHROME`) to generate
-Playdate `.fnt` and `-table-W-H.png` sprite sheets for three classic
-hand-hinted 1-bit book typefaces across all 6 Folio reading sizes x 3 styles
-(54 font pairs total):
-
-  - Folio-DejaVuSerif      (Bitstream Vera lineage)
-  - Folio-LiberationSerif  (Steve Matteson / Ascender book serif)
-  - Folio-DejaVuSans       (Bitstream Vera humanist book sans)
+Playdate `.fnt` and `-table-W-H.png` sprite sheets for all 10 hand-hinted
+1-bit book typefaces (180 reading fonts) plus the 4 UI/HUD fonts (184 total).
 
 Zero external Python dependencies (uses ctypes -> libfreetype.so.6 + zlib/struct).
 """
@@ -165,6 +160,8 @@ SIZES = [
     ("Max",    50, 46),
 ]
 
+SCRIPT_FONTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
+
 FAMILIES = [
     {
         "prefix": "Folio-DejaVuSerif",
@@ -194,13 +191,55 @@ FAMILIES = [
         "italic":  ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", True, 0),
         "bold":    ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", False, 0),
     },
+    {
+        "prefix": "Folio-PTSerif",
+        "size_scale": 0.76,
+        "regular": (os.path.join(SCRIPT_FONTS_DIR, "PTSerif-Regular.ttf"), False, 0),
+        "italic":  (os.path.join(SCRIPT_FONTS_DIR, "PTSerif-Italic.ttf"), False, 0),
+        "bold":    (os.path.join(SCRIPT_FONTS_DIR, "PTSerif-Bold.ttf"), False, 0),
+    },
+    {
+        "prefix": "Folio-PTSerifBold",
+        "size_scale": 0.73,
+        "regular": (os.path.join(SCRIPT_FONTS_DIR, "PTSerif-Bold.ttf"), False, 0),
+        "italic":  (os.path.join(SCRIPT_FONTS_DIR, "PTSerif-BoldItalic.ttf"), False, 0),
+        "bold":    (os.path.join(SCRIPT_FONTS_DIR, "PTSerif-Bold.ttf"), False, 1),
+    },
+    {
+        "prefix": "Folio-PTSans",
+        "size_scale": 0.73,
+        "regular": (os.path.join(SCRIPT_FONTS_DIR, "PTSans-Regular.ttf"), False, 0),
+        "italic":  (os.path.join(SCRIPT_FONTS_DIR, "PTSans-Italic.ttf"), False, 0),
+        "bold":    (os.path.join(SCRIPT_FONTS_DIR, "PTSans-Bold.ttf"), False, 0),
+    },
+    {
+        "prefix": "Folio-LiberationSerifBold",
+        "size_scale": 0.76,
+        "regular": ("/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf", False, 0),
+        "italic":  ("/usr/share/fonts/truetype/liberation/LiberationSerif-BoldItalic.ttf", False, 0),
+        "bold":    ("/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf", False, 1),
+    },
+    {
+        "prefix": "Folio-LiberationSans",
+        "size_scale": 0.70,
+        "regular": ("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", False, 0),
+        "italic":  ("/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf", False, 0),
+        "bold":    ("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf", False, 0),
+    },
+    {
+        "prefix": "Folio-Ubuntu",
+        "size_scale": 0.70,
+        "regular": (os.path.join(SCRIPT_FONTS_DIR, "Ubuntu-Regular.ttf"), False, 0),
+        "italic":  (os.path.join(SCRIPT_FONTS_DIR, "Ubuntu-Italic.ttf"), False, 0),
+        "bold":    (os.path.join(SCRIPT_FONTS_DIR, "Ubuntu-Bold.ttf"), False, 0),
+    },
 ]
 
 UI_FONTS = [
-    ("Folio-UI-Regular", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",      14, 22, 20),
-    ("Folio-UI-Bold",    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 14, 22, 20),
-    ("Folio-UI-Meta",    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",      12, 18, 17),
-    ("Folio-HUD-Large",  "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 15, 22, 21),
+    ("Folio-UI-Regular", os.path.join(SCRIPT_FONTS_DIR, "PTSans-Regular.ttf"), 15, 22, 20),
+    ("Folio-UI-Bold",    os.path.join(SCRIPT_FONTS_DIR, "PTSans-Bold.ttf"),    15, 22, 20),
+    ("Folio-UI-Meta",    os.path.join(SCRIPT_FONTS_DIR, "PTSans-Regular.ttf"), 13, 18, 17),
+    ("Folio-HUD-Large",  os.path.join(SCRIPT_FONTS_DIR, "PTSans-Bold.ttf"),    16, 22, 21),
 ]
 
 # Kerning pair domain (identical to generate_playdate_fonts.mjs)

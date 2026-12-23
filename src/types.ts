@@ -14,15 +14,18 @@ export interface JumpOrigin {
 }
 
 export type FontFamilyId =
-  | 'literata-bold'
-  | 'literata'
-  | 'bitter'
-  | 'merriweather'
-  | 'atkinson'
   | 'dejavu-serif'
+  | 'dejavu-serif-bold'
+  | 'pt-serif'
+  | 'pt-serif-bold'
   | 'liberation-serif'
+  | 'liberation-serif-bold'
   | 'dejavu-sans'
-  | 'dejavu-serif-bold';
+  | 'pt-sans'
+  | 'liberation-sans'
+  | 'ubuntu'
+  | 'bitter'
+  | 'merriweather';
 export type FontSizeId = 'small' | 'medium' | 'large' | 'xlarge' | 'jumbo' | 'max';
 
 export interface FontFamilyOption {
@@ -205,22 +208,94 @@ export const CRANK_MODE_OPTIONS: Array<{ id: CrankMode; label: string }> = [
 
 export const FONT_FAMILIES: FontFamilyOption[] = [
   {
-    id: 'literata-bold',
-    name: 'Literata Bold',
-    styleNote: 'Bolder editorial serif',
-    fontFamily: "'Literata', Georgia, serif",
-    fontWeight: 600,
-    boldWeight: 800,
-    sizeScale: 0.74,
+    id: 'dejavu-serif',
+    name: 'DejaVu Serif',
+    styleNote: '1-bit hinted serif',
+    fontFamily: "'DejaVu Serif', Georgia, serif",
+    fontWeight: 400,
+    boldWeight: 700,
+    sizeScale: 0.70,
   },
   {
-    id: 'literata',
-    name: 'Literata',
-    styleNote: 'Classic literary serif',
-    fontFamily: "'Literata', Georgia, serif",
-    fontWeight: 500,
+    id: 'dejavu-serif-bold',
+    name: 'DejaVu Serif Bold',
+    styleNote: 'Thicker 1-bit serif',
+    fontFamily: "'DejaVu Serif', Georgia, serif",
+    fontWeight: 700,
+    boldWeight: 800,
+    sizeScale: 0.68,
+  },
+  {
+    id: 'pt-serif',
+    name: 'PT Serif',
+    styleNote: '1-bit literary serif',
+    fontFamily: "'PT Serif', Georgia, serif",
+    fontWeight: 400,
     boldWeight: 700,
-    sizeScale: 0.74,
+    sizeScale: 0.76,
+  },
+  {
+    id: 'pt-serif-bold',
+    name: 'PT Serif Bold',
+    styleNote: 'Thicker 1-bit literary',
+    fontFamily: "'PT Serif', Georgia, serif",
+    fontWeight: 700,
+    boldWeight: 800,
+    sizeScale: 0.73,
+  },
+  {
+    id: 'liberation-serif',
+    name: 'Liberation Serif',
+    styleNote: '1-bit classic serif',
+    fontFamily: "'Liberation Serif', 'Times New Roman', Georgia, serif",
+    fontWeight: 400,
+    boldWeight: 700,
+    sizeScale: 0.79,
+  },
+  {
+    id: 'liberation-serif-bold',
+    name: 'Liberation Serif Bold',
+    styleNote: 'Thicker 1-bit classic',
+    fontFamily: "'Liberation Serif', 'Times New Roman', Georgia, serif",
+    fontWeight: 700,
+    boldWeight: 800,
+    sizeScale: 0.76,
+  },
+  {
+    id: 'dejavu-sans',
+    name: 'DejaVu Sans',
+    styleNote: '1-bit hinted sans',
+    fontFamily: "'DejaVu Sans', system-ui, sans-serif",
+    fontWeight: 400,
+    boldWeight: 700,
+    sizeScale: 0.69,
+  },
+  {
+    id: 'pt-sans',
+    name: 'PT Sans',
+    styleNote: '1-bit humanist sans',
+    fontFamily: "'PT Sans', system-ui, sans-serif",
+    fontWeight: 400,
+    boldWeight: 700,
+    sizeScale: 0.73,
+  },
+  {
+    id: 'liberation-sans',
+    name: 'Liberation Sans',
+    styleNote: '1-bit crisp sans',
+    fontFamily: "'Liberation Sans', Arial, system-ui, sans-serif",
+    fontWeight: 400,
+    boldWeight: 700,
+    sizeScale: 0.70,
+  },
+  {
+    id: 'ubuntu',
+    name: 'Ubuntu',
+    styleNote: '1-bit warm sans',
+    fontFamily: "'Ubuntu', system-ui, sans-serif",
+    fontWeight: 400,
+    boldWeight: 700,
+    sizeScale: 0.70,
   },
   {
     id: 'bitter',
@@ -239,51 +314,6 @@ export const FONT_FAMILIES: FontFamilyOption[] = [
     fontWeight: 600,
     boldWeight: 700,
     sizeScale: 0.67,
-  },
-  {
-    id: 'atkinson',
-    name: 'Atkinson',
-    styleNote: 'Hyperlegible sans',
-    fontFamily: "'Atkinson Hyperlegible Next', system-ui, sans-serif",
-    fontWeight: 500,
-    boldWeight: 700,
-    sizeScale: 0.74,
-  },
-  {
-    id: 'dejavu-serif',
-    name: 'DejaVu Serif',
-    styleNote: '1-bit hinted serif',
-    fontFamily: "'DejaVu Serif', Georgia, serif",
-    fontWeight: 400,
-    boldWeight: 700,
-    sizeScale: 0.70,
-  },
-  {
-    id: 'liberation-serif',
-    name: 'Liberation Serif',
-    styleNote: '1-bit classic serif',
-    fontFamily: "'Liberation Serif', 'Times New Roman', Georgia, serif",
-    fontWeight: 400,
-    boldWeight: 700,
-    sizeScale: 0.79,
-  },
-  {
-    id: 'dejavu-sans',
-    name: 'DejaVu Sans',
-    styleNote: '1-bit hinted sans',
-    fontFamily: "'DejaVu Sans', system-ui, sans-serif",
-    fontWeight: 400,
-    boldWeight: 700,
-    sizeScale: 0.69,
-  },
-  {
-    id: 'dejavu-serif-bold',
-    name: 'DejaVu Serif Bold',
-    styleNote: 'Thicker 1-bit serif',
-    fontFamily: "'DejaVu Serif', Georgia, serif",
-    fontWeight: 700,
-    boldWeight: 800,
-    sizeScale: 0.68,
   },
 ];
 

@@ -60,7 +60,7 @@ export const SAMPLE_FONT_PRESETS: SampleFontPreset[] = [
   { id: 'dejavu-serif',     label: 'DejaVu Serif',     family: '"DejaVu Serif", Georgia, serif', sizeScale: 0.70, weight: 400 },
   { id: 'liberation-serif', label: 'Liberation Serif', family: '"Liberation Serif", "Times New Roman", Georgia, serif', sizeScale: 0.78, weight: 400 },
   { id: 'dejavu-sans',      label: 'DejaVu Sans',      family: '"DejaVu Sans", system-ui, sans-serif', sizeScale: 0.69, weight: 400 },
-  { id: 'literata',         label: 'Literata',         family: '"Literata", Georgia, serif', sizeScale: 0.72, weight: 500 },
+  { id: 'pt-serif',         label: 'PT Serif',         family: '"PT Serif", Georgia, serif', sizeScale: 0.76, weight: 400 },
   { id: 'bitter',           label: 'Bitter',           family: '"Bitter", Georgia, serif', sizeScale: 0.70, weight: 600 },
 ];
 

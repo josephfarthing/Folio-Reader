@@ -125,7 +125,7 @@ export const WorkbenchPanel: React.FC<WorkbenchPanelProps> = ({
               Reading &amp; Display
             </h2>
             <p className="text-xs text-[#666159] mt-0.5 leading-relaxed">
-              Synced 1:1 with Folio’s 400×240 Playdate renderer, 9 reading typefaces (24–46 px), and dynamic footer HUD.
+              Synced 1:1 with Folio’s 400×240 Playdate renderer, 12 reading typefaces (24–46 px), and dynamic footer HUD.
             </p>
           </div>
 

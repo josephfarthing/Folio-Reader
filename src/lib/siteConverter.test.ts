@@ -613,7 +613,13 @@ test('Playdate Font Converter serializes spec-valid .fnt, filters -- kerning, bu
   // New 1-bit hinted presets are registered in Book Converter too, and DejaVu Serif is the Latin default
   assert.ok(FC.FONT_PRESETS['dejavu-serif']);
   assert.ok(FC.FONT_PRESETS['dejavu-serif-bold']);
+  assert.ok(FC.FONT_PRESETS['pt-serif']);
+  assert.ok(FC.FONT_PRESETS['pt-serif-bold']);
+  assert.ok(FC.FONT_PRESETS['pt-sans']);
   assert.ok(FC.FONT_PRESETS['liberation-serif']);
+  assert.ok(FC.FONT_PRESETS['liberation-serif-bold']);
+  assert.ok(FC.FONT_PRESETS['liberation-sans']);
+  assert.ok(FC.FONT_PRESETS['ubuntu']);
   assert.ok(FC.FONT_PRESETS['dejavu-sans']);
   assert.equal(FC.detectDocumentScript('Call me Ishmael.').recommendedFont, 'dejavu-serif');
 

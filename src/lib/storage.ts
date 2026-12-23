@@ -40,11 +40,14 @@ export function loadPersistedState(): PersistedState {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return DEFAULT_PERSISTED_STATE;
     const parsed = JSON.parse(raw) as Partial<PersistedState>;
+    const rawFamily = parsed.fontFamilyId as string | undefined;
     let validFamily =
-      parsed.fontScaleV3 && FONT_FAMILIES.some((f) => f.id === parsed.fontFamilyId)
-        ? parsed.fontFamilyId!
-        : DEFAULT_FONT_FAMILY_ID;
-    if (!parsed.fontDefaultV4 && validFamily === 'literata-bold') {
+      parsed.fontScaleV3 && FONT_FAMILIES.some((f) => f.id === rawFamily)
+        ? (rawFamily as PersistedState['fontFamilyId'])
+        : rawFamily === 'atkinson'
+          ? 'dejavu-sans'
+          : DEFAULT_FONT_FAMILY_ID;
+    if (!parsed.fontDefaultV4 && rawFamily === 'literata-bold') {
       validFamily = DEFAULT_FONT_FAMILY_ID;
     }
     const validSize =

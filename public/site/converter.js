@@ -23,7 +23,7 @@
 
   const FONT_PRESETS = {
     'serif-bold': {
-      label: 'Literata Bold (Latin)',
+      label: 'Editorial Bold Serif (Latin)',
       weight: '600',
       family: '"Iowan Old Style", "Palatino Linotype", Georgia, serif',
       dir: 'ltr',
@@ -62,6 +62,42 @@
       label: 'Liberation Serif (1-Bit Classic)',
       weight: '400',
       family: '"Liberation Serif", "Times New Roman", Georgia, serif',
+      dir: 'ltr',
+    },
+    'liberation-serif-bold': {
+      label: 'Liberation Serif Bold (1-Bit Thick)',
+      weight: '700',
+      family: '"Liberation Serif", "Times New Roman", Georgia, serif',
+      dir: 'ltr',
+    },
+    'liberation-sans': {
+      label: 'Liberation Sans (1-Bit Hinted)',
+      weight: '400',
+      family: '"Liberation Sans", Arial, Helvetica, sans-serif',
+      dir: 'ltr',
+    },
+    'pt-serif': {
+      label: 'PT Serif (1-Bit Literary)',
+      weight: '400',
+      family: '"PT Serif", Georgia, serif',
+      dir: 'ltr',
+    },
+    'pt-serif-bold': {
+      label: 'PT Serif Bold (1-Bit Thick)',
+      weight: '700',
+      family: '"PT Serif", Georgia, serif',
+      dir: 'ltr',
+    },
+    'pt-sans': {
+      label: 'PT Sans (1-Bit Humanist)',
+      weight: '400',
+      family: '"PT Sans", -apple-system, BlinkMacSystemFont, sans-serif',
+      dir: 'ltr',
+    },
+    'ubuntu': {
+      label: 'Ubuntu (1-Bit Warm Sans)',
+      weight: '400',
+      family: '"Ubuntu", -apple-system, BlinkMacSystemFont, sans-serif',
       dir: 'ltr',
     },
     'dejavu-sans': {

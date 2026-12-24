@@ -1295,7 +1295,7 @@ static void stbi__vertical_flip(void *image, int w, int h, int bytes_per_pixel)
 {
    int row;
    size_t bytes_per_row = (size_t)w * bytes_per_pixel;
-   stbi_uc temp[2048];
+   stbi_uc temp[256];
    stbi_uc *bytes = (stbi_uc *)image;
 
    for (row = 0; row < (h>>1); row++) {
@@ -4439,51 +4439,57 @@ static int stbi__parse_huffman_block(stbi__zbuf *a)
 static int stbi__compute_huffman_codes(stbi__zbuf *a)
 {
    static const stbi_uc length_dezigzag[19] = { 16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15 };
-   stbi__zhuffman z_codelength;
+   stbi__zhuffman *z_codelength = (stbi__zhuffman *) stbi__malloc(sizeof(stbi__zhuffman));
    stbi_uc lencodes[286+32+137];//padding for maximum single op
    stbi_uc codelength_sizes[19];
-   int i,n;
+   int i,n,ok = 0;
 
    int hlit  = stbi__zreceive(a,5) + 257;
    int hdist = stbi__zreceive(a,5) + 1;
    int hclen = stbi__zreceive(a,4) + 4;
    int ntot  = hlit + hdist;
 
+   if (!z_codelength) return stbi__err("outofmem", "Out of memory");
+
    memset(codelength_sizes, 0, sizeof(codelength_sizes));
    for (i=0; i < hclen; ++i) {
       int s = stbi__zreceive(a,3);
       codelength_sizes[length_dezigzag[i]] = (stbi_uc) s;
    }
-   if (!stbi__zbuild_huffman(&z_codelength, codelength_sizes, 19)) return 0;
+   if (!stbi__zbuild_huffman(z_codelength, codelength_sizes, 19)) goto done;
 
    n = 0;
    while (n < ntot) {
-      int c = stbi__zhuffman_decode(a, &z_codelength);
-      if (c < 0 || c >= 19) return stbi__err("bad codelengths", "Corrupt PNG");
+      int c = stbi__zhuffman_decode(a, z_codelength);
+      if (c < 0 || c >= 19) { ok = stbi__err("bad codelengths", "Corrupt PNG"); goto done; }
       if (c < 16)
          lencodes[n++] = (stbi_uc) c;
       else {
          stbi_uc fill = 0;
          if (c == 16) {
             c = stbi__zreceive(a,2)+3;
-            if (n == 0) return stbi__err("bad codelengths", "Corrupt PNG");
+            if (n == 0) { ok = stbi__err("bad codelengths", "Corrupt PNG"); goto done; }
             fill = lencodes[n-1];
          } else if (c == 17) {
             c = stbi__zreceive(a,3)+3;
          } else if (c == 18) {
             c = stbi__zreceive(a,7)+11;
          } else {
-            return stbi__err("bad codelengths", "Corrupt PNG");
+            ok = stbi__err("bad codelengths", "Corrupt PNG");
+            goto done;
          }
-         if (ntot - n < c) return stbi__err("bad codelengths", "Corrupt PNG");
+         if (ntot - n < c) { ok = stbi__err("bad codelengths", "Corrupt PNG"); goto done; }
          memset(lencodes+n, fill, c);
          n += c;
       }
    }
-   if (n != ntot) return stbi__err("bad codelengths","Corrupt PNG");
-   if (!stbi__zbuild_huffman(&a->z_length, lencodes, hlit)) return 0;
-   if (!stbi__zbuild_huffman(&a->z_distance, lencodes+hlit, hdist)) return 0;
-   return 1;
+   if (n != ntot) { ok = stbi__err("bad codelengths","Corrupt PNG"); goto done; }
+   if (!stbi__zbuild_huffman(&a->z_length, lencodes, hlit)) goto done;
+   if (!stbi__zbuild_huffman(&a->z_distance, lencodes+hlit, hdist)) goto done;
+   ok = 1;
+done:
+   STBI_FREE(z_codelength);
+   return ok;
 }
 
 static int stbi__parse_uncompressed_block(stbi__zbuf *a)
@@ -4599,16 +4605,20 @@ static int stbi__do_zlib(stbi__zbuf *a, char *obuf, int olen, int exp, int parse
 
 STBIDEF char *stbi_zlib_decode_malloc_guesssize(const char *buffer, int len, int initial_size, int *outlen)
 {
-   stbi__zbuf a;
+   stbi__zbuf *a = (stbi__zbuf *) stbi__malloc(sizeof(stbi__zbuf));
+   if (a == NULL) return NULL;
    char *p = (char *) stbi__malloc(initial_size);
-   if (p == NULL) return NULL;
-   a.zbuffer = (stbi_uc *) buffer;
-   a.zbuffer_end = (stbi_uc *) buffer + len;
-   if (stbi__do_zlib(&a, p, initial_size, 1, 1)) {
-      if (outlen) *outlen = (int) (a.zout - a.zout_start);
-      return a.zout_start;
+   if (p == NULL) { STBI_FREE(a); return NULL; }
+   a->zbuffer = (stbi_uc *) buffer;
+   a->zbuffer_end = (stbi_uc *) buffer + len;
+   if (stbi__do_zlib(a, p, initial_size, 1, 1)) {
+      char *res = a->zout_start;
+      if (outlen) *outlen = (int) (a->zout - a->zout_start);
+      STBI_FREE(a);
+      return res;
    } else {
-      STBI_FREE(a.zout_start);
+      STBI_FREE(a->zout_start);
+      STBI_FREE(a);
       return NULL;
    }
 }
@@ -4620,56 +4630,74 @@ STBIDEF char *stbi_zlib_decode_malloc(char const *buffer, int len, int *outlen)
 
 STBIDEF char *stbi_zlib_decode_malloc_guesssize_headerflag(const char *buffer, int len, int initial_size, int *outlen, int parse_header)
 {
-   stbi__zbuf a;
+   stbi__zbuf *a = (stbi__zbuf *) stbi__malloc(sizeof(stbi__zbuf));
+   if (a == NULL) return NULL;
    char *p = (char *) stbi__malloc(initial_size);
-   if (p == NULL) return NULL;
-   a.zbuffer = (stbi_uc *) buffer;
-   a.zbuffer_end = (stbi_uc *) buffer + len;
-   if (stbi__do_zlib(&a, p, initial_size, 1, parse_header)) {
-      if (outlen) *outlen = (int) (a.zout - a.zout_start);
-      return a.zout_start;
+   if (p == NULL) { STBI_FREE(a); return NULL; }
+   a->zbuffer = (stbi_uc *) buffer;
+   a->zbuffer_end = (stbi_uc *) buffer + len;
+   if (stbi__do_zlib(a, p, initial_size, 1, parse_header)) {
+      char *res = a->zout_start;
+      if (outlen) *outlen = (int) (a->zout - a->zout_start);
+      STBI_FREE(a);
+      return res;
    } else {
-      STBI_FREE(a.zout_start);
+      STBI_FREE(a->zout_start);
+      STBI_FREE(a);
       return NULL;
    }
 }
 
 STBIDEF int stbi_zlib_decode_buffer(char *obuffer, int olen, char const *ibuffer, int ilen)
 {
-   stbi__zbuf a;
-   a.zbuffer = (stbi_uc *) ibuffer;
-   a.zbuffer_end = (stbi_uc *) ibuffer + ilen;
-   if (stbi__do_zlib(&a, obuffer, olen, 0, 1))
-      return (int) (a.zout - a.zout_start);
-   else
+   stbi__zbuf *a = (stbi__zbuf *) stbi__malloc(sizeof(stbi__zbuf));
+   if (a == NULL) return -1;
+   a->zbuffer = (stbi_uc *) ibuffer;
+   a->zbuffer_end = (stbi_uc *) ibuffer + ilen;
+   if (stbi__do_zlib(a, obuffer, olen, 0, 1)) {
+      int res = (int) (a->zout - a->zout_start);
+      STBI_FREE(a);
+      return res;
+   } else {
+      STBI_FREE(a);
       return -1;
+   }
 }
 
 STBIDEF char *stbi_zlib_decode_noheader_malloc(char const *buffer, int len, int *outlen)
 {
-   stbi__zbuf a;
+   stbi__zbuf *a = (stbi__zbuf *) stbi__malloc(sizeof(stbi__zbuf));
+   if (a == NULL) return NULL;
    char *p = (char *) stbi__malloc(16384);
-   if (p == NULL) return NULL;
-   a.zbuffer = (stbi_uc *) buffer;
-   a.zbuffer_end = (stbi_uc *) buffer+len;
-   if (stbi__do_zlib(&a, p, 16384, 1, 0)) {
-      if (outlen) *outlen = (int) (a.zout - a.zout_start);
-      return a.zout_start;
+   if (p == NULL) { STBI_FREE(a); return NULL; }
+   a->zbuffer = (stbi_uc *) buffer;
+   a->zbuffer_end = (stbi_uc *) buffer+len;
+   if (stbi__do_zlib(a, p, 16384, 1, 0)) {
+      char *res = a->zout_start;
+      if (outlen) *outlen = (int) (a->zout - a->zout_start);
+      STBI_FREE(a);
+      return res;
    } else {
-      STBI_FREE(a.zout_start);
+      STBI_FREE(a->zout_start);
+      STBI_FREE(a);
       return NULL;
    }
 }
 
 STBIDEF int stbi_zlib_decode_noheader_buffer(char *obuffer, int olen, const char *ibuffer, int ilen)
 {
-   stbi__zbuf a;
-   a.zbuffer = (stbi_uc *) ibuffer;
-   a.zbuffer_end = (stbi_uc *) ibuffer + ilen;
-   if (stbi__do_zlib(&a, obuffer, olen, 0, 0))
-      return (int) (a.zout - a.zout_start);
-   else
+   stbi__zbuf *a = (stbi__zbuf *) stbi__malloc(sizeof(stbi__zbuf));
+   if (a == NULL) return -1;
+   a->zbuffer = (stbi_uc *) ibuffer;
+   a->zbuffer_end = (stbi_uc *) ibuffer + ilen;
+   if (stbi__do_zlib(a, obuffer, olen, 0, 0)) {
+      int res = (int) (a->zout - a->zout_start);
+      STBI_FREE(a);
+      return res;
+   } else {
+      STBI_FREE(a);
       return -1;
+   }
 }
 #endif
 
@@ -4713,6 +4741,7 @@ typedef struct
    stbi_uc *idata, *expanded, *out;
    int depth;
    int is_iphone;
+   stbi_uc palette[1024];
 } stbi__png;
 
 
@@ -5158,7 +5187,7 @@ static void stbi__de_iphone(stbi__png *z)
 
 static int stbi__parse_png_file(stbi__png *z, int scan, int req_comp)
 {
-   stbi_uc palette[1024], pal_img_n=0;
+   stbi_uc *palette = z->palette, pal_img_n=0;
    stbi_uc has_trans=0, tc[3]={0,0,0};
    stbi__uint16 tc16[3];
    stbi__uint32 ioff=0, idata_limit=0, i, pal_len=0;
@@ -5207,7 +5236,7 @@ static int stbi__parse_png_file(stbi__png *z, int scan, int req_comp)
                // img_n is # components to decompress/filter.
                s->img_n = 1;
                if ((1 << 30) / s->img_x / 4 < s->img_y) return stbi__err("too large","Corrupt PNG");
-               memset(palette, 0, sizeof(palette));
+               memset(palette, 0, sizeof(z->palette));
             }
             // even with SCAN_header, have to scan to see if we have a tRNS
             break;
@@ -5372,9 +5401,12 @@ static void *stbi__do_png(stbi__png *p, int *x, int *y, int *n, int req_comp, st
 
 static void *stbi__png_load(stbi__context *s, int *x, int *y, int *comp, int req_comp, stbi__result_info *ri)
 {
-   stbi__png p;
-   p.s = s;
-   return stbi__do_png(&p, x,y,comp,req_comp, ri);
+   stbi__png *p = (stbi__png *) stbi__malloc(sizeof(stbi__png));
+   if (!p) return stbi__errpuc("outofmem", "Out of memory");
+   p->s = s;
+   void *res = stbi__do_png(p, x,y,comp,req_comp, ri);
+   STBI_FREE(p);
+   return res;
 }
 
 static int stbi__png_test(stbi__context *s)
@@ -5387,18 +5419,21 @@ static int stbi__png_test(stbi__context *s)
 
 static int stbi__png_info(stbi__context *s, stbi_info_res *res) 
 {
-   stbi__png p;
-   p.s = s;
-   if (!stbi__parse_png_file(&p, STBI__SCAN_header, 0)) {
-      stbi__rewind( p.s );
+   stbi__png *p = (stbi__png *) stbi__malloc(sizeof(stbi__png));
+   if (!p) return 0;
+   p->s = s;
+   if (!stbi__parse_png_file(p, STBI__SCAN_header, 0)) {
+      stbi__rewind( p->s );
+      STBI_FREE(p);
       return 0;
    }
    res->type = STBI_type_png;
-   res->x = p.s->img_x;
-   res->y = p.s->img_y;
-   res->comp = p.s->img_n;
-   res->is_16_bit = p.depth == 16;
-   res->is_iphone_png = p.is_iphone;
+   res->x = p->s->img_x;
+   res->y = p->s->img_y;
+   res->comp = p->s->img_n;
+   res->is_16_bit = p->depth == 16;
+   res->is_iphone_png = p->is_iphone;
+   STBI_FREE(p);
    return 1;
 }
 #endif
@@ -5592,7 +5627,6 @@ static void *stbi__bmp_load(stbi__context *s, int *x, int *y, int *comp, int req
 {
    stbi_uc *out;
    unsigned int mr=0,mg=0,mb=0,ma=0, all_a;
-   stbi_uc pal[256][4];
    int psize=0,i,j,width;
    int flip_vertically, pad, target;
    int bytes_read_so_far;
@@ -5665,7 +5699,9 @@ static void *stbi__bmp_load(stbi__context *s, int *x, int *y, int *comp, int req
    if (info.bpp < 16) {
       int z=0;
       if (psize == 0 || psize > 256) { STBI_FREE(out); return stbi__errpuc("invalid", "Corrupt BMP"); }
-      memset(pal, 0, sizeof(pal));
+      stbi_uc (*pal)[4] = (stbi_uc (*)[4]) stbi__malloc(256 * 4);
+      if (!pal) { STBI_FREE(out); return stbi__errpuc("outofmem", "Out of memory"); }
+      memset(pal, 0, 256 * 4);
       for (i=0; i < psize; ++i) {
          pal[i][2] = stbi__get8(s);
          pal[i][1] = stbi__get8(s);
@@ -5677,7 +5713,7 @@ static void *stbi__bmp_load(stbi__context *s, int *x, int *y, int *comp, int req
       if (info.bpp == 1) width = (s->img_x + 7) >> 3;
       else if (info.bpp == 4) width = (s->img_x + 1) >> 1;
       else if (info.bpp == 8) width = s->img_x;
-      else { STBI_FREE(out); return stbi__errpuc("bad bpp", "Corrupt BMP"); }
+      else { STBI_FREE(pal); STBI_FREE(out); return stbi__errpuc("bad bpp", "Corrupt BMP"); }
       pad = (-width)&3;
       if (info.bpp == 1) {
          for (j=0; j < (int) s->img_y; ++j) {
@@ -5718,6 +5754,7 @@ static void *stbi__bmp_load(stbi__context *s, int *x, int *y, int *comp, int req
             stbi__skip(s, pad);
          }
       }
+      STBI_FREE(pal);
    } else {
       int rshift=0,gshift=0,bshift=0,ashift=0,rcount=0,gcount=0,bcount=0,acount=0;
       int z = 0;
@@ -6367,6 +6404,7 @@ typedef struct
    stbi__uint16 prefix[4096 + 1]; // one extra slot as sentinel
    stbi_uc  pal[256][3];
    stbi_uc lpal[256][3];
+   stbi_uc revbuf[4096];
 } stbi__gif;
 
 static int stbi__gif_test_raw(stbi__context *s)
@@ -6452,7 +6490,7 @@ static stbi_uc *stbi__process_gif_raster(stbi__context *s, stbi__gif *g)
    stbi__int32 len, init_code;
    stbi__uint32 first;
    stbi__int32 codesize, codemask, avail, oldcode, bits, valid_bits, clear, cur;
-   stbi_uc revbuf[4096];
+   stbi_uc *revbuf = g->revbuf;
    int revind;
 
    lzw_cs = stbi__get8(s);

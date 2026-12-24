@@ -83,8 +83,9 @@
 #define FINAL_COPY_IO_BUF        16384
 #define FINAL_COPY_CHUNK_BYTES   (256 * 1024)
 #define MAX_BOOK_IMAGES          64
-#define MAX_IMAGE_SRC_BYTES      (2 * 1024 * 1024)
-#define MAX_IMAGE_SRC_PIXELS     2500000
+#define MAX_IMAGE_SRC_BYTES      (768 * 1024)
+#define MAX_IMAGE_SRC_PIXELS     1000000
+#define MAX_IMAGE_SRC_DIM        2048
 #define MAX_IMAGE_OUT_W          348
 #define MAX_IMAGE_OUT_H          184
 #define MAX_IMAGE_RAW_1BIT_BYTES (((MAX_IMAGE_OUT_W + 7) / 8) * MAX_IMAGE_OUT_H)
@@ -141,6 +142,12 @@ static void* pd_realloc(void* ptr, size_t size) {
     return pd->system->realloc(ptr, size);
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+#define FOLIO_NOINLINE __attribute__((noinline))
+#else
+#define FOLIO_NOINLINE
+#endif
+
 #define STB_IMAGE_IMPLEMENTATION
 #define STB_IMAGE_STATIC
 #define STBI_NO_STDIO
@@ -148,6 +155,8 @@ static void* pd_realloc(void* ptr, size_t size) {
 #define STBI_NO_LINEAR
 #define STBI_NO_THREAD_LOCALS
 #define STBI_NO_SIMD
+#define STBI_NO_FAILURE_STRINGS
+#define STBI_ASSERT(x)         ((void)0)
 #define STBI_ONLY_JPEG
 #define STBI_ONLY_PNG
 #define STBI_ONLY_GIF
@@ -161,6 +170,7 @@ static void* pd_realloc(void* ptr, size_t size) {
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 #pragma GCC diagnostic ignored "-Wsign-compare"
 #pragma GCC diagnostic ignored "-Wimplicit-fallthrough"
+#pragma GCC diagnostic ignored "-Wunused-value"
 #endif
 #include "stb_image.h"
 #if defined(__GNUC__) || defined(__clang__)
@@ -252,6 +262,10 @@ static size_t base64_decode_buf(const char* src, size_t src_len, uint8_t* dst, s
  * Lua signature: local ok = folio_c.blitPdbImage(b64Str, w, h, targetBitmap, dstX, dstY) */
 static int l_blit_pdb_image(lua_State* L) {
     (void)L;
+    if (pd->lua->getArgCount() < 6 || pd->lua->argIsNil(1) || pd->lua->argIsNil(4)) {
+        pd->lua->pushBool(0);
+        return 1;
+    }
     const char* b64_str = pd->lua->getArgString(1);
     int img_w = pd->lua->getArgInt(2);
     int img_h = pd->lua->getArgInt(3);
@@ -1193,11 +1207,16 @@ static char* extract_zip_file_str(mz_zip_archive* zip, const char* zip_path, siz
     if (file_idx < 0) file_idx = mz_zip_reader_locate_file(zip, zip_path, NULL, 0);
     if (file_idx < 0) return NULL;
 
-    mz_zip_archive_file_stat stat;
-    if (!mz_zip_reader_file_stat(zip, (mz_uint)file_idx, &stat)) return NULL;
-    if (stat.m_uncomp_size == 0 || stat.m_uncomp_size > MAX_META_XML_BYTES) return NULL;
+    mz_zip_archive_file_stat* stat = (mz_zip_archive_file_stat*)pd_malloc(sizeof(mz_zip_archive_file_stat));
+    if (!stat) return NULL;
+    if (!mz_zip_reader_file_stat(zip, (mz_uint)file_idx, stat) ||
+        stat->m_uncomp_size == 0 || stat->m_uncomp_size > MAX_META_XML_BYTES) {
+        pd_free(stat);
+        return NULL;
+    }
 
-    size_t uncomp_size = (size_t)stat.m_uncomp_size;
+    size_t uncomp_size = (size_t)stat->m_uncomp_size;
+    pd_free(stat);
     char* safe_str = (char*)pd_malloc(uncomp_size + 1);
     if (!safe_str) return NULL;
 
@@ -3232,7 +3251,7 @@ static inline uint8_t composite_ga_over_white(uint8_t gray, uint8_t alpha) {
     return (uint8_t)(((uint32_t)gray * (uint32_t)alpha + 255u * (uint32_t)(255 - alpha) + 127u) / 255u);
 }
 
-static bool encode_gray_alpha_to_1bit_b64(
+static FOLIO_NOINLINE bool encode_gray_alpha_to_1bit_b64(
     const uint8_t* ga_pixels, int src_w, int src_h,
     uint16_t* out_w, uint16_t* out_h,
     char** out_b64, size_t* out_b64_len) {
@@ -3433,7 +3452,27 @@ static bool encode_gray_alpha_to_1bit_b64(
     return true;
 }
 
-static void step_encode_book_image(EpubJob* job) {
+static FOLIO_NOINLINE uint8_t* decode_epub_image_ga(
+    const uint8_t* src_buf,
+    int src_len,
+    int* out_w,
+    int* out_h
+) {
+    int img_w = 0, img_h = 0, img_comp = 0;
+    if (!stbi_info_from_memory(src_buf, src_len, &img_w, &img_h, &img_comp) ||
+        img_w <= 0 || img_h <= 0 ||
+        img_w > MAX_IMAGE_SRC_DIM || img_h > MAX_IMAGE_SRC_DIM ||
+        (uint64_t)img_w * (uint64_t)img_h > MAX_IMAGE_SRC_PIXELS) {
+        return NULL;
+    }
+    uint8_t* ga = stbi_load_from_memory(src_buf, src_len, &img_w, &img_h, &img_comp, 2);
+    if (!ga) return NULL;
+    *out_w = img_w;
+    *out_h = img_h;
+    return ga;
+}
+
+static FOLIO_NOINLINE void step_encode_book_image(EpubJob* job) {
     /* Free XHTML / footnote stream buffers before image decoding to maximize available RAM */
     if (job->stream_ctx) {
         pd_free(job->stream_ctx);
@@ -3455,11 +3494,17 @@ static void step_encode_book_image(EpubJob* job) {
     if (file_idx < 0) file_idx = mz_zip_reader_locate_file(&job->zip, entry->href, NULL, 0);
     if (file_idx < 0) return;
 
-    mz_zip_archive_file_stat fstat;
-    if (!mz_zip_reader_file_stat(&job->zip, (mz_uint)file_idx, &fstat)) return;
-    if (fstat.m_uncomp_size == 0 || fstat.m_uncomp_size > MAX_IMAGE_SRC_BYTES) return;
+    mz_zip_archive_file_stat* fstat = (mz_zip_archive_file_stat*)pd_malloc(sizeof(mz_zip_archive_file_stat));
+    if (!fstat) return;
+    if (!mz_zip_reader_file_stat(&job->zip, (mz_uint)file_idx, fstat) ||
+        fstat->m_uncomp_size == 0 || fstat->m_uncomp_size > MAX_IMAGE_SRC_BYTES) {
+        pd_free(fstat);
+        return;
+    }
 
-    size_t src_size = (size_t)fstat.m_uncomp_size;
+    size_t src_size = (size_t)fstat->m_uncomp_size;
+    pd_free(fstat);
+
     uint8_t* src_buf = (uint8_t*)pd_malloc(src_size);
     if (!src_buf) return;
 
@@ -3481,15 +3526,8 @@ static void step_encode_book_image(EpubJob* job) {
         return;
     }
 
-    int img_w = 0, img_h = 0, img_comp = 0;
-    if (!stbi_info_from_memory(src_buf, (int)got_total, &img_w, &img_h, &img_comp) ||
-        img_w <= 0 || img_h <= 0 ||
-        (uint64_t)img_w * (uint64_t)img_h > MAX_IMAGE_SRC_PIXELS) {
-        pd_free(src_buf);
-        return;
-    }
-
-    uint8_t* ga = stbi_load_from_memory(src_buf, (int)got_total, &img_w, &img_h, &img_comp, 2);
+    int img_w = 0, img_h = 0;
+    uint8_t* ga = decode_epub_image_ga(src_buf, (int)got_total, &img_w, &img_h);
     pd_free(src_buf);
     if (!ga) return;
 

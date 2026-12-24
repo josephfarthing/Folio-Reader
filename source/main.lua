@@ -1776,8 +1776,8 @@ function renderPageToBuffer(startByte, targetImage, stopBeforeByte, lineLog)
                             if doDraw then
                                 local drawX = floor((SCREEN_W - img.w) / 2)
                                 local blitted = false
-                                if folio_c and folio_c.blitPdbImage then
-                                    blitted = folio_c.blitPdbImage(img.b, img.w, img.h, targetBuffer, drawX, cursorY)
+                                if targetImage and folio_c and folio_c.blitPdbImage then
+                                    blitted = folio_c.blitPdbImage(img.b, img.w, img.h, targetImage, drawX, cursorY)
                                 end
                                 if not blitted then
                                     gfx.drawRect(drawX, cursorY, img.w, img.h)
@@ -2331,17 +2331,17 @@ local function parsePdbChaptersOnly(file)
         local inStr = false
         local esc = false
         for i = bracketStart, #probe do
-            local ch = sub(probe, i, i)
+            local b = byte(probe, i)
             if esc then
                 esc = false
-            elseif ch == '\\' and inStr then
+            elseif b == 92 and inStr then -- '\'
                 esc = true
-            elseif ch == '"' then
+            elseif b == 34 then -- '"'
                 inStr = not inStr
             elseif not inStr then
-                if ch == '[' then
+                if b == 91 then -- '['
                     depth = depth + 1
-                elseif ch == ']' then
+                elseif b == 93 then -- ']'
                     depth = depth - 1
                     if depth == 0 then
                         return sub(probe, bracketStart, i)

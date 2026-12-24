@@ -1519,8 +1519,8 @@ test('c_src/epub_bridge.c uses streaming XHTML extraction, chunked PDB finalizat
   );
 
   const pdxinfo = fs.readFileSync(path.resolve(process.cwd(), 'source/pdxinfo'), 'utf-8');
-  assert.match(pdxinfo, /version=1\.0\.26/);
-  assert.match(pdxinfo, /buildNumber=26/);
+  assert.match(pdxinfo, /version=1\.0\.27/);
+  assert.match(pdxinfo, /buildNumber=27/);
 });
 
 test('parseEpubArrayBuffer extracts EPUB2 (Discworld-style) and EPUB3 footnotes, skips back-links, and round-trips through parseBookContent', async () => {
@@ -1877,10 +1877,21 @@ test('Inline image invariants across C, Lua, Python, and vendored stb_image.h', 
   const cSrc = fs.readFileSync(path.resolve(process.cwd(), 'c_src/epub_bridge.c'), 'utf-8');
   assert.ok(cSrc.includes('step_encode_book_image'), 'C EPUB indexer must encode inline images incrementally');
   assert.ok(cSrc.includes('l_blit_pdb_image'), 'C EPUB bridge must implement native 1-bit image blitter');
+  assert.ok(cSrc.includes('#define STBI_ASSERT(x)'), 'C EPUB bridge must stub STBI_ASSERT for bare-metal Playdate');
+  assert.ok(cSrc.includes('#define STBI_NO_FAILURE_STRINGS'), 'C EPUB bridge must disable stb_image failure strings');
+  assert.ok(cSrc.includes('pd->lua->argIsNil(4)'), 'l_blit_pdb_image must guard nil bitmap argument before getBitmap(4)');
+
+  const stbiSrc = fs.readFileSync(path.resolve(process.cwd(), 'c_src/stb_image.h'), 'utf-8');
+  assert.ok(!stbiSrc.includes('stbi__zbuf a;'), 'stb_image.h must heap-allocate stbi__zbuf (~4 KB) off Playdate thread stack');
+  assert.ok(stbiSrc.includes('stbi_uc *revbuf = g->revbuf;'), 'stb_image.h must keep GIF revbuf[4096] on heap-allocated stbi__gif');
+  assert.ok(!stbiSrc.includes('stbi__zhuffman z_codelength;'), 'stb_image.h must heap-allocate z_codelength (~2.6 KB)');
+  assert.ok(!stbiSrc.includes('stbi_uc palette[1024],'), 'stb_image.h must keep PNG palette[1024] inside heap-allocated stbi__png');
+  assert.ok(!stbiSrc.includes('stbi_uc pal[256][4];'), 'stb_image.h must heap-allocate BMP palette');
 
   const luaSrc = fs.readFileSync(path.resolve(process.cwd(), 'source/main.lua'), 'utf-8');
   assert.ok(luaSrc.includes('local bookImages = {}'), 'Lua reader must hold parsed bookImages');
   assert.ok(luaSrc.includes('sub(prevLine, 1, 5) == "\\6IMG:"'), 'Lua indent rule must treat inline images as flush-left breaks');
-  assert.ok(luaSrc.includes('folio_c.blitPdbImage'), 'Lua renderer must blit inline images via C bridge');
+  assert.ok(luaSrc.includes('folio_c.blitPdbImage(img.b, img.w, img.h, targetImage, drawX, cursorY)'), 'Lua renderer must pass targetImage to blitPdbImage');
+  assert.ok(!luaSrc.includes('targetBuffer'), 'Lua renderer must never reference undefined targetBuffer');
 });
 

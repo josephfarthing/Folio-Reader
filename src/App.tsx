@@ -888,7 +888,8 @@ export function App() {
   const handleUp = useCallback(() => {
     crankAccumRef.current = 0;
     if (activeModal === 'footnote') {
-      handleFootnoteScrollDelta(-26);
+      const step = effectiveLineHeight >= 38 ? effectiveLineHeight : effectiveLineHeight * 2;
+      handleFootnoteScrollDelta(-step);
       return;
     }
     if (activeModal === 'settings') {
@@ -912,12 +913,13 @@ export function App() {
     } else {
       goToPrevPage();
     }
-  }, [activeModal, handleFootnoteScrollDelta, navTab, bookOptionsCount, activeBookmarks.length, lastJumpOrigin, parsedBook?.chapters.length, scene, visibleBooks.length, goToPrevPage]);
+  }, [activeModal, effectiveLineHeight, handleFootnoteScrollDelta, navTab, bookOptionsCount, activeBookmarks.length, lastJumpOrigin, parsedBook?.chapters.length, scene, visibleBooks.length, goToPrevPage]);
 
   const handleDown = useCallback(() => {
     crankAccumRef.current = 0;
     if (activeModal === 'footnote') {
-      handleFootnoteScrollDelta(26);
+      const step = effectiveLineHeight >= 38 ? effectiveLineHeight : effectiveLineHeight * 2;
+      handleFootnoteScrollDelta(step);
       return;
     }
     if (activeModal === 'settings') {
@@ -941,7 +943,7 @@ export function App() {
     } else {
       goToNextPage();
     }
-  }, [activeModal, handleFootnoteScrollDelta, navTab, bookOptionsCount, activeBookmarks.length, lastJumpOrigin, parsedBook?.chapters.length, scene, visibleBooks.length, goToNextPage]);
+  }, [activeModal, effectiveLineHeight, handleFootnoteScrollDelta, navTab, bookOptionsCount, activeBookmarks.length, lastJumpOrigin, parsedBook?.chapters.length, scene, visibleBooks.length, goToNextPage]);
 
   const handleLeftDown = useCallback(() => {
     if (activeModal === 'footnote') {
@@ -1069,7 +1071,7 @@ export function App() {
     }
     if (activeModal !== 'none') return;
     if (scene === 'LIBRARY') {
-      if (currentTabIdx === persisted.folders.length + 1) {
+      if (currentTabIdx === resolvedShelves.folders.length + 1) {
         setActiveModal('new-folder');
         return;
       }
@@ -1275,12 +1277,12 @@ export function App() {
           setLastJumpOrigin(null);
           setScene('READER');
           setActiveModal('none');
-          saveProgressForBook(baseName, 0, parsed.totalChars, true, true);
+          saveProgressForBook(cleanName, 0, parsed.totalChars, true, true);
           const noteSummary =
             parsed.notes.length > 0 ? `, ${parsed.notes.length} footnotes` : '';
           setImportStatus({
             kind: 'ok',
-            message: `Indexed "${baseName}" (${parsed.chapters.length} chapters${noteSummary}) — ready to read or export.`,
+            message: `Indexed "${cleanName}" (${parsed.chapters.length} chapters${noteSummary}) — ready to read or export.`,
           });
           return;
         }

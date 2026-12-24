@@ -3062,9 +3062,9 @@ local TUTORIAL_CARDS <const> = {
         note  = "[A]/[Down] Next · Crank Scroll",
     },
     {
-        title = "Bookmarks & Skim",
-        body  = "Hold [B] for half a second to drop or remove a bookmark ribbon. Tap [Left] for Chapters & Bookmarks, or hold [Left] + Crank to Fast Skim.",
-        note  = "Hold [B] Mark · Hold [Left]+Crank",
+        title = "Bookmarks & Notes",
+        body  = "Hold [B] to toggle a bookmark ribbon. Tap [Left] for Chapters, hold [Left]+Crank to Skim, or tap [Right] to read page footnotes.",
+        note  = "Hold [B] Mark · [Right] Notes",
     },
     {
         title = "Library & Shelves",
@@ -3073,7 +3073,7 @@ local TUTORIAL_CARDS <const> = {
     },
     {
         title = "Fonts & Display",
-        body  = "Press Menu and choose Typography for 5 built-in fonts (24-46 px), margins, line spacing, hyphenation, Large HUD, and Dark Mode.",
+        body  = "Press Menu and choose Typography for 12 built-in fonts (24-46 px), margins, line spacing, hyphenation, Large HUD, and Dark Mode.",
         note  = "Menu -> Typography",
     },
     {
@@ -3635,9 +3635,11 @@ function ui.drawFootnoteModal(now)
     ui.drawCard(16, 14 + my, 368, 212)
 
     -- Header bar: Footnote marker + counter when multiple notes share this page
-    setUiFont()
-    local titleStr = "*Footnote " .. sanitizeDisplayText(note.mark or "*") .. "*"
-    gfx.drawTextInRect(titleStr, 28, 21 + my, 240, UI_FONT_H + 2, nil, "...", kTextAlignment.left)
+    -- Draw literally with uiBoldFont:drawText so `*` / `_` markers never trigger SDK markdown styling.
+    local titleStr = "Footnote " .. sanitizeDisplayText(note.mark or "*")
+    gfx.setClipRect(28, 20 + my, 240, UI_FONT_H + 4)
+    uiBoldFont:drawText(titleStr, 28, 21 + my)
+    gfx.clearClipRect()
     setUiMetaFont()
     if #fn.list > 1 then
         gfx.drawTextAligned(fn.idx .. " / " .. #fn.list, 372, 23 + my, kTextAlignment.right)
@@ -3646,14 +3648,14 @@ function ui.drawFootnoteModal(now)
     end
     gfx.drawLine(26, 44 + my, 374, 44 + my)
 
-    -- Choose crisp body font: use readerFont when comfortable (<= 34px), else uiRegularFont
-    local bodyFont = (readerFont and lineHeight <= 34) and readerFont or uiRegularFont
-    local bodyLineH = max(bodyFont:getHeight() + 3, 20)
+    -- Always render footnote body in the active reading font & size for readability
+    local bodyFont = readerFont or uiRegularFont
+    local bodyLineH = readerFont and max(bodyFont:getHeight() + 2, lineHeight) or max(bodyFont:getHeight() + 3, 20)
     local viewX = 28
     local viewY = 50 + my
     local viewW = 332
     local viewH = 140
-    local wrapKey = tostring(fn.idx) .. "|" .. tostring(bodyLineH) .. "|" .. tostring(#(note.text or ""))
+    local wrapKey = tostring(fn.idx) .. "|" .. tostring(state.fontFamilyIdx) .. "|" .. tostring(state.fontSizeIdx) .. "|" .. tostring(bodyLineH) .. "|" .. tostring(#(note.text or ""))
     if fn.wrappedKey ~= wrapKey or not fn.wrappedLines then
         fn.wrappedLines = ui.wrapFootnoteText(note.text, bodyFont, viewW)
         fn.wrappedKey = wrapKey
@@ -3664,12 +3666,11 @@ function ui.drawFootnoteModal(now)
     fn.maxScroll = max(0, totalH - viewH)
     if fn.scrollY > fn.maxScroll then fn.scrollY = fn.maxScroll end
 
-    gfx.setFont(bodyFont)
     gfx.setClipRect(viewX - 2, viewY, viewW + 4, viewH)
     local drawY = viewY - fn.scrollY
     for i = 1, #fn.wrappedLines do
         if drawY + bodyLineH >= viewY and drawY <= viewY + viewH then
-            gfx.drawText(fn.wrappedLines[i], viewX, drawY)
+            bodyFont:drawText(fn.wrappedLines[i], viewX, drawY)
         end
         drawY = drawY + bodyLineH
     end
@@ -3857,7 +3858,7 @@ function ui.drawDynamicFooterHud()
             local bx = SCREEN_W - config.marginX - bw
             local by = CONTENT_H + 1
             gfx.drawRoundRect(bx, by, bw, 14, 3)
-            gfx.drawText(badgeLabel, bx + 4, by + floor((14 - UI_META_H) / 2))
+            uiMetaFont:drawText(badgeLabel, bx + 4, by + floor((14 - UI_META_H) / 2))
             gfx.fillTriangle(bx + bw - 8, by + 4, bx + bw - 8, by + 10, bx + bw - 3, by + 7)
             setUiFont()
         end
@@ -3905,7 +3906,7 @@ function ui.drawDynamicFooterHud()
         local by = hudY + floor((hudH - 2 - badgeH) / 2)
         if bx > config.marginX + 44 then
             gfx.drawRoundRect(bx, by, badgeW, badgeH, 3)
-            gfx.drawText(badgeLabel, bx + 4, by + floor((badgeH - activeHudFontH) / 2))
+            activeHudFont:drawText(badgeLabel, bx + 4, by + floor((badgeH - activeHudFontH) / 2))
             local triY = by + floor(badgeH / 2)
             gfx.fillTriangle(bx + badgeW - 8, triY - 3, bx + badgeW - 8, triY + 3, bx + badgeW - 3, triY)
             noteReserve = badgeW + 10
@@ -4027,6 +4028,9 @@ function ui.drawReader(now)
 end
 
 function ui.adjustSettingOption(delta)
+    local prevSig = getLayoutSignature()
+    local prevGuideDots = state.guideDots
+
     if settingsSelectedRow == 1 then
         state.footerMode = ((state.footerMode - 1 + delta) % #FOOTER_MODES) + 1
     elseif settingsSelectedRow == 2 and state.footerMode ~= 5 then
@@ -4051,12 +4055,18 @@ function ui.adjustSettingOption(delta)
         disp.setInverted(state.darkMode)
     end
     applyTypographyMetrics()
+    local sigChanged = (getLayoutSignature() ~= prevSig)
     if scene == SCENE_READER and (bookFile or isXTC) then
-        if not isXTC and (settingsSelectedRow >= 1 and settingsSelectedRow <= 7) then
+        if not isXTC and sigChanged then
             pageLUT = { currPageMeta.startByte }
             currentPageIdx = 1
         end
-        rebuildPageCache(currPageMeta.startByte)
+        if sigChanged or (state.guideDots ~= prevGuideDots) then
+            rebuildPageCache(currPageMeta.startByte)
+        else
+            markStateDirty()
+            wakeDisplay()
+        end
     else
         markStateDirty()
         wakeDisplay()
@@ -4348,7 +4358,8 @@ function pd.upButtonDown()
     resetCrankAccum()
     wakeDisplay()
     if activeModal == MODAL_FOOTNOTE then
-        ui.scrollFootnoteBy(-(ui.fnModal.lineH * 2))
+        local step = (ui.fnModal.lineH >= 38) and ui.fnModal.lineH or (ui.fnModal.lineH * 2)
+        ui.scrollFootnoteBy(-step)
         return
     end
     if activeModal == MODAL_SETTINGS then
@@ -4382,7 +4393,8 @@ function pd.downButtonDown()
     resetCrankAccum()
     wakeDisplay()
     if activeModal == MODAL_FOOTNOTE then
-        ui.scrollFootnoteBy(ui.fnModal.lineH * 2)
+        local step = (ui.fnModal.lineH >= 38) and ui.fnModal.lineH or (ui.fnModal.lineH * 2)
+        ui.scrollFootnoteBy(step)
         return
     end
     if activeModal == MODAL_SETTINGS then

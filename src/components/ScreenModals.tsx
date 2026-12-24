@@ -245,6 +245,7 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
   const [folderError, setFolderError] = useState<string | null>(null);
   const footnoteBodyRef = useRef<HTMLDivElement | null>(null);
   const [footnoteMaxScroll, setFootnoteMaxScroll] = useState<number>(0);
+  const [footnoteViewH, setFootnoteViewH] = useState<number>(132);
 
   const activeNoteIdx =
     pageFootnotes.length > 0
@@ -260,11 +261,24 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
     }
     const el = footnoteBodyRef.current;
     if (!el) return;
+    const viewH = Math.max(40, el.clientHeight);
     const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+    setFootnoteViewH(viewH);
     setFootnoteMaxScroll(maxScroll);
     onFootnoteMaxScrollChange?.(maxScroll);
     el.scrollTop = Math.max(0, Math.min(maxScroll, footnoteScrollPx));
-  }, [modal, activeNoteIdx, activeNote?.text, activeFont?.fontFamily, activeFont?.fontSizePx, footnoteScrollPx, onFootnoteMaxScrollChange]);
+  }, [
+    modal,
+    activeNoteIdx,
+    activeNote?.text,
+    activeFont?.fontFamily,
+    activeFont?.fontSizePx,
+    activeFont?.fontWeight,
+    activeFont?.lineHeightPx,
+    settings.spacingPreset,
+    footnoteScrollPx,
+    onFootnoteMaxScrollChange,
+  ]);
 
   if (modal === 'none') return null;
 
@@ -1136,7 +1150,7 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
     const totalNotes = pageFootnotes.length;
     const clampedScroll = Math.max(0, Math.min(footnoteMaxScroll, footnoteScrollPx));
     const hasScroll = footnoteMaxScroll > 2;
-    const trackH = 128;
+    const trackH = footnoteViewH;
     const thumbH = hasScroll
       ? Math.max(18, Math.round((trackH / (trackH + footnoteMaxScroll)) * trackH))
       : trackH;
@@ -1153,9 +1167,9 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
       footerHint = '[U/D] or Crank Scroll · [A/B] Close';
     }
 
-    const noteFontSize = activeFont
-      ? Number(Math.max(13, Math.min(17.5, activeFont.fontSizePx * 0.85)).toFixed(2))
-      : 15;
+    const spacingPx = (SPACING_PRESET_MAP[settings.spacingPreset] ?? SPACING_PRESET_MAP.normal).px;
+    const noteFontSize = activeFont ? activeFont.fontSizePx : 21;
+    const noteLineHeight = activeFont ? activeFont.lineHeightPx + spacingPx : 35;
 
     return (
       <div
@@ -1165,9 +1179,9 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
         aria-label={`Footnote ${activeNote.mark}`}
         data-testid="footnote-modal"
       >
-        <div className={`w-[368px] h-[206px] px-2.5 py-2 flex flex-col justify-between ${modalShellClass}`}>
+        <div className={`w-[368px] h-[214px] px-2.5 py-1.5 flex flex-col justify-between ${modalShellClass}`}>
           {/* Header */}
-          <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-current">
+          <div className="flex items-center justify-between gap-2 pb-1 border-b border-current">
             <span className="text-[13.5px] font-bold truncate" data-testid="footnote-modal-title">
               Footnote {activeNote.mark}
             </span>
@@ -1207,7 +1221,7 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
           </div>
 
           {/* Scrollable Footnote Prose Body */}
-          <div className="relative flex-1 min-h-0 my-1.5">
+          <div className="relative flex-1 min-h-0 my-1">
             <div
               ref={footnoteBodyRef}
               onWheel={(e) => {
@@ -1220,7 +1234,7 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
                 fontFamily: activeFont?.fontFamily ?? "'DejaVu Serif', Georgia, serif",
                 fontSize: `${noteFontSize}px`,
                 fontWeight: activeFont?.fontWeight ?? 400,
-                lineHeight: 1.4,
+                lineHeight: `${noteLineHeight}px`,
               }}
               data-testid="footnote-modal-body"
             >

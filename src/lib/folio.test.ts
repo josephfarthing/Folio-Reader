@@ -1506,6 +1506,10 @@ test('c_src/epub_bridge.c uses streaming XHTML extraction, chunked PDB finalizat
   assert.ok(luaSrc.includes('MODAL_FOOTNOTE <const> = 6'), 'Lua reader must define MODAL_FOOTNOTE');
   assert.ok(luaSrc.includes('ui.getPageFootnotes'), 'Lua reader must detect footnotes on current page');
   assert.ok(luaSrc.includes('ui.drawFootnoteModal'), 'Lua reader must render footnote popover card');
+  assert.ok(
+    luaSrc.includes('local bodyFont = readerFont or uiRegularFont'),
+    'Lua footnote popup must render in the active reading font regardless of size'
+  );
 
   const pdxinfo = fs.readFileSync(path.resolve(process.cwd(), 'source/pdxinfo'), 'utf-8');
   assert.match(pdxinfo, /version=1\.0\.24/);
@@ -1608,4 +1612,34 @@ test('parseEpubArrayBuffer extracts EPUB2 (Discworld-style) and EPUB3 footnotes,
   assert.equal(res3.parsed.notes[0].text, 'You can walk across it in a dry summer.');
 });
 
+test('Code review regression invariants across C, Lua, Python, and Web Simulator', () => {
+  const cSrc = fs.readFileSync(path.resolve(process.cwd(), 'c_src/epub_bridge.c'), 'utf-8');
+  assert.ok(cSrc.includes('leaf_block_depth'), 'C footnote resolver must track leaf prose block depth separately from wrapper <div>/<section>');
+  assert.ok(cSrc.includes('backlink_depth'), 'C footnote resolver must skip text inside explicit back-link anchors');
+  assert.ok(cSrc.includes('pd_write_all'), 'C EPUB finalizer must check pd->file->write return values');
+  assert.ok(cSrc.includes('unlink(active_job->out_pdb_path, 0)'), 'C EPUB finalizer must unlink incomplete .pdb files on write failure');
+  assert.ok(cSrc.includes('(uint32_t)EPUB_PDB_VERSION'), 'C EPUB header writer must serialize EPUB_PDB_VERSION macro');
+  assert.ok(!cSrc.includes('\\"v\\":4,'), 'C EPUB header writer must not hardcode literal "v":4');
 
+  const luaSrc = fs.readFileSync(path.resolve(process.cwd(), 'source/main.lua'), 'utf-8');
+  assert.ok(luaSrc.includes('uiBoldFont:drawText(titleStr, 28, 21 + my)'), 'Lua footnote modal title must use literal font:drawText for * / _ markers');
+  assert.ok(luaSrc.includes('bodyFont:drawText(fn.wrappedLines[i], viewX, drawY)'), 'Lua footnote modal body must use literal font:drawText');
+  assert.ok(luaSrc.includes('uiMetaFont:drawText(badgeLabel,'), 'Lua hidden footer footnote chip must use literal font:drawText');
+  assert.ok(luaSrc.includes('activeHudFont:drawText(badgeLabel,'), 'Lua visible footer footnote chip must use literal font:drawText');
+  assert.ok(luaSrc.includes('tostring(state.fontFamilyIdx) .. "|" .. tostring(state.fontSizeIdx)'), 'Lua footnote wrap cache key must read state.fontFamilyIdx/fontSizeIdx');
+  assert.ok(!luaSrc.includes('config.fontFamilyIdx'), 'Lua must not reference undefined config.fontFamilyIdx');
+  assert.ok(luaSrc.includes('local prevSig = getLayoutSignature()'), 'Lua adjustSettingOption must diff getLayoutSignature() before resetting pageLUT');
+  assert.ok(luaSrc.includes('12 built-in fonts'), 'Lua tutorial card must advertise 12 built-in fonts');
+
+  const tutorialTs = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/tutorialSteps.ts'), 'utf-8');
+  assert.ok(tutorialTs.includes('12 built-in fonts'), 'Web tutorialSteps.ts must advertise 12 built-in fonts');
+  assert.ok(tutorialTs.includes('[Right]'), 'Web tutorialSteps.ts must mention [Right] footnotes');
+
+  const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf-8');
+  assert.ok(appSrc.includes('currentTabIdx === resolvedShelves.folders.length + 1'), 'Library [A] tab check must use resolvedShelves.folders.length + 1');
+  assert.ok(appSrc.includes('saveProgressForBook(cleanName, 0, parsed.totalChars, true, true)'), 'EPUB import must save initial progress under cleanName');
+
+  const pySrc = fs.readFileSync(path.resolve(process.cwd(), 'build_pdb.py'), 'utf-8');
+  assert.ok(pySrc.includes('PDB_VERSION = 4'), 'build_pdb.py must emit Folio PDB v4');
+  assert.ok(pySrc.includes('resolve_footnote_body'), 'build_pdb.py must resolve footnotes into v4 header');
+});

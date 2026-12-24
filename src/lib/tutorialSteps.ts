@@ -20,9 +20,9 @@ export const TUTORIAL_STEPS: TutorialStep[] = [
   },
   {
     id: 'bookmarks',
-    title: 'Bookmarks & Skim',
-    body: 'Hold [B] for half a second to drop or remove a bookmark ribbon. Tap [Left] for Chapters & Bookmarks, or hold [Left] + Crank to Fast Skim.',
-    controlNote: 'Hold [B] Mark · Hold [Left]+Crank',
+    title: 'Bookmarks & Notes',
+    body: 'Hold [B] to toggle a bookmark ribbon. Tap [Left] for Chapters, hold [Left]+Crank to Skim, or tap [Right] to read page footnotes.',
+    controlNote: 'Hold [B] Mark · [Right] Notes',
   },
   {
     id: 'shelves',
@@ -33,7 +33,7 @@ export const TUTORIAL_STEPS: TutorialStep[] = [
   {
     id: 'typography',
     title: 'Fonts & Display',
-    body: 'Press Menu and choose Typography for 5 built-in fonts (24–46 px), margins, line spacing, hyphenation, Large HUD, and Dark Mode.',
+    body: 'Press Menu and choose Typography for 12 built-in fonts (24–46 px), margins, line spacing, hyphenation, Large HUD, and Dark Mode.',
     controlNote: 'Menu -> Typography',
   },
   {

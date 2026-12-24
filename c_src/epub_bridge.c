@@ -780,9 +780,12 @@ typedef struct {
     bool            in_ignored_block;
     int             target_file_idx;
     int             open_block_depth;   /* Current block nesting depth in target document */
+    int             leaf_block_depth;   /* Current leaf prose block depth (<p>, <li>, <dd>) */
+    int             backlink_depth;     /* Non-zero while inside a back-link <a> inside a note */
     bool            capturing;
     bool            waiting_for_block;  /* True when id sat on an empty anchor before <p> */
-    int             capture_end_depth;  /* Stop capturing when open_block_depth drops below this */
+    bool            capture_uses_leaf_depth; /* True when inline anchor sits inside <p>/<li>/<dd> */
+    int             capture_end_depth;  /* Stop capturing when tracked depth drops below this */
     int             capture_note_idx;   /* First FootnoteRef index matching active target_frag */
     char            capture_frag[MAX_NOTE_FRAG_LEN];
     char            capture_buf[MAX_NOTE_TEXT_LEN + 4];
@@ -799,6 +802,7 @@ typedef struct {
     SDFile*         in_tmp_file;
     char*           copy_buf;
     bool            finalizing;
+    bool            io_error;
     char            out_pdb_path[MAX_PATH_LEN];
     char            temp_txt_path[MAX_PATH_LEN];
     char            opf_dir[MAX_PATH_LEN];  /* Directory prefix of the OPF package (e.g. "OEBPS/") */
@@ -1726,6 +1730,16 @@ static bool is_note_block_close_tag(const char* t, size_t len) {
            tag_name_is(t, len, "/article") || tag_name_is(t, len, "/blockquote");
 }
 
+static bool is_note_leaf_block_open_tag(const char* t, size_t len) {
+    return tag_name_is(t, len, "p") || tag_name_is(t, len, "li") ||
+           tag_name_is(t, len, "dd");
+}
+
+static bool is_note_leaf_block_close_tag(const char* t, size_t len) {
+    return tag_name_is(t, len, "/p") || tag_name_is(t, len, "/li") ||
+           tag_name_is(t, len, "/dd");
+}
+
 /* Returns true if `raw` (trimmed) looks like a short footnote marker:
  * `*`, `**`, `†`, `‡`, `1`, `12`, `[1]`, `(1)`, `(*)`, `fn1`, `¹`, etc. */
 static bool is_short_footnote_marker(const char* raw, bool in_sup) {
@@ -2434,8 +2448,14 @@ static void step_stream_spine_chapter(EpubJob* job) {
 
     xs_flush(job, ctx);
     if (!ctx->io_error) {
-        pd->file->write(job->temp_txt_file, "\n\n", 2);
-        job->total_bytes_written += ctx->bytes_emitted_this_spine + 2;
+        if (pd->file->write(job->temp_txt_file, "\n\n", 2) != 2) {
+            ctx->io_error = true;
+        } else {
+            job->total_bytes_written += ctx->bytes_emitted_this_spine + 2;
+        }
+    }
+    if (ctx->io_error) {
+        job->io_error = true;
     }
     job->current_spine_idx++;
 }
@@ -2444,7 +2464,8 @@ static void step_stream_spine_chapter(EpubJob* job) {
  * 4C. POST-SPINE STREAMING FOOTNOTE TARGET RESOLVER
  * ========================================================================== */
 static void nr_append_text(NoteResolveCtx* ctx, const char* seq, int seq_len) {
-    if (!ctx->capturing || ctx->waiting_for_block || ctx->in_ignored_block || seq_len <= 0) return;
+    if (!ctx->capturing || ctx->waiting_for_block || ctx->in_ignored_block ||
+        ctx->backlink_depth > 0 || seq_len <= 0) return;
     if (seq_len == 1 && (unsigned char)seq[0] >= 1 && (unsigned char)seq[0] <= 6) return;
 
     if (seq_len == 1 && (seq[0] == ' ' || seq[0] == '\t' || seq[0] == '\r' || seq[0] == '\n')) {
@@ -2532,6 +2553,34 @@ static void nr_commit_capture(EpubJob* job, NoteResolveCtx* ctx) {
 
     char out_tmp[MAX_NOTE_TEXT_LEN + 8];
     if (final_len > MAX_NOTE_TEXT_LEN) final_len = MAX_NOTE_TEXT_LEN;
+    if (ctx->capture_truncated) {
+        size_t max_body = (MAX_NOTE_TEXT_LEN > 3) ? (MAX_NOTE_TEXT_LEN - 3) : 0;
+        if (final_len > max_body) {
+            final_len = max_body;
+        }
+        /* Ensure we never leave a truncated multi-byte UTF-8 sequence at p[0..final_len-1]
+         * (either from max_body clamping or from nr_append_text hitting MAX_NOTE_TEXT_LEN
+         * mid-character while streaming raw UTF-8 bytes). */
+        if (final_len > 0) {
+            size_t back = final_len;
+            while (back > 0 && (((unsigned char)p[back - 1] & 0xC0) == 0x80)) {
+                back--;
+            }
+            if (back > 0) {
+                unsigned char lead = (unsigned char)p[back - 1];
+                size_t expected = 1;
+                if ((lead & 0xE0) == 0xC0) expected = 2;
+                else if ((lead & 0xF0) == 0xE0) expected = 3;
+                else if ((lead & 0xF8) == 0xF0) expected = 4;
+                if (final_len - (back - 1) < expected) {
+                    final_len = back - 1;
+                }
+            }
+        }
+        while (final_len > 0 && (p[final_len - 1] == ' ' || p[final_len - 1] == '\n')) {
+            final_len--;
+        }
+    }
     memcpy(out_tmp, p, final_len);
     if (ctx->capture_truncated && final_len + 3 <= MAX_NOTE_TEXT_LEN) {
         out_tmp[final_len++] = '.';
@@ -2593,11 +2642,15 @@ static void nr_handle_tag(EpubJob* job, NoteResolveCtx* ctx) {
 
     bool is_block_open = (t[0] != '/' && is_note_block_open_tag(t, tag_len));
     bool is_block_close = (t[0] == '/' && is_note_block_close_tag(t, tag_len));
+    bool is_leaf_open = (t[0] != '/' && is_note_leaf_block_open_tag(t, tag_len));
+    bool is_leaf_close = (t[0] == '/' && is_note_leaf_block_close_tag(t, tag_len));
 
     if (is_block_open && !is_self_closing) {
         ctx->open_block_depth++;
+        if (is_leaf_open) ctx->leaf_block_depth++;
         if (ctx->capturing && ctx->waiting_for_block) {
             ctx->waiting_for_block = false;
+            ctx->capture_uses_leaf_depth = false;
             ctx->capture_end_depth = ctx->open_block_depth;
         }
     }
@@ -2637,17 +2690,37 @@ static void nr_handle_tag(EpubJob* job, NoteResolveCtx* ctx) {
 
             if (is_block_open && !is_self_closing) {
                 ctx->waiting_for_block = false;
+                ctx->capture_uses_leaf_depth = false;
                 ctx->capture_end_depth = ctx->open_block_depth;
-            } else if (ctx->open_block_depth > 0) {
-                /* Inline anchor inside an open <p>/<li>/<aside>/<div> */
+            } else if (ctx->leaf_block_depth > 0) {
+                /* Inline anchor inside an open <p>/<li>/<dd> prose block */
                 ctx->waiting_for_block = false;
-                ctx->capture_end_depth = ctx->open_block_depth;
+                ctx->capture_uses_leaf_depth = true;
+                ctx->capture_end_depth = ctx->leaf_block_depth;
             } else {
-                /* Empty anchor placed right before the footnote <p> block */
+                /* Empty anchor placed right before the footnote <p> block (even inside a wrapper <div>/<section>) */
                 ctx->waiting_for_block = true;
+                ctx->capture_uses_leaf_depth = false;
                 ctx->capture_end_depth = 1;
             }
         }
+
+        /* Skip text inside explicit back-link anchors (e.g. <a epub:type="backlink">Back</a>) */
+        if (!is_self_closing && tag_name_is(t, tag_len, "a")) {
+            char ep_type[64] = {0};
+            char role_val[64] = {0};
+            char cls_val[96] = {0};
+            extract_xml_attr(t, tag_end, "epub:type", ep_type, sizeof(ep_type));
+            extract_xml_attr(t, tag_end, "role", role_val, sizeof(role_val));
+            extract_xml_attr(t, tag_end, "class", cls_val, sizeof(cls_val));
+            if (str_has_token(ep_type, "backlink") ||
+                str_iequals(role_val, "doc-backlink") ||
+                (str_ifind(cls_val, "backlink") != NULL)) {
+                ctx->backlink_depth++;
+            }
+        }
+    } else if (tag_name_is(t, tag_len, "/a")) {
+        if (ctx->backlink_depth > 0) ctx->backlink_depth--;
     }
 
     if (ctx->capturing && !ctx->waiting_for_block &&
@@ -2662,8 +2735,12 @@ static void nr_handle_tag(EpubJob* job, NoteResolveCtx* ctx) {
 
     if (is_block_close) {
         if (ctx->open_block_depth > 0) ctx->open_block_depth--;
-        if (ctx->capturing && !ctx->waiting_for_block && ctx->open_block_depth < ctx->capture_end_depth) {
-            nr_commit_capture(job, ctx);
+        if (is_leaf_close && ctx->leaf_block_depth > 0) ctx->leaf_block_depth--;
+        if (ctx->capturing && !ctx->waiting_for_block) {
+            int tracked_depth = ctx->capture_uses_leaf_depth ? ctx->leaf_block_depth : ctx->open_block_depth;
+            if (tracked_depth < ctx->capture_end_depth) {
+                nr_commit_capture(job, ctx);
+            }
         }
     }
 }
@@ -2724,10 +2801,12 @@ reprocess_nr:
             break;
         case XS_TAG_DQUOTE:
             if (ctx->tag_len + 1 < XHTML_TAG_BUF_MAX) ctx->tag_buf[ctx->tag_len++] = c;
+            else ctx->tag_overflow = true;
             if (c == '"') ctx->mode = XS_TAG;
             break;
         case XS_TAG_SQUOTE:
             if (ctx->tag_len + 1 < XHTML_TAG_BUF_MAX) ctx->tag_buf[ctx->tag_len++] = c;
+            else ctx->tag_overflow = true;
             if (c == '\'') ctx->mode = XS_TAG;
             break;
         case XS_COMMENT:
@@ -2820,13 +2899,19 @@ static void step_resolve_footnote_file(EpubJob* job) {
     job->current_note_target_idx++;
 }
 
-static void write_json_escaped(SDFile* f, const char* s, size_t len) {
+static bool pd_write_all(SDFile* f, const void* buf, size_t len) {
+    if (len == 0) return true;
+    if (!f) return false;
+    return pd->file->write(f, buf, (unsigned int)len) == (int)len;
+}
+
+static bool write_json_escaped(SDFile* f, const char* s, size_t len) {
     char buf[256];
     size_t w = 0;
     for (size_t i = 0; i < len; i++) {
         unsigned char c = (unsigned char)s[i];
         if (w + 4 >= sizeof(buf)) {
-            pd->file->write(f, buf, (unsigned int)w);
+            if (!pd_write_all(f, buf, w)) return false;
             w = 0;
         }
         if (c == '"' || c == '\\') {
@@ -2841,7 +2926,8 @@ static void write_json_escaped(SDFile* f, const char* s, size_t len) {
             buf[w++] = (char)c;
         }
     }
-    if (w > 0) pd->file->write(f, buf, (unsigned int)w);
+    if (w > 0 && !pd_write_all(f, buf, w)) return false;
+    return true;
 }
 
 /**
@@ -3034,6 +3120,14 @@ static int l_step_epub_index(lua_State* L) {
 
     if (active_job->current_spine_idx < active_job->spine_count) {
         step_stream_spine_chapter(active_job);
+        if (active_job->io_error) {
+            int total = active_job->spine_count;
+            cleanup_active_job();
+            pd->lua->pushBool(1);
+            pd->lua->pushInt(total);
+            pd->lua->pushInt(total);
+            return 3;
+        }
         pd->lua->pushBool(0);
         pd->lua->pushInt(active_job->current_spine_idx);
         pd->lua->pushInt(active_job->spine_count);
@@ -3095,6 +3189,11 @@ static int l_step_epub_index(lua_State* L) {
 
         if (!active_job->out_pdb_file || !active_job->in_tmp_file) {
             int total = active_job->spine_count;
+            if (active_job->out_pdb_file) {
+                pd->file->close(active_job->out_pdb_file);
+                active_job->out_pdb_file = NULL;
+                pd->file->unlink(active_job->out_pdb_path, 0);
+            }
             cleanup_active_job();
             pd->lua->pushBool(1);
             pd->lua->pushInt(total);
@@ -3102,11 +3201,15 @@ static int l_step_epub_index(lua_State* L) {
             return 3;
         }
 
-        const char* header_start = "{\"v\":4,\"chapters\":[";
-        pd->file->write(active_job->out_pdb_file, header_start, (unsigned int)strlen(header_start));
+        char header_start[48];
+        size_t hlen = 0;
+        hlen = buf_append_str(header_start, hlen, sizeof(header_start), "{\"v\":");
+        hlen = buf_append_uint(header_start, hlen, sizeof(header_start), (uint32_t)EPUB_PDB_VERSION);
+        hlen = buf_append_str(header_start, hlen, sizeof(header_start), ",\"chapters\":[");
+        bool write_ok = pd_write_all(active_job->out_pdb_file, header_start, hlen);
 
         char entry_buf[192];
-        for (int i = 0; i < active_job->chapter_count; i++) {
+        for (int i = 0; write_ok && i < active_job->chapter_count; i++) {
             for (char* c = active_job->chapters[i].title; *c; c++) {
                 if (*c == '"' || *c == '\\' || (unsigned char)*c < 32) *c = ' ';
             }
@@ -3117,35 +3220,38 @@ static int l_step_epub_index(lua_State* L) {
             n = buf_append_str(entry_buf, n, sizeof(entry_buf), "\",\"index\":");
             n = buf_append_uint(entry_buf, n, sizeof(entry_buf), active_job->chapters[i].byte_index);
             n = buf_append_str(entry_buf, n, sizeof(entry_buf), "}");
-            if (n > 0) pd->file->write(active_job->out_pdb_file, entry_buf, (unsigned int)n);
+            if (n > 0) write_ok = pd_write_all(active_job->out_pdb_file, entry_buf, n);
         }
 
         /* Serialize resolved footnotes into compact JSON array `"notes":[{"pos":...,"mark":"...","text":"..."}]` */
         int emitted_notes = 0;
-        for (int i = 0; i < active_job->note_count; i++) {
+        for (int i = 0; write_ok && i < active_job->note_count; i++) {
             FootnoteRef* r = &active_job->notes[i];
             if (r->text_len == 0 || !active_job->note_arena) continue;
             if (emitted_notes == 0) {
                 const char* notes_open = "],\"notes\":[";
-                pd->file->write(active_job->out_pdb_file, notes_open, (unsigned int)strlen(notes_open));
+                write_ok = pd_write_all(active_job->out_pdb_file, notes_open, strlen(notes_open));
             } else {
-                pd->file->write(active_job->out_pdb_file, ",", 1);
+                write_ok = pd_write_all(active_job->out_pdb_file, ",", 1);
             }
+            if (!write_ok) break;
             size_t n = 0;
             n = buf_append_str(entry_buf, n, sizeof(entry_buf), "{\"pos\":");
             n = buf_append_uint(entry_buf, n, sizeof(entry_buf), r->pos);
             n = buf_append_str(entry_buf, n, sizeof(entry_buf), ",\"mark\":\"");
-            pd->file->write(active_job->out_pdb_file, entry_buf, (unsigned int)n);
-            write_json_escaped(active_job->out_pdb_file, r->mark, strlen(r->mark));
             const char* mid = "\",\"text\":\"";
-            pd->file->write(active_job->out_pdb_file, mid, (unsigned int)strlen(mid));
-            write_json_escaped(active_job->out_pdb_file, active_job->note_arena + r->text_off, r->text_len);
-            pd->file->write(active_job->out_pdb_file, "\"}", 2);
+            write_ok = pd_write_all(active_job->out_pdb_file, entry_buf, n) &&
+                       write_json_escaped(active_job->out_pdb_file, r->mark, strlen(r->mark)) &&
+                       pd_write_all(active_job->out_pdb_file, mid, strlen(mid)) &&
+                       write_json_escaped(active_job->out_pdb_file, active_job->note_arena + r->text_off, r->text_len) &&
+                       pd_write_all(active_job->out_pdb_file, "\"}", 2);
             emitted_notes++;
         }
 
         const char* header_end = "]}\n---PDB---\n";
-        pd->file->write(active_job->out_pdb_file, header_end, (unsigned int)strlen(header_end));
+        if (write_ok) {
+            write_ok = pd_write_all(active_job->out_pdb_file, header_end, strlen(header_end));
+        }
 
         if (active_job->chapters) {
             pd_free(active_job->chapters);
@@ -3166,23 +3272,65 @@ static int l_step_epub_index(lua_State* L) {
             active_job->note_arena_cap = 0;
         }
 
+        if (!write_ok) {
+            int total = active_job->spine_count;
+            pd->file->close(active_job->out_pdb_file);
+            active_job->out_pdb_file = NULL;
+            pd->file->unlink(active_job->out_pdb_path, 0);
+            cleanup_active_job();
+            pd->lua->pushBool(1);
+            pd->lua->pushInt(total);
+            pd->lua->pushInt(total);
+            return 3;
+        }
+
         active_job->copy_buf = (char*)pd_malloc(FINAL_COPY_IO_BUF);
+        if (!active_job->copy_buf) {
+            int total = active_job->spine_count;
+            pd->file->close(active_job->out_pdb_file);
+            active_job->out_pdb_file = NULL;
+            pd->file->unlink(active_job->out_pdb_path, 0);
+            cleanup_active_job();
+            pd->lua->pushBool(1);
+            pd->lua->pushInt(total);
+            pd->lua->pushInt(total);
+            return 3;
+        }
         active_job->finalizing = true;
     }
 
     size_t copied_this_frame = 0;
-    bool eof_reached = (active_job->copy_buf == NULL);
+    bool eof_reached = false;
+    bool copy_ok = true;
     while (!eof_reached && copied_this_frame < FINAL_COPY_CHUNK_BYTES) {
         int bytes_read = pd->file->read(active_job->in_tmp_file, active_job->copy_buf, FINAL_COPY_IO_BUF);
-        if (bytes_read <= 0) {
+        if (bytes_read < 0) {
+            copy_ok = false;
+            break;
+        }
+        if (bytes_read == 0) {
             eof_reached = true;
             break;
         }
-        pd->file->write(active_job->out_pdb_file, active_job->copy_buf, (unsigned int)bytes_read);
+        if (!pd_write_all(active_job->out_pdb_file, active_job->copy_buf, (size_t)bytes_read)) {
+            copy_ok = false;
+            break;
+        }
         copied_this_frame += (size_t)bytes_read;
     }
 
     int total = active_job->spine_count;
+    if (!copy_ok) {
+        pd->file->close(active_job->out_pdb_file);
+        active_job->out_pdb_file = NULL;
+        pd->file->unlink(active_job->out_pdb_path, 0);
+        cleanup_active_job();
+        pd->lua->pushBool(1);
+        pd->lua->pushInt(total);
+        pd->lua->pushInt(total);
+        return 3;
+    }
+
     if (!eof_reached) {
         pd->lua->pushBool(0);
         pd->lua->pushInt(total);

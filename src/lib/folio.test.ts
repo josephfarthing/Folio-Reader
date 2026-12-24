@@ -1512,8 +1512,8 @@ test('c_src/epub_bridge.c uses streaming XHTML extraction, chunked PDB finalizat
   );
 
   const pdxinfo = fs.readFileSync(path.resolve(process.cwd(), 'source/pdxinfo'), 'utf-8');
-  assert.match(pdxinfo, /version=1\.0\.24/);
-  assert.match(pdxinfo, /buildNumber=24/);
+  assert.match(pdxinfo, /version=1\.0\.25/);
+  assert.match(pdxinfo, /buildNumber=25/);
 });
 
 test('parseEpubArrayBuffer extracts EPUB2 (Discworld-style) and EPUB3 footnotes, skips back-links, and round-trips through parseBookContent', async () => {

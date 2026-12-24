@@ -1057,6 +1057,7 @@ typedef struct {
     NoteResolveCtx* resolve_ctx;            /* Reusable ~20 KB streaming footnote resolver context */
     mz_zip_reader_extract_iter_state* active_iter; /* Open ZIP stream for multi-frame giant chapters */
     uint32_t        total_bytes_written;    /* 1-based offset into PDB text body (matches Lua string indices) */
+    uint32_t        final_copied_bytes;     /* Bytes copied from temp file into final PDB during finalization */
 } EpubJob;
 
 static EpubJob* active_job = NULL;
@@ -3767,21 +3768,29 @@ static int l_begin_epub_index(lua_State* L) {
     return 2;
 }
 
+static int push_step_result(int done, int curr, int total, const char* phase) {
+    if (total < 1) total = 1;
+    if (curr < 0) curr = 0;
+    if (curr > total) curr = total;
+    pd->lua->pushBool(done);
+    pd->lua->pushInt(curr);
+    pd->lua->pushInt(total);
+    pd->lua->pushString(phase);
+    return 4;
+}
+
 /**
- * Advances the active EPUB indexing job by one spine document per call. Once all
- * spine items are streamed to `<out>.tmp`, transitions into chunked multi-frame
- * finalization (256 KB/frame) writing the JSON chapter header + `\n---PDB---\n`
- * + `.tmp` body into `out_pdb_path` and unlinking `.tmp` on completion.
+ * Advances the active EPUB indexing job by one spine document, footnote file,
+ * inline image, or 256 KB finalization copy chunk per frame so Playdate's UI
+ * progress bar stays smooth and responsive across all stages.
  *
- * Lua signature: local done, currentChapter, totalChapters = folio_c.stepEpubIndex()
+ * Lua signature: local done, curr, total, phase = folio_c.stepEpubIndex()
+ *   phase: "chapters" | "notes" | "images" | "finalizing" | "done"
  */
 static int l_step_epub_index(lua_State* L) {
     (void)L;
     if (!active_job) {
-        pd->lua->pushBool(1);
-        pd->lua->pushInt(0);
-        pd->lua->pushInt(0);
-        return 3;
+        return push_step_result(1, 1, 1, "done");
     }
 
     if (active_job->current_spine_idx < active_job->spine_count) {
@@ -3789,33 +3798,21 @@ static int l_step_epub_index(lua_State* L) {
         if (active_job->io_error) {
             int total = active_job->spine_count;
             cleanup_active_job();
-            pd->lua->pushBool(1);
-            pd->lua->pushInt(total);
-            pd->lua->pushInt(total);
-            return 3;
+            return push_step_result(1, total, total, "done");
         }
-        pd->lua->pushBool(0);
-        pd->lua->pushInt(active_job->current_spine_idx);
-        pd->lua->pushInt(active_job->spine_count);
-        return 3;
+        return push_step_result(0, active_job->current_spine_idx, active_job->spine_count, "chapters");
     }
 
     if (active_job->note_target_count > 0 &&
         active_job->current_note_target_idx < active_job->note_target_count) {
         step_resolve_footnote_file(active_job);
-        pd->lua->pushBool(0);
-        pd->lua->pushInt(active_job->spine_count);
-        pd->lua->pushInt(active_job->spine_count);
-        return 3;
+        return push_step_result(0, active_job->current_note_target_idx, active_job->note_target_count, "notes");
     }
 
     if (active_job->image_count > 0 &&
         active_job->current_image_idx < active_job->image_count) {
         step_encode_book_image(active_job);
-        pd->lua->pushBool(0);
-        pd->lua->pushInt(active_job->spine_count);
-        pd->lua->pushInt(active_job->spine_count);
-        return 3;
+        return push_step_result(0, active_job->current_image_idx, active_job->image_count, "images");
     }
 
     if (!active_job->finalizing) {
@@ -3870,10 +3867,7 @@ static int l_step_epub_index(lua_State* L) {
                 pd->file->unlink(active_job->out_pdb_path, 0);
             }
             cleanup_active_job();
-            pd->lua->pushBool(1);
-            pd->lua->pushInt(total);
-            pd->lua->pushInt(total);
-            return 3;
+            return push_step_result(1, total, total, "done");
         }
 
         char header_start[48];
@@ -3997,10 +3991,7 @@ static int l_step_epub_index(lua_State* L) {
             active_job->out_pdb_file = NULL;
             pd->file->unlink(active_job->out_pdb_path, 0);
             cleanup_active_job();
-            pd->lua->pushBool(1);
-            pd->lua->pushInt(total);
-            pd->lua->pushInt(total);
-            return 3;
+            return push_step_result(1, total, total, "done");
         }
 
         active_job->copy_buf = (char*)pd_malloc(FINAL_COPY_IO_BUF);
@@ -4010,11 +4001,9 @@ static int l_step_epub_index(lua_State* L) {
             active_job->out_pdb_file = NULL;
             pd->file->unlink(active_job->out_pdb_path, 0);
             cleanup_active_job();
-            pd->lua->pushBool(1);
-            pd->lua->pushInt(total);
-            pd->lua->pushInt(total);
-            return 3;
+            return push_step_result(1, total, total, "done");
         }
+        active_job->final_copied_bytes = 0;
         active_job->finalizing = true;
     }
 
@@ -4037,6 +4026,7 @@ static int l_step_epub_index(lua_State* L) {
         }
         copied_this_frame += (size_t)bytes_read;
     }
+    active_job->final_copied_bytes += (uint32_t)copied_this_frame;
 
     int total = active_job->spine_count;
     if (!copy_ok) {
@@ -4044,24 +4034,19 @@ static int l_step_epub_index(lua_State* L) {
         active_job->out_pdb_file = NULL;
         pd->file->unlink(active_job->out_pdb_path, 0);
         cleanup_active_job();
-        pd->lua->pushBool(1);
-        pd->lua->pushInt(total);
-        pd->lua->pushInt(total);
-        return 3;
+        return push_step_result(1, total, total, "done");
     }
 
     if (!eof_reached) {
-        pd->lua->pushBool(0);
-        pd->lua->pushInt(total);
-        pd->lua->pushInt(total);
-        return 3;
+        int copy_total = (active_job->total_bytes_written > 1)
+            ? (int)(active_job->total_bytes_written - 1)
+            : 1;
+        int copy_curr = (int)active_job->final_copied_bytes;
+        return push_step_result(0, copy_curr, copy_total, "finalizing");
     }
 
     cleanup_active_job();
-    pd->lua->pushBool(1);
-    pd->lua->pushInt(total);
-    pd->lua->pushInt(total);
-    return 3;
+    return push_step_result(1, total, total, "done");
 }
 
 /* ==========================================================================

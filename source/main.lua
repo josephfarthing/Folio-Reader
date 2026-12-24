@@ -326,7 +326,7 @@ local settingsScrollTop = 1
 local tutorialStep = 1
 
 local indexingBook = nil
-local indexProgress = { curr = 0, total = 1 }
+local indexProgress = { curr = 0, total = 1, phase = "chapters" }
 
 ----------------------------------------------------------------------
 -- 3B. SELF-EXPIRING 50Hz MICRO-ANIMATION ENGINE (ZERO IDLE SPI)
@@ -2315,9 +2315,6 @@ local function parsePdbChaptersOnly(file)
     local chunks = {}
     local prevTail = ""
     local totalRead = 0
-    local foundChapters = false
-    local foundNotes = false
-    local foundImages = false
     local chaptersJson = nil
     local notesJson = nil
     local imagesJson = nil
@@ -2329,24 +2326,31 @@ local function parsePdbChaptersOnly(file)
         if not bracketStart then return nil end
         local depth = 0
         local inStr = false
-        local esc = false
-        for i = bracketStart, #probe do
-            local b = byte(probe, i)
-            if esc then
-                esc = false
-            elseif b == 92 and inStr then -- '\'
-                esc = true
-            elseif b == 34 then -- '"'
-                inStr = not inStr
-            elseif not inStr then
-                if b == 91 then -- '['
+        local pos = bracketStart
+        local len = #probe
+        while pos <= len do
+            local hit = find(probe, inStr and '[\\"]' or '["%[%]]', pos)
+            if not hit then return nil end
+            local b = byte(probe, hit)
+            if inStr then
+                if b == 92 then -- '\': skip escaped next byte
+                    pos = hit + 2
+                else -- '"': closing quote
+                    inStr = false
+                    pos = hit + 1
+                end
+            else
+                if b == 34 then -- '"': opening quote
+                    inStr = true
+                elseif b == 91 then -- '['
                     depth = depth + 1
                 elseif b == 93 then -- ']'
                     depth = depth - 1
                     if depth == 0 then
-                        return sub(probe, bracketStart, i)
+                        return sub(probe, bracketStart, hit)
                     end
                 end
+                pos = hit + 1
             end
         end
         return nil
@@ -2365,7 +2369,7 @@ local function parsePdbChaptersOnly(file)
             sepPos = (chunkStart - #prevTail) + s - 1
         end
 
-        if (not foundChapters or not foundNotes or not foundImages) and totalRead <= 1024 * 1024 then
+        if totalRead <= 1024 * 1024 then
             if sepPos then
                 local keepLen = sepPos - (chunkStart - 1)
                 if keepLen > 0 then
@@ -2373,31 +2377,6 @@ local function parsePdbChaptersOnly(file)
                 end
             else
                 insert(chunks, c)
-            end
-            local probe = table.concat(chunks)
-            if not foundChapters then
-                local cj = extractJsonArray(probe, '"chapters"%s*:%s*%[')
-                if cj then
-                    chaptersJson = cj
-                    foundChapters = true
-                end
-            end
-            if not foundNotes then
-                local nj = extractJsonArray(probe, '"notes"%s*:%s*%[')
-                if nj then
-                    notesJson = nj
-                    foundNotes = true
-                end
-            end
-            if not foundImages then
-                local ij = extractJsonArray(probe, '"images"%s*:%s*%[')
-                if ij then
-                    imagesJson = ij
-                    foundImages = true
-                end
-            end
-            if foundChapters and foundNotes and foundImages then
-                chunks = {}
             end
         elseif chunks and #chunks > 0 then
             chunks = {}
@@ -2407,7 +2386,16 @@ local function parsePdbChaptersOnly(file)
         prevTail = sub(c, -16)
     end
 
-    chunks = nil
+    if chunks and #chunks > 0 then
+        local probe = table.concat(chunks)
+        chunks = nil
+        chaptersJson = extractJsonArray(probe, '"chapters"%s*:%s*%[')
+        notesJson = extractJsonArray(probe, '"notes"%s*:%s*%[')
+        imagesJson = extractJsonArray(probe, '"images"%s*:%s*%[')
+        probe = nil
+    else
+        chunks = nil
+    end
     collectgarbage("collect")
 
     if chaptersJson then
@@ -3043,6 +3031,7 @@ local function openBook(book, forceReindex)
                 indexingBook = { book = book, cachePath = cachePath, epubSize = epubSize }
                 indexProgress.curr = 0
                 indexProgress.total = max(1, totalOrErr)
+                indexProgress.phase = "chapters"
                 scene = SCENE_INDEXING
                 return
             else
@@ -4269,24 +4258,42 @@ function pd.update()
 
     if scene == SCENE_INDEXING then
         lastActivityMs = now
-        local done, curr, total = folio_c.stepEpubIndex()
+        local done, curr, total, phase = folio_c.stepEpubIndex()
         indexProgress.curr = curr
         indexProgress.total = max(1, total)
+        indexProgress.phase = phase or (((not done) and curr >= total) and "finalizing" or "chapters")
 
         gfx.clear(gfx.kColorWhite)
         setUiFont()
-        if (not done) and indexProgress.curr >= indexProgress.total then
-            gfx.drawTextAligned("*Finalizing Book*", SCREEN_W / 2, 76, kTextAlignment.center)
-        else
-            gfx.drawTextAligned("*Indexing EPUB*", SCREEN_W / 2, 76, kTextAlignment.center)
+        local heading = "*Indexing EPUB*"
+        local subLabel = format("Chapter %d of %d", min(indexProgress.curr, indexProgress.total), indexProgress.total)
+        if done or indexProgress.phase == "done" then
+            heading = "*Opening Book*"
+            subLabel = "Ready"
+        elseif indexProgress.phase == "notes" then
+            heading = "*Resolving Footnotes*"
+            subLabel = format("Note section %d of %d", min(indexProgress.curr, indexProgress.total), indexProgress.total)
+        elseif indexProgress.phase == "images" then
+            heading = "*Processing Images*"
+            subLabel = format("Image %d of %d", min(indexProgress.curr, indexProgress.total), indexProgress.total)
+        elseif indexProgress.phase == "finalizing" then
+            heading = "*Finalizing Book*"
+            local pct = floor((min(indexProgress.curr, indexProgress.total) / indexProgress.total) * 100)
+            subLabel = format("Saving book (%d%%)", pct)
         end
-        gfx.drawTextInRect(indexingBook.book.title, 32, 106, 336, 26, nil, "...", kTextAlignment.center)
+
+        gfx.drawTextAligned(heading, SCREEN_W / 2, 70, kTextAlignment.center)
+        gfx.drawTextInRect(indexingBook.book.title, 32, 100, 336, 26, nil, "...", kTextAlignment.center)
 
         local barW = 268
         local barX = (SCREEN_W - barW) / 2
-        gfx.drawRoundRect(barX, 144, barW, 16, 4)
+        gfx.drawRoundRect(barX, 138, barW, 16, 4)
         local fillW = floor((min(indexProgress.curr, indexProgress.total) / indexProgress.total) * (barW - 4))
-        if fillW > 0 then gfx.fillRoundRect(barX + 2, 146, fillW, 12, 3) end
+        if fillW > 0 then gfx.fillRoundRect(barX + 2, 140, fillW, 12, 3) end
+
+        setUiMetaFont()
+        gfx.drawTextAligned(subLabel, SCREEN_W / 2, 164, kTextAlignment.center)
+        setUiFont()
 
         if done then
             if pd.file.exists(indexingBook.cachePath) then

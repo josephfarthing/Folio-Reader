@@ -90,7 +90,7 @@ local MODAL_ALERT <const>    = 4
 local MODAL_TUTORIAL <const> = 5
 local MODAL_FOOTNOTE <const> = 6
 local TUTORIAL_STEP_COUNT <const> = 6
-local EPUB_CACHE_VERSION <const> = 4
+local EPUB_CACHE_VERSION <const> = 5
 local LIB_SORT_AZ <const> = 1
 local LIB_SORT_RECENT <const> = 2
 
@@ -276,6 +276,7 @@ local bookLength = 0
 local textStartOffset = 0 -- Byte offset where text (PDB) or frame 1 (XTC1) begins in `bookFile`
 local chapters = {}       -- Ordered `{ title, index }` array (1-based byte offset or page number)
 local footnotes = {}      -- Ordered `{ pos, mark, text }` array (1-based byte offset in reflowable books)
+local bookImages = {}     -- Ordered `{ w, h, b }` array (1-based ID matching `\6IMG:<id>` inline markers)
 
 -- 3-Buffer 1-Bit Page Cache (3 * 11.2KB = ~33.6KB RAM).
 -- Turning a page rotates these 3 references in O(1) without allocating new `LCDBitmap`s.
@@ -1419,7 +1420,7 @@ local function isStartAfterHeadingOrBreak(startByte)
     if startIdx < 1 then startIdx = 1 end
 
     local prevLine = match(sub(prev, startIdx, endIdx), "^%s*(.-)%s*$")
-    return isHeadingText(prevLine) or isSceneBreakText(prevLine)
+    return isHeadingText(prevLine) or isSceneBreakText(prevLine) or (sub(prevLine, 1, 5) == "\6IMG:")
 end
 
 local function wrapCenteredHeadingLines(text, maxW, font)
@@ -1752,6 +1753,83 @@ function renderPageToBuffer(startByte, targetImage, stopBeforeByte, lineLog)
                             if afterNl then bytePos = afterNl + 1 end
                             isNewParagraph = true
                             suppressNextIndent = true
+                            handledBlock = true
+                        end
+                    elseif sub(trimmed, 1, 5) == "\6IMG:" then
+                        local imgIdStr, imgAlt = match(trimmed, "^\6IMG:(%d+)|?(.*)$")
+                        local imgId = tonumber(imgIdStr)
+                        local img = imgId and bookImages[imgId] or nil
+                        if img and img.w and img.h and img.w > 0 and img.h > 0 and img.b and #img.b > 0 then
+                            local topPad = (cursorY > config.marginY) and 6 or 0
+                            local botPad = 6
+                            if cursorY > config.marginY and (cursorY + topPad + img.h > maxH) then
+                                break
+                            end
+                            if lineLog then
+                                insert(lineLog, {
+                                    startByte = startByte + bytePos - 1,
+                                    height = img.h + botPad,
+                                    topPad = 6
+                                })
+                            end
+                            cursorY = cursorY + topPad
+                            if doDraw then
+                                local drawX = floor((SCREEN_W - img.w) / 2)
+                                local blitted = false
+                                if folio_c and folio_c.blitPdbImage then
+                                    blitted = folio_c.blitPdbImage(img.b, img.w, img.h, targetBuffer, drawX, cursorY)
+                                end
+                                if not blitted then
+                                    gfx.drawRect(drawX, cursorY, img.w, img.h)
+                                    local label = (imgAlt and #imgAlt > 0) and sanitizeDisplayText(imgAlt) or "[Image]"
+                                    gfx.drawTextInRect(label, drawX + 6, cursorY + max(4, floor((img.h - lineHeight) / 2)), max(20, img.w - 12), lineHeight, nil, "...", kTextAlignment.center)
+                                end
+                                if #meta.snippet < 36 then
+                                    local sn = (imgAlt and #imgAlt > 0) and sanitizeDisplayText(imgAlt) or "[Image]"
+                                    meta.snippet = meta.snippet .. (#meta.snippet > 0 and " " or "") .. sn
+                                end
+                            end
+                            cursorY = cursorY + img.h + botPad
+                            cursorX = config.marginX
+                            bytePos = lineEnd + 1
+                            local _, afterNl = find(rawChunk, "^\r?\n", bytePos)
+                            if afterNl then bytePos = afterNl + 1 end
+                            isNewParagraph = true
+                            suppressNextIndent = true
+                            handledBlock = true
+                        elseif imgAlt and #imgAlt > 0 then
+                            local cap = "[" .. sanitizeDisplayText(imgAlt) .. "]"
+                            local capFont = readerItalicFont or readerFont
+                            local capLines = wrapCenteredHeadingLines(cap, maxLineW, capFont)
+                            if #capLines > 0 then
+                                local neededH = #capLines * lineHeight
+                                if cursorY > config.marginY and (cursorY + neededH > maxH) then
+                                    break
+                                end
+                                if lineLog then
+                                    insert(lineLog, { startByte = startByte + bytePos - 1, height = neededH })
+                                end
+                                for ci = 1, #capLines do
+                                    if cursorY + lastLineH > maxH then break end
+                                    if doDraw then
+                                        local cw = capFont:getTextWidth(capLines[ci])
+                                        capFont:drawText(capLines[ci], floor((SCREEN_W - cw) / 2), cursorY)
+                                    end
+                                    cursorY = cursorY + lineHeight
+                                end
+                            end
+                            cursorX = config.marginX
+                            bytePos = lineEnd + 1
+                            local _, afterNl = find(rawChunk, "^\r?\n", bytePos)
+                            if afterNl then bytePos = afterNl + 1 end
+                            isNewParagraph = true
+                            suppressNextIndent = true
+                            handledBlock = true
+                        else
+                            bytePos = lineEnd + 1
+                            local _, afterNl = find(rawChunk, "^\r?\n", bytePos)
+                            if afterNl then bytePos = afterNl + 1 end
+                            isNewParagraph = true
                             handledBlock = true
                         end
                     elseif sub(rawChunk, bytePos, bytePos + 1) == "> " then
@@ -2232,14 +2310,17 @@ end
 local function parsePdbChaptersOnly(file)
     local extractedChapters = {}
     local extractedNotes = {}
+    local extractedImages = {}
     local sepPos = nil
     local chunks = {}
     local prevTail = ""
     local totalRead = 0
     local foundChapters = false
     local foundNotes = false
+    local foundImages = false
     local chaptersJson = nil
     local notesJson = nil
+    local imagesJson = nil
 
     local function extractJsonArray(probe, keyPattern)
         local kStart = find(probe, keyPattern)
@@ -2284,7 +2365,7 @@ local function parsePdbChaptersOnly(file)
             sepPos = (chunkStart - #prevTail) + s - 1
         end
 
-        if (not foundChapters or not foundNotes) and totalRead <= 512 * 1024 then
+        if (not foundChapters or not foundNotes or not foundImages) and totalRead <= 1024 * 1024 then
             if sepPos then
                 local keepLen = sepPos - (chunkStart - 1)
                 if keepLen > 0 then
@@ -2308,7 +2389,14 @@ local function parsePdbChaptersOnly(file)
                     foundNotes = true
                 end
             end
-            if foundChapters and foundNotes then
+            if not foundImages then
+                local ij = extractJsonArray(probe, '"images"%s*:%s*%[')
+                if ij then
+                    imagesJson = ij
+                    foundImages = true
+                end
+            end
+            if foundChapters and foundNotes and foundImages then
                 chunks = {}
             end
         elseif chunks and #chunks > 0 then
@@ -2350,7 +2438,27 @@ local function parsePdbChaptersOnly(file)
         collectgarbage("collect")
     end
 
-    return extractedChapters, sepPos and (sepPos + 10) or 0, extractedNotes
+    if imagesJson then
+        local ok, parsed = pcall(json.decode, imagesJson)
+        if ok and type(parsed) == "table" then
+            for i = 1, #parsed do
+                local im = parsed[i]
+                if type(im) == "table" and tonumber(im.w) and tonumber(im.h) and type(im.b) == "string" then
+                    extractedImages[i] = {
+                        w = max(0, floor(tonumber(im.w) or 0)),
+                        h = max(0, floor(tonumber(im.h) or 0)),
+                        b = im.b
+                    }
+                else
+                    extractedImages[i] = { w = 0, h = 0, b = "" }
+                end
+            end
+        end
+        imagesJson = nil
+        collectgarbage("collect")
+    end
+
+    return extractedChapters, sepPos and (sepPos + 10) or 0, extractedNotes, extractedImages
 end
 
 local function syncLibrarySelection(animate)
@@ -2812,6 +2920,7 @@ local function openBookStream(book, filePath)
     textStartOffset = 0
     chapters = {}
     footnotes = {}
+    bookImages = {}
     lastJumpPos = nil
     isXTC = (lower(sub(filePath, -4)) == ".xtc")
     usingCBlitter = false
@@ -2865,7 +2974,7 @@ local function openBookStream(book, filePath)
     if not bookFile then return end
 
     if lower(sub(filePath, -4)) == ".pdb" then
-        chapters, textStartOffset, footnotes = parsePdbChaptersOnly(bookFile)
+        chapters, textStartOffset, footnotes, bookImages = parsePdbChaptersOnly(bookFile)
     end
 
     bookFile:seek(0, pd.file.kSeekFromEnd)

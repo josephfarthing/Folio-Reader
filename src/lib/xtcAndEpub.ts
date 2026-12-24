@@ -1,18 +1,24 @@
 import JSZip from 'jszip';
-import { deflate } from 'pako';
-import type { Chapter, Footnote, ParsedBook } from '../types';
+import { deflate, inflate } from 'pako';
+import type { BookImage, Chapter, Footnote, ParsedBook } from '../types';
 import { parseMetadataOpfXml } from './calibreMetadata';
 
 export const XTC_SCREEN_W = 400;
 export const XTC_PAGE_H = 224;
 export const XTC_ROW_BYTES = 50;
 export const XTC_PAGE_BYTES = XTC_ROW_BYTES * XTC_PAGE_H; // 11,200 bytes
-export const EPUB_PDB_VERSION = 4;
+export const EPUB_PDB_VERSION = 5;
+
+export const MAX_BOOK_IMAGES = 64;
+export const MAX_IMAGE_OUT_W = 348;
+export const MAX_IMAGE_OUT_H = 184;
+export const MAX_IMAGE_ARENA_BYTES = 384 * 1024;
 
 const INLINE_ITALIC_ON = '\u0002';
 const INLINE_ITALIC_OFF = '\u0003';
 const INLINE_BOLD_ON = '\u0004';
 const INLINE_BOLD_OFF = '\u0005';
+const INLINE_IMAGE_PREFIX = '\u0006IMG:';
 
 export interface XtcFrameMetrics {
   rawBytes: number;
@@ -57,6 +63,388 @@ export function packRgbaTo1Bit(
     }
   }
   return out;
+}
+
+const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+export function bytesToBase64(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i];
+    const has1 = i + 1 < bytes.length;
+    const has2 = i + 2 < bytes.length;
+    const v = (b0 << 16) | ((has1 ? bytes[i + 1] : 0) << 8) | (has2 ? bytes[i + 2] : 0);
+    out +=
+      B64_CHARS[(v >> 18) & 63] +
+      B64_CHARS[(v >> 12) & 63] +
+      (has1 ? B64_CHARS[(v >> 6) & 63] : '=') +
+      (has2 ? B64_CHARS[v & 63] : '=');
+  }
+  return out;
+}
+
+export function base64ToBytes(b64: string): Uint8Array {
+  const clean = b64.replace(/[^A-Za-z0-9+/=]/g, '');
+  const out: number[] = [];
+  let acc = 0;
+  let bits = 0;
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (ch === '=') break;
+    const val = B64_CHARS.indexOf(ch);
+    if (val < 0) continue;
+    acc = (acc << 6) | val;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push((acc >> bits) & 0xff);
+    }
+  }
+  return new Uint8Array(out);
+}
+
+function compositeGaOverWhite(gray: number, alpha: number): number {
+  if (alpha >= 255) return gray;
+  if (alpha <= 0) return 255;
+  return Math.floor((gray * alpha + 255 * (255 - alpha) + 127) / 255);
+}
+
+/**
+ * Converts 2-channel Gray+Alpha pixels to a Playdate-ready PDB v5 1-bit MSB image:
+ * composites alpha over white, auto-trims pure-white margins, downscales to fit 348x184
+ * with ink-preserving box averaging, chooses crisp thresholding for line art/handwriting
+ * or Atkinson dithering for shaded artwork, and zlib+base64 encodes the packed rows.
+ */
+export function encodeGrayAlphaTo1BitBase64(
+  gaPixels: Uint8Array,
+  srcW: number,
+  srcH: number
+): BookImage | null {
+  if (srcW <= 0 || srcH <= 0 || gaPixels.length < srcW * srcH * 2) return null;
+
+  let minX = srcW;
+  let minY = srcH;
+  let maxX = -1;
+  let maxY = -1;
+
+  for (let y = 0; y < srcH; y++) {
+    const rowOff = y * srcW * 2;
+    for (let x = 0; x < srcW; x++) {
+      const g = compositeGaOverWhite(gaPixels[rowOff + x * 2], gaPixels[rowOff + x * 2 + 1]);
+      if (g < 248) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+
+  if (maxX < minX || maxY < minY) return null;
+
+  const cropX0 = Math.max(0, minX - 2);
+  const cropY0 = Math.max(0, minY - 2);
+  const cropX1 = Math.min(srcW - 1, maxX + 2);
+  const cropY1 = Math.min(srcH - 1, maxY + 2);
+  const cropW = cropX1 - cropX0 + 1;
+  const cropH = cropY1 - cropY0 + 1;
+
+  let dstW = cropW;
+  let dstH = cropH;
+  if (dstW > MAX_IMAGE_OUT_W || dstH > MAX_IMAGE_OUT_H) {
+    if (cropW * MAX_IMAGE_OUT_H >= cropH * MAX_IMAGE_OUT_W) {
+      dstW = MAX_IMAGE_OUT_W;
+      dstH = Math.max(1, Math.round((cropH * MAX_IMAGE_OUT_W) / cropW));
+    } else {
+      dstH = MAX_IMAGE_OUT_H;
+      dstW = Math.max(1, Math.round((cropW * MAX_IMAGE_OUT_H) / cropH));
+    }
+  }
+  dstW = Math.max(1, Math.min(MAX_IMAGE_OUT_W, dstW));
+  dstH = Math.max(1, Math.min(MAX_IMAGE_OUT_H, dstH));
+
+  const totalPx = dstW * dstH;
+  const scaled = new Uint8Array(totalPx);
+  let extremeCount = 0;
+
+  for (let dy = 0; dy < dstH; dy++) {
+    const sy0 = cropY0 + Math.floor((dy * cropH) / dstH);
+    const sy1 = Math.min(cropY0 + cropH, Math.max(sy0 + 1, cropY0 + Math.floor(((dy + 1) * cropH) / dstH)));
+    for (let dx = 0; dx < dstW; dx++) {
+      const sx0 = cropX0 + Math.floor((dx * cropW) / dstW);
+      const sx1 = Math.min(cropX0 + cropW, Math.max(sx0 + 1, cropX0 + Math.floor(((dx + 1) * cropW) / dstW)));
+
+      let sum = 0;
+      let cnt = 0;
+      let minV = 255;
+      for (let sy = sy0; sy < sy1; sy++) {
+        const srow = sy * srcW * 2;
+        for (let sx = sx0; sx < sx1; sx++) {
+          const g = compositeGaOverWhite(gaPixels[srow + sx * 2], gaPixels[srow + sx * 2 + 1]);
+          sum += g;
+          cnt++;
+          if (g < minV) minV = g;
+        }
+      }
+      const avg = cnt > 0 ? Math.floor(sum / cnt) : 255;
+      const v = cnt > 1 && minV < 96 ? Math.floor((avg * 7 + minV * 3) / 10) : avg;
+      scaled[dy * dstW + dx] = v;
+      if (v <= 48 || v >= 208) extremeCount++;
+    }
+  }
+
+  const isLineArt = extremeCount * 100 >= totalPx * 72;
+  const rowBytes = Math.ceil(dstW / 8);
+  const raw = new Uint8Array(rowBytes * dstH);
+  raw.fill(0xff); // bit 1 = white, bit 0 = black
+
+  if (isLineArt) {
+    for (let y = 0; y < dstH; y++) {
+      const sOff = y * dstW;
+      const dOff = y * rowBytes;
+      for (let x = 0; x < dstW; x++) {
+        if (scaled[sOff + x] < 165) {
+          raw[dOff + (x >> 3)] &= ~(0x80 >> (x & 7));
+        }
+      }
+    }
+  } else {
+    const errBuf = new Int16Array(totalPx);
+    for (let i = 0; i < totalPx; i++) errBuf[i] = scaled[i];
+    for (let y = 0; y < dstH; y++) {
+      const dOff = y * rowBytes;
+      for (let x = 0; x < dstW; x++) {
+        const idx = y * dstW + x;
+        const oldV = errBuf[idx];
+        const newV = oldV >= 128 ? 255 : 0;
+        if (newV === 0) {
+          raw[dOff + (x >> 3)] &= ~(0x80 >> (x & 7));
+        }
+        const qerr = Math.trunc((oldV - newV) / 8);
+        if (qerr !== 0) {
+          if (x + 1 < dstW) errBuf[idx + 1] += qerr;
+          if (x + 2 < dstW) errBuf[idx + 2] += qerr;
+          if (y + 1 < dstH) {
+            const nr = idx + dstW;
+            if (x > 0) errBuf[nr - 1] += qerr;
+            errBuf[nr] += qerr;
+            if (x + 1 < dstW) errBuf[nr + 1] += qerr;
+          }
+          if (y + 2 < dstH) errBuf[idx + dstW * 2] += qerr;
+        }
+      }
+    }
+  }
+
+  const compressed = deflate(raw, { level: 6 });
+  const b = bytesToBase64(compressed);
+  if (!b) return null;
+  return { w: dstW, h: dstH, b };
+}
+
+export function decodePdbImageTo1Bit(img: BookImage): Uint8Array | null {
+  if (!img || img.w <= 0 || img.h <= 0 || !img.b) return null;
+  try {
+    const expected = Math.ceil(img.w / 8) * img.h;
+    const raw = inflate(base64ToBytes(img.b));
+    if (raw.length < expected) return null;
+    return raw;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Blits a decoded PDB v5 1-bit image straight onto a 2D canvas context at (dstX, dstY)
+ * using explicit 1-bit foreground/background RGB colors (matches Playdate LCD palette).
+ */
+export function blitPdbImageToCanvas2D(
+  ctx: CanvasRenderingContext2D,
+  img: BookImage,
+  dstX: number,
+  dstY: number,
+  fgRgb: [number, number, number] = [0, 0, 0],
+  bgRgb: [number, number, number] = [255, 255, 255]
+): boolean {
+  const raw = decodePdbImageTo1Bit(img);
+  if (!raw) return false;
+  const rowBytes = Math.ceil(img.w / 8);
+  const imgData = ctx.createImageData(img.w, img.h);
+  const data = imgData.data;
+  for (let y = 0; y < img.h; y++) {
+    const rOff = y * rowBytes;
+    for (let x = 0; x < img.w; x++) {
+      const isWhite = ((raw[rOff + (x >> 3)] >> (7 - (x & 7))) & 1) === 1;
+      const c = isWhite ? bgRgb : fgRgb;
+      const p = (y * img.w + x) * 4;
+      data[p] = c[0];
+      data[p + 1] = c[1];
+      data[p + 2] = c[2];
+      data[p + 3] = 255;
+    }
+  }
+  ctx.putImageData(imgData, Math.round(dstX), Math.round(dstY));
+  return true;
+}
+
+/**
+ * Minimal pure-TS 8-bit non-interlaced PNG decoder (Grayscale, GA, RGB, RGBA) used as a
+ * Node.js fallback when browser canvas/ImageBitmap APIs are unavailable.
+ */
+function decodePngFallbackToGrayAlpha(
+  bytes: Uint8Array
+): { width: number; height: number; ga: Uint8Array } | null {
+  if (
+    bytes.length < 33 ||
+    bytes[0] !== 0x89 ||
+    bytes[1] !== 0x50 ||
+    bytes[2] !== 0x4e ||
+    bytes[3] !== 0x47
+  ) {
+    return null;
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let pos = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  let interlace = 0;
+  const idatChunks: Uint8Array[] = [];
+
+  while (pos + 12 <= bytes.length) {
+    const len = view.getUint32(pos);
+    const type = String.fromCharCode(bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]);
+    const dataStart = pos + 8;
+    const dataEnd = dataStart + len;
+    if (dataEnd + 4 > bytes.length) break;
+
+    if (type === 'IHDR' && len >= 13) {
+      width = view.getUint32(dataStart);
+      height = view.getUint32(dataStart + 4);
+      bitDepth = bytes[dataStart + 8];
+      colorType = bytes[dataStart + 9];
+      interlace = bytes[dataStart + 12];
+    } else if (type === 'IDAT') {
+      idatChunks.push(bytes.subarray(dataStart, dataEnd));
+    } else if (type === 'IEND') {
+      break;
+    }
+    pos = dataEnd + 4;
+  }
+
+  const bppMap: Record<number, number> = { 0: 1, 2: 3, 4: 2, 6: 4 };
+  const bpp = bppMap[colorType];
+  if (!bpp || bitDepth !== 8 || interlace !== 0 || width <= 0 || height <= 0 || width * height > 2500000) {
+    return null;
+  }
+
+  const totalIdat = idatChunks.reduce((acc, c) => acc + c.length, 0);
+  const combined = new Uint8Array(totalIdat);
+  let off = 0;
+  for (const c of idatChunks) {
+    combined.set(c, off);
+    off += c.length;
+  }
+
+  let inflated: Uint8Array;
+  try {
+    inflated = inflate(combined);
+  } catch {
+    return null;
+  }
+
+  const stride = width * bpp;
+  if (inflated.length < height * (stride + 1)) return null;
+
+  const raw = new Uint8Array(height * stride);
+  const paeth = (a: number, b: number, c: number) => {
+    const p = a + b - c;
+    const pa = Math.abs(p - a);
+    const pb = Math.abs(p - b);
+    const pc = Math.abs(p - c);
+    return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+  };
+
+  for (let y = 0; y < height; y++) {
+    const filter = inflated[y * (stride + 1)];
+    const srcOff = y * (stride + 1) + 1;
+    const dstOff = y * stride;
+    for (let x = 0; x < stride; x++) {
+      const val = inflated[srcOff + x];
+      const left = x >= bpp ? raw[dstOff + x - bpp] : 0;
+      const up = y > 0 ? raw[dstOff - stride + x] : 0;
+      const upLeft = y > 0 && x >= bpp ? raw[dstOff - stride + x - bpp] : 0;
+      let recon = val;
+      if (filter === 1) recon = (val + left) & 0xff;
+      else if (filter === 2) recon = (val + up) & 0xff;
+      else if (filter === 3) recon = (val + ((left + up) >> 1)) & 0xff;
+      else if (filter === 4) recon = (val + paeth(left, up, upLeft)) & 0xff;
+      raw[dstOff + x] = recon;
+    }
+  }
+
+  const ga = new Uint8Array(width * height * 2);
+  for (let i = 0; i < width * height; i++) {
+    if (colorType === 0) {
+      ga[i * 2] = raw[i];
+      ga[i * 2 + 1] = 255;
+    } else if (colorType === 4) {
+      ga[i * 2] = raw[i * 2];
+      ga[i * 2 + 1] = raw[i * 2 + 1];
+    } else if (colorType === 2) {
+      const r = raw[i * 3];
+      const g = raw[i * 3 + 1];
+      const b = raw[i * 3 + 2];
+      ga[i * 2] = Math.round(r * 0.299 + g * 0.587 + b * 0.114);
+      ga[i * 2 + 1] = 255;
+    } else {
+      const r = raw[i * 4];
+      const g = raw[i * 4 + 1];
+      const b = raw[i * 4 + 2];
+      ga[i * 2] = Math.round(r * 0.299 + g * 0.587 + b * 0.114);
+      ga[i * 2 + 1] = raw[i * 4 + 3];
+    }
+  }
+  return { width, height, ga };
+}
+
+export async function decodeImageBytesToGrayAlpha(
+  bytes: Uint8Array,
+  mimeType = 'image/png'
+): Promise<{ width: number; height: number; ga: Uint8Array } | null> {
+  if (typeof document !== 'undefined') {
+    try {
+      const blob = new Blob([bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer], {
+        type: mimeType,
+      });
+      if (typeof createImageBitmap === 'function') {
+        const bmp = await createImageBitmap(blob);
+        try {
+          if (bmp.width <= 0 || bmp.height <= 0 || bmp.width * bmp.height > 2500000) return null;
+          const canvas = document.createElement('canvas');
+          canvas.width = bmp.width;
+          canvas.height = bmp.height;
+          const ctx = canvas.getContext('2d', { willReadFrequently: true });
+          if (!ctx) return null;
+          ctx.drawImage(bmp, 0, 0);
+          const rgba = ctx.getImageData(0, 0, bmp.width, bmp.height).data;
+          const ga = new Uint8Array(bmp.width * bmp.height * 2);
+          for (let i = 0; i < bmp.width * bmp.height; i++) {
+            const p = i * 4;
+            ga[i * 2] = Math.round(rgba[p] * 0.299 + rgba[p + 1] * 0.587 + rgba[p + 2] * 0.114);
+            ga[i * 2 + 1] = rgba[p + 3];
+          }
+          return { width: bmp.width, height: bmp.height, ga };
+        } finally {
+          bmp.close();
+        }
+      }
+    } catch {
+      // Fall through to pure-TS PNG decoder
+    }
+  }
+  return decodePngFallbackToGrayAlpha(bytes);
 }
 
 /**
@@ -472,7 +860,8 @@ function stripLeadingFootnoteMarker(rawText: string, mark: string): string {
  */
 export function extractRichXhtmlChapter(
   html: string,
-  currentZipPath = ''
+  currentZipPath = '',
+  imageCollector?: { add: (zipPath: string) => number }
 ): {
   paragraphs: string[];
   firstHeading: string | null;
@@ -715,6 +1104,41 @@ export function extractRichXhtmlChapter(
     if (tag === 'hr') {
       flushParagraph();
       paragraphs.push('* * *');
+      continue;
+    }
+    if ((tag === 'img' || tag === 'image') && !isClosing) {
+      if (navDepth > 0 || noteDefTagStack.length > 0) continue;
+      const attrs = getAttrs();
+      const rawSrc = (tag === 'img' ? attrs.src : attrs['xlink:href'] || attrs.href || '').trim();
+      const cleanAlt = (attrs.alt || '')
+        .replace(/[\u0000-\u001f|]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 80);
+
+      let emitted = false;
+      if (
+        imageCollector &&
+        rawSrc &&
+        !/^(?:https?:|data:|mailto:)/i.test(rawSrc)
+      ) {
+        const cleanSrc = rawSrc.split('#')[0].split('?')[0];
+        if (cleanSrc && !cleanSrc.toLowerCase().endsWith('.svg')) {
+          const normSrc = normalizeZipPath(currentDir, cleanSrc);
+          const imgId = imageCollector.add(normSrc);
+          if (imgId > 0) {
+            flushParagraph();
+            paragraphs.push(
+              cleanAlt ? `${INLINE_IMAGE_PREFIX}${imgId}|${cleanAlt}` : `${INLINE_IMAGE_PREFIX}${imgId}`
+            );
+            emitted = true;
+          }
+        }
+      }
+      if (!emitted && cleanAlt) {
+        flushParagraph();
+        paragraphs.push(`[${cleanAlt}]`);
+      }
       continue;
     }
     if (tag === 'br') {
@@ -1100,6 +1524,21 @@ export async function parseEpubArrayBuffer(buffer: ArrayBuffer): Promise<{
   }
 
   const pendingFootnotes: PendingFootnote[] = [];
+  const collectedImagePaths: string[] = [];
+  const imageIdByLowerPath = new Map<string, number>();
+  const imageCollector = {
+    add(zipPath: string): number {
+      const key = zipPath.toLowerCase();
+      const existing = imageIdByLowerPath.get(key);
+      if (existing) return existing;
+      if (collectedImagePaths.length >= MAX_BOOK_IMAGES) return 0;
+      collectedImagePaths.push(zipPath);
+      const id = collectedImagePaths.length;
+      imageIdByLowerPath.set(key, id);
+      return id;
+    },
+  };
+
   let fullText = '';
   let currentByteIndex = 1;
 
@@ -1116,7 +1555,8 @@ export async function parseEpubArrayBuffer(buffer: ArrayBuffer): Promise<{
 
     const { paragraphs, firstHeading, anchorParagraphs, rawFootnotes } = extractRichXhtmlChapter(
       html,
-      entry.name
+      entry.name,
+      imageCollector
     );
     if (paragraphs.length === 0) continue;
 
@@ -1253,13 +1693,55 @@ export async function parseEpubArrayBuffer(buffer: ArrayBuffer): Promise<{
   notes.sort((a, b) => a.index - b.index || a.rawByteIndex - b.rawByteIndex);
   metaNotes.sort((a, b) => a.pos - b.pos);
 
+  // Post-spine inline image encoding pass (1-bit MSB + zlib + base64, bounded to MAX_IMAGE_ARENA_BYTES)
+  const images: BookImage[] = [];
+  let imageArenaUsed = 0;
+  for (const imgPath of collectedImagePaths) {
+    let encoded: BookImage | null = null;
+    if (imageArenaUsed < MAX_IMAGE_ARENA_BYTES) {
+      const imgEntry = zip.file(imgPath) || zipEntryByLower.get(imgPath.toLowerCase());
+      if (imgEntry) {
+        try {
+          const imgBytes = await imgEntry.async('uint8array');
+          if (imgBytes.length > 0 && imgBytes.length <= 2 * 1024 * 1024) {
+            const extLower = imgPath.toLowerCase();
+            const mime = extLower.endsWith('.jpg') || extLower.endsWith('.jpeg')
+              ? 'image/jpeg'
+              : extLower.endsWith('.gif')
+                ? 'image/gif'
+                : extLower.endsWith('.bmp')
+                  ? 'image/bmp'
+                  : 'image/png';
+            const decoded = await decodeImageBytesToGrayAlpha(imgBytes, mime);
+            if (decoded) {
+              const candidate = encodeGrayAlphaTo1BitBase64(decoded.ga, decoded.width, decoded.height);
+              if (candidate && imageArenaUsed + candidate.b.length <= MAX_IMAGE_ARENA_BYTES) {
+                encoded = candidate;
+                imageArenaUsed += candidate.b.length;
+              }
+            }
+          }
+        } catch {
+          // Skip corrupted image gracefully
+        }
+      }
+    }
+    images.push(encoded ?? { w: 0, h: 0, b: '' });
+  }
+  const hasValidImages = images.some((im) => im.w > 0 && im.h > 0 && im.b.length > 0);
+  const finalImages = hasValidImages ? images : [];
+
   const headerObj: {
     v: number;
     chapters: Array<{ title: string; index: number }>;
     notes?: Array<{ pos: number; mark: string; text: string }>;
+    images?: BookImage[];
   } = { v: EPUB_PDB_VERSION, chapters: metaChapters };
   if (metaNotes.length > 0) {
     headerObj.notes = metaNotes;
+  }
+  if (finalImages.length > 0) {
+    headerObj.images = finalImages;
   }
 
   const rawPdbText = `${JSON.stringify(headerObj)}\n---PDB---\n${fullText}`;
@@ -1270,6 +1752,7 @@ export async function parseEpubArrayBuffer(buffer: ArrayBuffer): Promise<{
       body: fullText,
       chapters,
       notes,
+      images: finalImages,
       totalChars: fullText.length,
     },
     rawPdbText,

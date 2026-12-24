@@ -1,10 +1,11 @@
-import type { LayoutLine, LayoutSegment } from '../types';
+import type { BookImage, LayoutLine, LayoutSegment } from '../types';
 
 const SOFT_HYPHEN = '\u00AD';
 export const INLINE_ITALIC_ON = '\u0002';
 export const INLINE_ITALIC_OFF = '\u0003';
 export const INLINE_BOLD_ON = '\u0004';
 export const INLINE_BOLD_OFF = '\u0005';
+export const INLINE_IMAGE_PREFIX = '\u0006IMG:';
 
 const STYLE_ITALIC = 1;
 const STYLE_BOLD = 2;
@@ -197,6 +198,17 @@ export interface LayoutConfig {
   paraIndent?: number;
   hyphenationEnabled: boolean;
   measureText: MeasureTextFn;
+  images?: BookImage[];
+}
+
+export function parseImageMarker(line: string): { id: number; alt: string } | null {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith(INLINE_IMAGE_PREFIX)) return null;
+  const match = trimmed.match(/^\u0006IMG:(\d+)(?:\|(.*))?$/);
+  if (!match) return null;
+  const id = Number(match[1]);
+  if (!Number.isFinite(id) || id < 1) return null;
+  return { id, alt: (match[2] ?? '').trim() };
 }
 
 export function isSceneBreakParagraph(line: string): boolean {
@@ -250,7 +262,11 @@ function isPrecededByHeadingOrBreak(body: string, paraStart: number): boolean {
   if (end < 0) return false;
   const prevNl = body.lastIndexOf('\n', end);
   const prevLine = body.slice(prevNl === -1 ? 0 : prevNl + 1, end + 1);
-  return isHeadingParagraph(prevLine) || isSceneBreakParagraph(prevLine);
+  return (
+    isHeadingParagraph(prevLine) ||
+    isSceneBreakParagraph(prevLine) ||
+    parseImageMarker(prevLine) !== null
+  );
 }
 
 /**
@@ -362,6 +378,41 @@ export function wrapParagraph(
         isSceneBreak: true,
       },
     ];
+  }
+
+  const imgMarker = parseImageMarker(paragraph);
+  if (imgMarker) {
+    const img = config.images?.[imgMarker.id - 1];
+    if (img && img.w > 0 && img.h > 0 && img.b.length > 0) {
+      return [
+        {
+          text: '',
+          start: paragraphStartOffset,
+          stop: paragraphStartOffset + Math.max(0, paragraph.length - 1),
+          height: img.h + 12,
+          isBoldLine: false,
+          isParagraphStart: false,
+          isImage: true,
+          imageId: imgMarker.id,
+          imageW: img.w,
+          imageH: img.h,
+          ...(imgMarker.alt ? { imageAlt: imgMarker.alt } : {}),
+        },
+      ];
+    }
+    if (imgMarker.alt) {
+      return wrapParagraph(
+        `${INLINE_ITALIC_ON}[${imgMarker.alt}]${INLINE_ITALIC_OFF}`,
+        paragraphStartOffset,
+        config,
+        { suppressIndent: true }
+      ).map((ln) => ({
+        ...ln,
+        start: paragraphStartOffset,
+        stop: paragraphStartOffset + Math.max(0, paragraph.length - 1),
+      }));
+    }
+    return [];
   }
 
   const { display: strippedPara, isBoldLine } = stripPlaydateBold(paragraph);
@@ -607,7 +658,10 @@ export function layoutForwardLines(
       consecutiveBlanks = 0;
     }
 
-    const isBlock = isHeadingParagraph(paraText) || isSceneBreakParagraph(paraText);
+    const isBlock =
+      isHeadingParagraph(paraText) ||
+      isSceneBreakParagraph(paraText) ||
+      parseImageMarker(paraText) !== null;
     const paraLines = wrapParagraph(paraText, cursor, config, {
       suppressIndent: suppressNextIndent,
     });
@@ -620,13 +674,15 @@ export function layoutForwardLines(
       prevWasBlock = isBlockquoteParagraph(paraText) || isListItemParagraph(paraText);
     }
 
-    if (firstPara) {
-      firstPara = false;
-      const startLineIdx = paraLines.findIndex((l) => l.stop >= clampedStart);
-      const sliced = startLineIdx === -1 ? paraLines : paraLines.slice(startLineIdx);
-      result.push(...sliced);
-    } else {
-      result.push(...paraLines);
+    if (paraLines.length > 0) {
+      if (firstPara) {
+        firstPara = false;
+        const startLineIdx = paraLines.findIndex((l) => l.stop >= clampedStart);
+        const sliced = startLineIdx === -1 ? paraLines : paraLines.slice(startLineIdx);
+        result.push(...sliced);
+      } else {
+        result.push(...paraLines);
+      }
     }
 
     if (nextNl === -1) break;
@@ -730,7 +786,8 @@ export function layoutBackwardPage(
   while (
     lastContentIdx > 0 &&
     candidates[lastContentIdx].text === '' &&
-    !candidates[lastContentIdx].isSceneBreak
+    !candidates[lastContentIdx].isSceneBreak &&
+    !candidates[lastContentIdx].isImage
   ) {
     lastContentIdx--;
   }
@@ -739,7 +796,7 @@ export function layoutBackwardPage(
   let startIdx = lastContentIdx;
   for (let i = lastContentIdx; i >= 0; i--) {
     const ln = candidates[i];
-    const isBlank = ln.text === '' && !ln.isSceneBreak;
+    const isBlank = ln.text === '' && !ln.isSceneBreak && !ln.isImage;
     if (usedH + ln.height <= maxHeightPx || i === lastContentIdx) {
       usedH += ln.height;
       if (!isBlank) {

@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { deflateRawSync } from 'node:zlib';
+import { deflateRawSync, deflateSync } from 'node:zlib';
 import { createRequire } from 'node:module';
 import { parseBookContent } from './pdbParser';
+import { decodePdbImageTo1Bit } from './xtcAndEpub';
 
 import {
   FOLIO_CHARSET as TS_FOLIO_CHARSET,
@@ -31,7 +32,7 @@ function crc32(buf: Uint8Array): number {
  * Builds a minimal real ZIP archive (mix of Stored & Deflated entries) for testing
  * public/site/converter.js's zero-dependency EPUB reader.
  */
-function buildTestZip(files: Array<{ name: string; content: string; deflate?: boolean }>): ArrayBuffer {
+function buildTestZip(files: Array<{ name: string; content: string | Uint8Array; deflate?: boolean }>): ArrayBuffer {
   const encoder = new TextEncoder();
   const localParts: Uint8Array[] = [];
   const cdParts: Uint8Array[] = [];
@@ -39,7 +40,7 @@ function buildTestZip(files: Array<{ name: string; content: string; deflate?: bo
 
   for (const f of files) {
     const nameBytes = encoder.encode(f.name);
-    const rawBytes = encoder.encode(f.content);
+    const rawBytes = typeof f.content === 'string' ? encoder.encode(f.content) : f.content;
     const compBytes = f.deflate ? new Uint8Array(deflateRawSync(rawBytes)) : rawBytes;
     const method = f.deflate ? 8 : 0;
     const crc = crc32(rawBytes);
@@ -732,12 +733,101 @@ test('site converter extracts EPUB2 and EPUB3 footnotes, skips back-links, and e
 
   const pdbOut = FC.buildPdbOutput(parsed);
   const pdbText = pdbOut.text;
-  assert.ok(pdbText.startsWith('{"v":4,"chapters":'), 'PDB with footnotes should emit v4 header');
+  assert.ok(pdbText.startsWith('{"v":5,"chapters":'), 'PDB with footnotes should emit v5 header');
   const roundTripped = parseBookContent(pdbText, true);
   assert.equal(roundTripped.notes.length, 4);
   assert.equal(roundTripped.notes[0].mark, '*');
   assert.equal(roundTripped.notes[0].text, 'Which translates loosely as "mind the banana."');
   assert.equal(roundTripped.notes[3].text, 'Everyone immediately looked away.');
+});
+
+test('site converter extracts inline EPUB images into PDB v5 header without hyphenating image markers', async () => {
+  // Build a minimal 100x36 black-ink-on-transparent PNG
+  const w = 100;
+  const h = 36;
+  const raw = new Uint8Array(h * (1 + w * 4));
+  for (let y = 0; y < h; y++) {
+    raw[y * (1 + w * 4)] = 0;
+    for (let x = 0; x < w; x++) {
+      if (y >= 8 && y < 28 && x >= 10 && x < 90 && (y === 8 || y === 27 || x === 10 || x === 89 || x % 9 === 0)) {
+        const o = y * (1 + w * 4) + 1 + x * 4;
+        raw[o] = 10;
+        raw[o + 1] = 10;
+        raw[o + 2] = 10;
+        raw[o + 3] = 255;
+      }
+    }
+  }
+  const makeChunk = (type: string, data: Uint8Array) => {
+    const out = new Uint8Array(12 + data.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, data.length, false);
+    for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+    out.set(data, 8);
+    dv.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)), false);
+    return out;
+  };
+  const ihdr = new Uint8Array(13);
+  const ihdv = new DataView(ihdr.buffer);
+  ihdv.setUint32(0, w, false);
+  ihdv.setUint32(4, h, false);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  const sig = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+  const parts = [sig, makeChunk('IHDR', ihdr), makeChunk('IDAT', new Uint8Array(deflateSync(raw))), makeChunk('IEND', new Uint8Array(0))];
+  const png = new Uint8Array(parts.reduce((s, p) => s + p.length, 0));
+  let pos = 0;
+  for (const p of parts) {
+    png.set(p, pos);
+    pos += p.length;
+  }
+
+  const epubBuf = buildTestZip([
+    {
+      name: 'META-INF/container.xml',
+      content: `<container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>`,
+    },
+    {
+      name: 'OEBPS/content.opf',
+      content: `<package version="2.0"><manifest>
+        <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+        <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+        <item id="img1" href="img/note.png" media-type="image/png"/>
+      </manifest><spine toc="ncx"><itemref idref="ch1"/></spine></package>`,
+    },
+    {
+      name: 'OEBPS/toc.ncx',
+      content: `<ncx><navMap><navPoint id="n1"><navLabel><text>Chapter 1</text></navLabel><content src="ch1.xhtml"/></navPoint></navMap></ncx>`,
+    },
+    {
+      name: 'OEBPS/img/note.png',
+      content: png,
+    },
+    {
+      name: 'OEBPS/ch1.xhtml',
+      content: `<html><body>
+        <h1>Chapter 1</h1>
+        <p>A handwritten notice appeared on the wall:</p>
+        <p><img src="img/note.png" alt="EXTRAORDINARY HANDWRITTEN PROCLAMATION"/></p>
+        <p>Everyone stared at it silently.</p>
+      </body></html>`,
+    },
+  ]);
+
+  const parsed = await FC.parseEpubBuffer(epubBuf, 'note_sample.epub', { softHyphens: true });
+  assert.equal(parsed.images.length, 1);
+  assert.ok(parsed.images[0].w > 0 && parsed.images[0].h > 0 && parsed.images[0].b.length > 0);
+  assert.ok(
+    parsed.body.includes('\u0006IMG:1|EXTRAORDINARY HANDWRITTEN PROCLAMATION'),
+    'Soft hyphen injection must never corrupt \\x06IMG: markers or alt text'
+  );
+
+  const pdbOut = FC.buildPdbOutput(parsed);
+  assert.ok(pdbOut.text.startsWith('{"v":5,"chapters":'));
+  const rt = parseBookContent(pdbOut.text, true);
+  assert.equal(rt.images.length, 1);
+  const decoded = decodePdbImageTo1Bit(rt.images[0]);
+  assert.ok(decoded && decoded.length === Math.ceil(rt.images[0].w / 8) * rt.images[0].h);
 });
 
 

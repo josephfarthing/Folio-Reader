@@ -1,4 +1,4 @@
-import type { Chapter, Footnote, ParsedBook } from '../types';
+import type { BookImage, Chapter, Footnote, ParsedBook } from '../types';
 
 const PDB_SEPARATOR = '\n---PDB---\n';
 
@@ -55,6 +55,7 @@ export function parseBookContent(rawText: string, isPDB: boolean): ParsedBook {
       body: normalized,
       chapters: [],
       notes: [],
+      images: [],
       totalChars: normalized.length,
     };
   }
@@ -66,6 +67,7 @@ export function parseBookContent(rawText: string, isPDB: boolean): ParsedBook {
       body: normalized,
       chapters: [],
       notes: [],
+      images: [],
       totalChars: normalized.length,
     };
   }
@@ -75,16 +77,21 @@ export function parseBookContent(rawText: string, isPDB: boolean): ParsedBook {
 
   let rawChapters: Array<{ title?: string; index?: number }> = [];
   let rawNotes: Array<{ pos?: number; mark?: string; text?: string }> = [];
+  let rawImages: Array<{ w?: number; h?: number; b?: string }> = [];
   try {
     const metadata = JSON.parse(headerJson) as {
       chapters?: Array<{ title?: string; index?: number }>;
       notes?: Array<{ pos?: number; mark?: string; text?: string }>;
+      images?: Array<{ w?: number; h?: number; b?: string }>;
     };
     if (Array.isArray(metadata.chapters)) {
       rawChapters = metadata.chapters;
     }
     if (Array.isArray(metadata.notes)) {
       rawNotes = metadata.notes;
+    }
+    if (Array.isArray(metadata.images)) {
+      rawImages = metadata.images;
     }
   } catch {
     // Graceful fallback if header JSON is malformed
@@ -122,11 +129,19 @@ export function parseBookContent(rawText: string, isPDB: boolean): ParsedBook {
   }
   notes.sort((a, b) => a.index - b.index || a.rawByteIndex - b.rawByteIndex);
 
+  const images: BookImage[] = rawImages.map((im) => {
+    const w = Math.max(0, Math.floor(Number(im?.w ?? 0)));
+    const h = Math.max(0, Math.floor(Number(im?.h ?? 0)));
+    const b = typeof im?.b === 'string' ? im.b : '';
+    return w > 0 && h > 0 && b.length > 0 ? { w, h, b } : { w: 0, h: 0, b: '' };
+  });
+
   return {
     isPDB: true,
     body,
     chapters,
     notes,
+    images,
     totalChars: body.length,
   };
 }

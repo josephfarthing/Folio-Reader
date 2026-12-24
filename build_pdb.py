@@ -17,11 +17,14 @@ Usage:
 """
 
 import argparse
+import base64
 import glob
+import io
 import json
 import os
 import posixpath
 import re
+import zlib
 from urllib.parse import unquote
 
 import ebooklib
@@ -29,14 +32,24 @@ from bs4 import BeautifulSoup, NavigableString, Tag
 from ebooklib import epub
 import pyphen
 
-PDB_VERSION = 4
+try:
+    from PIL import Image as PILImage
+except ImportError:
+    PILImage = None
+
+PDB_VERSION = 5
 ITALIC_ON = "\x02"
 ITALIC_OFF = "\x03"
 BOLD_ON = "\x04"
 BOLD_OFF = "\x05"
+INLINE_IMAGE_PREFIX = "\x06IMG:"
 NOTE_SENTINEL_RE = re.compile(r"\x1F(\d+)\x1F")
 MAX_NOTE_TEXT_BYTES = 1200
 MAX_NOTES = 2048
+MAX_BOOK_IMAGES = 64
+MAX_IMAGE_OUT_W = 348
+MAX_IMAGE_OUT_H = 184
+MAX_IMAGE_ARENA_BYTES = 384 * 1024
 
 NOTE_DEF_ROLES = {"footnote", "endnote", "rearnote", "note", "doc-footnote", "doc-endnote", "doc-rearnote"}
 NOTE_BLOCK_TAGS = {"aside", "p", "div", "li", "dd", "section", "article", "blockquote"}
@@ -260,12 +273,174 @@ def clean_inline_spacing(text: str) -> str:
     return text.strip()
 
 
+def sanitize_image_alt(raw_alt: str) -> str:
+    clean = re.sub(r"[\x00-\x1f|]+", " ", raw_alt or "")
+    return " ".join(clean.split()).strip()[:80]
+
+
+def register_image_tag(
+    tag: Tag,
+    current_href: str,
+    image_paths: list[str],
+    image_id_map: dict[str, int],
+) -> str | None:
+    name = (tag.name or "").lower()
+    raw_src = get_attr_str(tag, "src") if name == "img" else (
+        get_attr_str(tag, "xlink:href") or get_attr_str(tag, "href")
+    )
+    raw_src = raw_src.strip()
+    clean_alt = sanitize_image_alt(get_attr_str(tag, "alt"))
+
+    if raw_src and not re.match(r"^(?:https?:|data:|mailto:)", raw_src, re.IGNORECASE):
+        clean_src = raw_src.split("#", 1)[0].split("?", 1)[0]
+        if clean_src and not clean_src.lower().endswith(".svg"):
+            norm_href, _ = resolve_relative_href(current_href, clean_src)
+            key = norm_href.lower()
+            if key:
+                img_id = image_id_map.get(key)
+                if img_id is None and len(image_paths) < MAX_BOOK_IMAGES:
+                    image_paths.append(norm_href)
+                    img_id = len(image_paths)
+                    image_id_map[key] = img_id
+                if img_id:
+                    return (
+                        f"{INLINE_IMAGE_PREFIX}{img_id}|{clean_alt}"
+                        if clean_alt
+                        else f"{INLINE_IMAGE_PREFIX}{img_id}"
+                    )
+    return f"[{clean_alt}]" if clean_alt else None
+
+
+def encode_image_bytes_to_1bit_b64(img_bytes: bytes) -> dict | None:
+    """Decode raster image via Pillow and convert to Playdate PDB v5 1-bit MSB zlib+base64."""
+    if PILImage is None or not img_bytes or len(img_bytes) > 2 * 1024 * 1024:
+        return None
+    try:
+        with PILImage.open(io.BytesIO(img_bytes)) as im:
+            src_w, src_h = im.size
+            if src_w <= 0 or src_h <= 0 or src_w * src_h > 2_500_000:
+                return None
+            la = im.convert("LA")
+            pixels = list(la.getdata())
+    except Exception:
+        return None
+
+    # Composite alpha over white (#FFFFFF) and find non-white content bounds
+    gray = [
+        g if a >= 255 else (255 if a <= 0 else (g * a + 255 * (255 - a) + 127) // 255)
+        for (g, a) in pixels
+    ]
+    min_x, min_y, max_x, max_y = src_w, src_h, -1, -1
+    for y in range(src_h):
+        row_off = y * src_w
+        for x in range(src_w):
+            if gray[row_off + x] < 248:
+                if x < min_x:
+                    min_x = x
+                if x > max_x:
+                    max_x = x
+                if y < min_y:
+                    min_y = y
+                if y > max_y:
+                    max_y = y
+    if max_x < min_x or max_y < min_y:
+        return None
+
+    crop_x0 = max(0, min_x - 2)
+    crop_y0 = max(0, min_y - 2)
+    crop_x1 = min(src_w - 1, max_x + 2)
+    crop_y1 = min(src_h - 1, max_y + 2)
+    crop_w = crop_x1 - crop_x0 + 1
+    crop_h = crop_y1 - crop_y0 + 1
+
+    dst_w, dst_h = crop_w, crop_h
+    if dst_w > MAX_IMAGE_OUT_W or dst_h > MAX_IMAGE_OUT_H:
+        if crop_w * MAX_IMAGE_OUT_H >= crop_h * MAX_IMAGE_OUT_W:
+            dst_w = MAX_IMAGE_OUT_W
+            dst_h = max(1, round(crop_h * MAX_IMAGE_OUT_W / crop_w))
+        else:
+            dst_h = MAX_IMAGE_OUT_H
+            dst_w = max(1, round(crop_w * MAX_IMAGE_OUT_H / crop_h))
+    dst_w = max(1, min(MAX_IMAGE_OUT_W, dst_w))
+    dst_h = max(1, min(MAX_IMAGE_OUT_H, dst_h))
+
+    # Ink-preserving area box-downscale
+    scaled = [255] * (dst_w * dst_h)
+    extreme = 0
+    for dy in range(dst_h):
+        sy0 = crop_y0 + (dy * crop_h) // dst_h
+        sy1 = min(crop_y0 + crop_h, max(sy0 + 1, crop_y0 + ((dy + 1) * crop_h) // dst_h))
+        for dx in range(dst_w):
+            sx0 = crop_x0 + (dx * crop_w) // dst_w
+            sx1 = min(crop_x0 + crop_w, max(sx0 + 1, crop_x0 + ((dx + 1) * crop_w) // dst_w))
+            s = 0
+            cnt = 0
+            min_v = 255
+            for sy in range(sy0, sy1):
+                roff = sy * src_w
+                for sx in range(sx0, sx1):
+                    v = gray[roff + sx]
+                    s += v
+                    cnt += 1
+                    if v < min_v:
+                        min_v = v
+            avg = s // cnt if cnt > 0 else 255
+            val = (avg * 7 + min_v * 3) // 10 if (cnt > 1 and min_v < 96) else avg
+            scaled[dy * dst_w + dx] = val
+            if val <= 48 or val >= 208:
+                extreme += 1
+
+    total_px = dst_w * dst_h
+    is_line_art = extreme * 100 >= total_px * 72
+    row_bytes = (dst_w + 7) // 8
+    raw = bytearray([0xFF] * (row_bytes * dst_h))
+
+    if is_line_art:
+        for y in range(dst_h):
+            soff = y * dst_w
+            doff = y * row_bytes
+            for x in range(dst_w):
+                if scaled[soff + x] < 165:
+                    raw[doff + (x >> 3)] &= ~(0x80 >> (x & 7))
+    else:
+        err_buf = list(scaled)
+        for y in range(dst_h):
+            doff = y * row_bytes
+            for x in range(dst_w):
+                idx = y * dst_w + x
+                old_v = err_buf[idx]
+                new_v = 255 if old_v >= 128 else 0
+                if new_v == 0:
+                    raw[doff + (x >> 3)] &= ~(0x80 >> (x & 7))
+                qerr = int((old_v - new_v) / 8)
+                if qerr != 0:
+                    if x + 1 < dst_w:
+                        err_buf[idx + 1] += qerr
+                    if x + 2 < dst_w:
+                        err_buf[idx + 2] += qerr
+                    if y + 1 < dst_h:
+                        nr = idx + dst_w
+                        if x > 0:
+                            err_buf[nr - 1] += qerr
+                        err_buf[nr] += qerr
+                        if x + 1 < dst_w:
+                            err_buf[nr + 1] += qerr
+                    if y + 2 < dst_h:
+                        err_buf[idx + dst_w * 2] += qerr
+
+    comp = zlib.compress(bytes(raw), level=6)
+    b64 = base64.b64encode(comp).decode("ascii")
+    return {"w": dst_w, "h": dst_h, "b": b64}
+
+
 def extract_blocks(
     root: Tag,
     dic: pyphen.Pyphen,
     current_href: str,
     pending_refs: list[dict],
     recorded_ref_ids: set[tuple[str, str]],
+    image_paths: list[str],
+    image_id_map: dict[str, int],
     in_blockquote: bool = False,
     in_note_def: bool = False,
 ) -> list[str]:
@@ -281,6 +456,11 @@ def extract_blocks(
         child_note_def = in_note_def or is_note_def_container(child)
         if name == "hr":
             blocks.append("* * *")
+        elif name in ("img", "image"):
+            if not child_note_def:
+                marker = register_image_tag(child, current_href, image_paths, image_id_map)
+                if marker:
+                    blocks.append(marker)
         elif name in ("h1", "h2", "h3"):
             plain = " ".join(re.sub(r"[\x01-\x06\x1F]", "", child.get_text(separator=" ")).split())
             if plain:
@@ -292,6 +472,8 @@ def extract_blocks(
                 current_href,
                 pending_refs,
                 recorded_ref_ids,
+                image_paths,
+                image_id_map,
                 in_blockquote=True,
                 in_note_def=child_note_def,
             )
@@ -336,6 +518,11 @@ def extract_blocks(
             )
             if styled:
                 blocks.append(f"> {styled}" if in_blockquote else styled)
+            if not child_note_def:
+                for img_tag in child.find_all(["img", "image"]):
+                    marker = register_image_tag(img_tag, current_href, image_paths, image_id_map)
+                    if marker:
+                        blocks.append(marker)
         else:
             blocks.extend(
                 extract_blocks(
@@ -344,6 +531,8 @@ def extract_blocks(
                     current_href,
                     pending_refs,
                     recorded_ref_ids,
+                    image_paths,
+                    image_id_map,
                     in_blockquote=in_blockquote,
                     in_note_def=child_note_def,
                 )
@@ -487,10 +676,12 @@ def build_pdb(input_epub: str, output_pdb: str, lang: str = "en_GB") -> None:
         if doc_key:
             soups_by_href[doc_key] = BeautifulSoup(doc_item.get_content(), "html.parser")
 
-    print("Extracting text, TOC titles, footnotes, and rich formatting...")
+    print("Extracting text, TOC titles, footnotes, inline images, and rich formatting...")
     chunks = []
     pending_refs: list[dict] = []
     recorded_ref_ids: set[tuple[str, str]] = set()
+    image_paths: list[str] = []
+    image_id_map: dict[str, int] = {}
     current_byte_index = 1
 
     for item_id, _ in book.spine:
@@ -507,7 +698,15 @@ def build_pdb(input_epub: str, output_pdb: str, lang: str = "en_GB") -> None:
         heading_title = " ".join(title_tag.get_text(separator=" ").split()) if title_tag else ""
         chapter_title = toc_title or heading_title or f"Section {len(chapters) + 1}"
 
-        section_parts = extract_blocks(body_root, dic, item_key, pending_refs, recorded_ref_ids)
+        section_parts = extract_blocks(
+            body_root,
+            dic,
+            item_key,
+            pending_refs,
+            recorded_ref_ids,
+            image_paths,
+            image_id_map,
+        )
 
         if section_parts:
             chapters.append({"title": chapter_title, "index": current_byte_index})
@@ -545,9 +744,39 @@ def build_pdb(input_epub: str, output_pdb: str, lang: str = "en_GB") -> None:
                 "text": note_text,
             })
 
+    # Encode referenced inline images into 1-bit MSB zlib+base64 payloads
+    items_by_lower: dict[str, bytes] = {}
+    for item in book.get_items():
+        iname = normalize_href(item.get_name() or "").lower()
+        if iname:
+            items_by_lower[iname] = item.get_content()
+
+    encoded_images: list[dict] = []
+    arena_used = 0
+    for img_path in image_paths:
+        encoded = None
+        if arena_used < MAX_IMAGE_ARENA_BYTES:
+            raw_img = items_by_lower.get(img_path.lower())
+            if raw_img is None:
+                base = posixpath.basename(img_path).lower()
+                for k, v in items_by_lower.items():
+                    if posixpath.basename(k) == base:
+                        raw_img = v
+                        break
+            if raw_img:
+                cand = encode_image_bytes_to_1bit_b64(raw_img)
+                if cand and arena_used + len(cand["b"]) <= MAX_IMAGE_ARENA_BYTES:
+                    encoded = cand
+                    arena_used += len(cand["b"])
+        encoded_images.append(encoded if encoded else {"w": 0, "h": 0, "b": ""})
+
+    has_valid_images = any(im["w"] > 0 and im["h"] > 0 and im["b"] for im in encoded_images)
+
     metadata: dict = {"v": PDB_VERSION, "chapters": chapters}
     if resolved_notes:
         metadata["notes"] = resolved_notes
+    if has_valid_images:
+        metadata["images"] = encoded_images
     full_text = "".join(chunks)
 
     print(f"Writing Folio PDB v{PDB_VERSION} to {output_pdb}...")
@@ -557,8 +786,9 @@ def build_pdb(input_epub: str, output_pdb: str, lang: str = "en_GB") -> None:
         f.write(full_text.encode("utf-8"))
 
     size_kb = os.path.getsize(output_pdb) / 1024
+    valid_img_count = sum(1 for im in encoded_images if im["w"] > 0 and im["h"] > 0)
     print(
-        f"Complete: {output_pdb} ({len(chapters)} chapters, {len(resolved_notes)} footnotes, {size_kb:.1f} KB)"
+        f"Complete: {output_pdb} ({len(chapters)} chapters, {len(resolved_notes)} footnotes, {valid_img_count} images, {size_kb:.1f} KB)"
     )
 
 

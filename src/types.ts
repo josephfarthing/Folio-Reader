@@ -82,11 +82,18 @@ export interface Footnote {
   text: string; // Resolved footnote prose
 }
 
+export interface BookImage {
+  w: number;
+  h: number;
+  b: string; // base64(zlib(1-bit MSB rows, bit 1 = white, bit 0 = black))
+}
+
 export interface ParsedBook {
   isPDB: boolean;
   body: string;
   chapters: Chapter[];
   notes: Footnote[];
+  images: BookImage[];
   totalChars: number;
 }
 
@@ -165,6 +172,11 @@ export interface LayoutLine {
   isBlockquote?: boolean;
   isListItem?: boolean;
   isListFirstLine?: boolean;
+  isImage?: boolean;
+  imageId?: number;
+  imageW?: number;
+  imageH?: number;
+  imageAlt?: string;
 }
 
 export const DEVICE_WIDTH = 400;

@@ -37,6 +37,7 @@ The companion web simulator (`index.html`) additionally loads the following unmo
 
 - **Sample E-Books (`source/books/`, `public/books/`)**: Public-domain works courtesy of [Project Gutenberg](https://www.gutenberg.org/) (remain subject to their Project Gutenberg public-domain terms).
 - **miniz** (optional C build dependency in `c_src/`): Rich Geldreich / miniz contributors — MIT Licence.
+- **stb_image** (`c_src/stb_image.h`): Sean Barrett / stb contributors — Public Domain (Unlicense) / MIT Licence.
 - **JSZip** & **pako** (web studio & static converter): MIT / Zlib Licences.
 - **React**, **Tailwind CSS**, **Lucide Icons**, **Vite**: MIT / ISC Licences.
 

@@ -82,7 +82,14 @@
 #define XHTML_TAG_BUF_MAX        2048
 #define FINAL_COPY_IO_BUF        16384
 #define FINAL_COPY_CHUNK_BYTES   (256 * 1024)
-#define EPUB_PDB_VERSION         4
+#define MAX_BOOK_IMAGES          64
+#define MAX_IMAGE_SRC_BYTES      (2 * 1024 * 1024)
+#define MAX_IMAGE_SRC_PIXELS     2500000
+#define MAX_IMAGE_OUT_W          348
+#define MAX_IMAGE_OUT_H          184
+#define MAX_IMAGE_RAW_1BIT_BYTES (((MAX_IMAGE_OUT_W + 7) / 8) * MAX_IMAGE_OUT_H)
+#define MAX_IMAGE_ARENA_BYTES    (384 * 1024)
+#define EPUB_PDB_VERSION         5
 
 /*
  * XTC 1-Bit Frame Geometry (MSB-first, bit 1 = white, bit 0 = black):
@@ -126,6 +133,40 @@ static void* pd_calloc(size_t count, size_t size) {
     return ptr;
 }
 
+static void* pd_realloc(void* ptr, size_t size) {
+    if (size == 0) {
+        pd_free(ptr);
+        return NULL;
+    }
+    return pd->system->realloc(ptr, size);
+}
+
+#define STB_IMAGE_IMPLEMENTATION
+#define STB_IMAGE_STATIC
+#define STBI_NO_STDIO
+#define STBI_NO_HDR
+#define STBI_NO_LINEAR
+#define STBI_NO_THREAD_LOCALS
+#define STBI_NO_SIMD
+#define STBI_ONLY_JPEG
+#define STBI_ONLY_PNG
+#define STBI_ONLY_GIF
+#define STBI_ONLY_BMP
+#define STBI_MALLOC(sz)        pd_malloc(sz)
+#define STBI_REALLOC(p, newsz) pd_realloc(p, newsz)
+#define STBI_FREE(p)           pd_free(p)
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#pragma GCC diagnostic ignored "-Wimplicit-fallthrough"
+#endif
+#include "stb_image.h"
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+
 static void* miniz_alloc_cb(void* opaque, size_t items, size_t size) {
     (void)opaque;
     if (items == 0 || size == 0) return NULL;
@@ -154,6 +195,159 @@ static size_t miniz_pd_read_cb(void* opaque, mz_uint64 file_ofs, void* buf, size
     if (pd->file->seek(file, (int)file_ofs, SEEK_SET) != 0) return 0;
     int bytes_read = pd->file->read(file, buf, (unsigned int)n);
     return (bytes_read > 0) ? (size_t)bytes_read : 0;
+}
+
+/* ==========================================================================
+ * 1B. BASE64 + PDB v5 1-BIT INLINE IMAGE BLITTER (`folio_c.blitPdbImage`)
+ * ========================================================================== */
+static size_t base64_encode_buf(const uint8_t* src, size_t src_len, char* dst, size_t dst_cap) {
+    static const char B64_ENC[65] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t needed = ((src_len + 2) / 3) * 4;
+    if (needed + 1 > dst_cap) return 0;
+    size_t di = 0;
+    for (size_t si = 0; si < src_len; si += 3) {
+        uint32_t v = ((uint32_t)src[si]) << 16;
+        if (si + 1 < src_len) v |= ((uint32_t)src[si + 1]) << 8;
+        if (si + 2 < src_len) v |= (uint32_t)src[si + 2];
+        dst[di++] = B64_ENC[(v >> 18) & 0x3F];
+        dst[di++] = B64_ENC[(v >> 12) & 0x3F];
+        dst[di++] = (si + 1 < src_len) ? B64_ENC[(v >> 6) & 0x3F] : '=';
+        dst[di++] = (si + 2 < src_len) ? B64_ENC[v & 0x3F] : '=';
+    }
+    dst[di] = '\0';
+    return di;
+}
+
+static int b64_val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return (c - 'a') + 26;
+    if (c >= '0' && c <= '9') return (c - '0') + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static size_t base64_decode_buf(const char* src, size_t src_len, uint8_t* dst, size_t dst_cap) {
+    size_t di = 0;
+    uint32_t acc = 0;
+    int bits = 0;
+    for (size_t i = 0; i < src_len; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '=') break;
+        int v = b64_val(c);
+        if (v < 0) continue;
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (di >= dst_cap) return 0;
+            dst[di++] = (uint8_t)((acc >> bits) & 0xFF);
+        }
+    }
+    return di;
+}
+
+/* Decodes a base64(zlib(1-bit MSB)) inline PDB image and blits it straight into a
+ * Playdate `LCDBitmap*` at `(dstX, dstY)` with bounds clipping.
+ * Lua signature: local ok = folio_c.blitPdbImage(b64Str, w, h, targetBitmap, dstX, dstY) */
+static int l_blit_pdb_image(lua_State* L) {
+    (void)L;
+    const char* b64_str = pd->lua->getArgString(1);
+    int img_w = pd->lua->getArgInt(2);
+    int img_h = pd->lua->getArgInt(3);
+    LCDBitmap* bitmap = pd->lua->getBitmap(4);
+    int dst_x = pd->lua->getArgInt(5);
+    int dst_y = pd->lua->getArgInt(6);
+
+    if (!b64_str || !bitmap || img_w <= 0 || img_h <= 0 ||
+        img_w > 400 || img_h > 240) {
+        pd->lua->pushBool(0);
+        return 1;
+    }
+
+    size_t b64_len = strlen(b64_str);
+    if (b64_len == 0 || b64_len > 65536) {
+        pd->lua->pushBool(0);
+        return 1;
+    }
+
+    int src_row_bytes = (img_w + 7) / 8;
+    size_t raw_cap = (size_t)src_row_bytes * (size_t)img_h;
+    size_t comp_cap = (b64_len * 3) / 4 + 4;
+
+    uint8_t* comp_buf = (uint8_t*)pd_malloc(comp_cap);
+    uint8_t* raw_buf = (uint8_t*)pd_malloc(raw_cap);
+    if (!comp_buf || !raw_buf) {
+        pd_free(comp_buf);
+        pd_free(raw_buf);
+        pd->lua->pushBool(0);
+        return 1;
+    }
+
+    size_t comp_len = base64_decode_buf(b64_str, b64_len, comp_buf, comp_cap);
+    if (comp_len == 0) {
+        pd_free(comp_buf);
+        pd_free(raw_buf);
+        pd->lua->pushBool(0);
+        return 1;
+    }
+
+    mz_stream zst;
+    memset(&zst, 0, sizeof(zst));
+    zst.zalloc = miniz_alloc_cb;
+    zst.zfree = miniz_free_cb;
+    zst.next_in = comp_buf;
+    zst.avail_in = (unsigned int)comp_len;
+    zst.next_out = raw_buf;
+    zst.avail_out = (unsigned int)raw_cap;
+
+    int status = mz_inflateInit(&zst);
+    if (status == MZ_OK) {
+        status = mz_inflate(&zst, MZ_FINISH);
+        mz_inflateEnd(&zst);
+    }
+    mz_ulong decoded_len = zst.total_out;
+    pd_free(comp_buf);
+
+    if (status != MZ_STREAM_END || decoded_len < raw_cap) {
+        pd_free(raw_buf);
+        pd->lua->pushBool(0);
+        return 1;
+    }
+
+    int bw = 0, bh = 0, rowbytes = 0;
+    uint8_t* mask = NULL;
+    uint8_t* data = NULL;
+    pd->graphics->getBitmapData(bitmap, &bw, &bh, &rowbytes, &mask, &data);
+    if (!data || bw <= 0 || bh <= 0 || rowbytes <= 0) {
+        pd_free(raw_buf);
+        pd->lua->pushBool(0);
+        return 1;
+    }
+
+    int y0 = (dst_y < 0) ? -dst_y : 0;
+    int y1 = (dst_y + img_h > bh) ? (bh - dst_y) : img_h;
+    int x0 = (dst_x < 0) ? -dst_x : 0;
+    int x1 = (dst_x + img_w > bw) ? (bw - dst_x) : img_w;
+
+    for (int sy = y0; sy < y1; sy++) {
+        const uint8_t* src_row = raw_buf + (size_t)sy * (size_t)src_row_bytes;
+        uint8_t* dst_row = data + (size_t)(dst_y + sy) * (size_t)rowbytes;
+        for (int sx = x0; sx < x1; sx++) {
+            uint8_t is_white = (src_row[sx >> 3] >> (7 - (sx & 7))) & 1;
+            int dx = dst_x + sx;
+            uint8_t dbit = (uint8_t)(0x80u >> (dx & 7));
+            if (is_white) {
+                dst_row[dx >> 3] |= dbit;
+            } else {
+                dst_row[dx >> 3] &= (uint8_t)(~dbit);
+            }
+        }
+    }
+
+    pd_free(raw_buf);
+    pd->lua->pushBool(1);
+    return 1;
 }
 
 /* ==========================================================================
@@ -795,6 +989,14 @@ typedef struct {
 } NoteResolveCtx;
 
 typedef struct {
+    char            href[MAX_PATH_LEN];
+    uint16_t        w;
+    uint16_t        h;
+    uint32_t        b64_off;
+    uint32_t        b64_len;
+} BookImageEntry;
+
+typedef struct {
     SDFile*         epub_file;
     SDFile*         temp_txt_file;
     bool            temp_txt_created;
@@ -830,6 +1032,13 @@ typedef struct {
     char*           note_arena;             /* Compact UTF-8 arena holding resolved footnote bodies */
     size_t          note_arena_len;
     size_t          note_arena_cap;
+    BookImageEntry* images;                 /* Referenced inline EPUB images in reading order */
+    int             image_count;
+    int             image_cap;
+    int             current_image_idx;
+    char*           image_arena;            /* Compact arena holding base64(zlib(1-bit)) image payloads */
+    size_t          image_arena_len;
+    size_t          image_arena_cap;
     XhtmlStreamCtx* stream_ctx;             /* Reusable ~34 KB streaming XHTML context */
     NoteResolveCtx* resolve_ctx;            /* Reusable ~20 KB streaming footnote resolver context */
     mz_zip_reader_extract_iter_state* active_iter; /* Open ZIP stream for multi-frame giant chapters */
@@ -927,6 +1136,18 @@ static void cleanup_active_job(void) {
         active_job->note_arena = NULL;
         active_job->note_arena_len = 0;
         active_job->note_arena_cap = 0;
+    }
+    if (active_job->images) {
+        pd_free(active_job->images);
+        active_job->images = NULL;
+        active_job->image_count = 0;
+        active_job->image_cap = 0;
+    }
+    if (active_job->image_arena) {
+        pd_free(active_job->image_arena);
+        active_job->image_arena = NULL;
+        active_job->image_arena_len = 0;
+        active_job->image_arena_cap = 0;
     }
     pd_free(active_job);
     active_job = NULL;
@@ -2007,6 +2228,27 @@ static void xs_emit_decoded_text(EpubJob* job, XhtmlStreamCtx* ctx, const char* 
     ctx->consecutive_newlines = 0;
 }
 
+static int find_or_add_book_image(EpubJob* job, const char* norm_href) {
+    if (!job || !norm_href || norm_href[0] == '\0') return 0;
+    for (int i = 0; i < job->image_count; i++) {
+        if (strcmp(job->images[i].href, norm_href) == 0 ||
+            str_iequals(job->images[i].href, norm_href)) {
+            return i + 1;
+        }
+    }
+    if (job->image_count >= MAX_BOOK_IMAGES) return 0;
+    if (job->image_count >= job->image_cap) {
+        BookImageEntry* grown = (BookImageEntry*)pd_grow_array(
+            job->images, &job->image_cap, MAX_BOOK_IMAGES, sizeof(BookImageEntry));
+        if (!grown) return 0;
+        job->images = grown;
+    }
+    int idx = job->image_count++;
+    memset(&job->images[idx], 0, sizeof(BookImageEntry));
+    buf_append_str(job->images[idx].href, 0, sizeof(job->images[idx].href), norm_href);
+    return idx + 1;
+}
+
 static void xs_handle_tag(EpubJob* job, XhtmlStreamCtx* ctx) {
     if (ctx->tag_len == 0) return;
     ctx->tag_buf[ctx->tag_len] = '\0';
@@ -2176,6 +2418,81 @@ static void xs_handle_tag(EpubJob* job, XhtmlStreamCtx* ctx) {
         xs_put_bytes(job, ctx, "* * *\n\n", 7);
         ctx->consecutive_newlines = 2;
         ctx->last_was_space = true;
+    } else if (tag_name_is(t, tag_len, "img") || tag_name_is(t, tag_len, "image")) {
+        if (ctx->nav_depth > 0 || ctx->note_def_depth > 0) return;
+        char raw_src[MAX_PATH_LEN] = {0};
+        if (tag_name_is(t, tag_len, "img")) {
+            extract_xml_attr(t, tag_end, "src", raw_src, sizeof(raw_src));
+        } else {
+            extract_xml_attr(t, tag_end, "href", raw_src, sizeof(raw_src));
+        }
+        char raw_alt[96] = {0};
+        extract_xml_attr(t, tag_end, "alt", raw_alt, sizeof(raw_alt));
+        /* Sanitize optional alt text: strip control chars, pipes, and collapse whitespace */
+        char clean_alt[84] = {0};
+        size_t calen = 0;
+        bool prev_sp = true;
+        for (size_t ai = 0; raw_alt[ai] != '\0' && calen + 1 < sizeof(clean_alt); ai++) {
+            unsigned char ch = (unsigned char)raw_alt[ai];
+            if (ch < 0x20 || ch == '\t' || ch == '|') ch = ' ';
+            if (ch == ' ') {
+                if (!prev_sp) {
+                    clean_alt[calen++] = ' ';
+                    prev_sp = true;
+                }
+            } else {
+                clean_alt[calen++] = (char)ch;
+                prev_sp = false;
+            }
+        }
+        while (calen > 0 && clean_alt[calen - 1] == ' ') calen--;
+        clean_alt[calen] = '\0';
+
+        if (raw_src[0] != '\0' &&
+            !str_istarts_with(raw_src, strlen(raw_src), "http:") &&
+            !str_istarts_with(raw_src, strlen(raw_src), "https:") &&
+            !str_istarts_with(raw_src, strlen(raw_src), "data:")) {
+            char* hash = strchr(raw_src, '#');
+            if (hash) *hash = '\0';
+            char* qmark = strchr(raw_src, '?');
+            if (qmark) *qmark = '\0';
+
+            if (raw_src[0] != '\0' && !str_iends_with(raw_src, ".svg")) {
+                char cur_dir[MAX_PATH_LEN];
+                char norm_src[MAX_PATH_LEN] = {0};
+                get_dir_prefix(ctx->zip_href, cur_dir, sizeof(cur_dir));
+                build_normalized_zip_path(cur_dir, raw_src, norm_src, sizeof(norm_src));
+                int img_id = find_or_add_book_image(job, norm_src);
+                if (img_id > 0) {
+                    xs_break_paragraph(job, ctx);
+                    char marker[128];
+                    size_t mlen = 0;
+                    marker[mlen++] = '\x06';
+                    mlen = buf_append_str(marker, mlen, sizeof(marker), "IMG:");
+                    mlen = buf_append_uint(marker, mlen, sizeof(marker), (uint32_t)img_id);
+                    if (calen > 0) {
+                        mlen = buf_append_str(marker, mlen, sizeof(marker), "|");
+                        mlen = buf_append_str(marker, mlen, sizeof(marker), clean_alt);
+                    }
+                    mlen = buf_append_str(marker, mlen, sizeof(marker), "\n\n");
+                    xs_put_bytes(job, ctx, marker, mlen);
+                    ctx->consecutive_newlines = 2;
+                    ctx->last_was_space = true;
+                    return;
+                }
+            }
+        }
+        if (calen > 0) {
+            xs_break_paragraph(job, ctx);
+            char fb[104];
+            size_t flen = 0;
+            flen = buf_append_str(fb, flen, sizeof(fb), "[");
+            flen = buf_append_str(fb, flen, sizeof(fb), clean_alt);
+            flen = buf_append_str(fb, flen, sizeof(fb), "]\n\n");
+            xs_put_bytes(job, ctx, fb, flen);
+            ctx->consecutive_newlines = 2;
+            ctx->last_was_space = true;
+        }
     } else if (tag_name_is(t, tag_len, "blockquote")) {
         if (!is_self_closing) {
             xs_break_paragraph(job, ctx);
@@ -2899,6 +3216,317 @@ static void step_resolve_footnote_file(EpubJob* job) {
     job->current_note_target_idx++;
 }
 
+/* ==========================================================================
+ * 4C. INLINE EPUB IMAGE CONVERTER (STBI -> 1-BIT MSB -> ZLIB -> BASE64)
+ * ==========================================================================
+ * Decodes 2-channel Gray+Alpha pixels, composites transparent backgrounds over
+ * white (#FFFFFF), auto-trims pure-white margins, downscales to fit Playdate's
+ * 348x184 safe reading viewport using ink-preserving box averaging, applies
+ * crisp thresholding for high-contrast line art / handwritten notes or Atkinson
+ * dithering for shaded artwork, packs 1-bit MSB rows, and zlib-deflates via
+ * heap-backed `mz_deflateInit`.
+ */
+static inline uint8_t composite_ga_over_white(uint8_t gray, uint8_t alpha) {
+    if (alpha == 255) return gray;
+    if (alpha == 0) return 255;
+    return (uint8_t)(((uint32_t)gray * (uint32_t)alpha + 255u * (uint32_t)(255 - alpha) + 127u) / 255u);
+}
+
+static bool encode_gray_alpha_to_1bit_b64(
+    const uint8_t* ga_pixels, int src_w, int src_h,
+    uint16_t* out_w, uint16_t* out_h,
+    char** out_b64, size_t* out_b64_len) {
+    if (!ga_pixels || src_w <= 0 || src_h <= 0 || !out_w || !out_h || !out_b64 || !out_b64_len) {
+        return false;
+    }
+
+    /* Pass 1: find non-white content bounding box (auto-trim blank margins) */
+    int min_x = src_w, min_y = src_h, max_x = -1, max_y = -1;
+    for (int y = 0; y < src_h; y++) {
+        const uint8_t* row = ga_pixels + (size_t)y * (size_t)src_w * 2;
+        for (int x = 0; x < src_w; x++) {
+            uint8_t g = composite_ga_over_white(row[x * 2], row[x * 2 + 1]);
+            if (g < 248) {
+                if (x < min_x) min_x = x;
+                if (x > max_x) max_x = x;
+                if (y < min_y) min_y = y;
+                if (y > max_y) max_y = y;
+            }
+        }
+    }
+    if (max_x < min_x || max_y < min_y) {
+        return false; /* Completely blank white spacer image */
+    }
+
+    int crop_x0 = (min_x >= 2) ? (min_x - 2) : 0;
+    int crop_y0 = (min_y >= 2) ? (min_y - 2) : 0;
+    int crop_x1 = (max_x + 2 < src_w) ? (max_x + 2) : (src_w - 1);
+    int crop_y1 = (max_y + 2 < src_h) ? (max_y + 2) : (src_h - 1);
+    int crop_w = crop_x1 - crop_x0 + 1;
+    int crop_h = crop_y1 - crop_y0 + 1;
+
+    int dst_w = crop_w;
+    int dst_h = crop_h;
+    if (dst_w > MAX_IMAGE_OUT_W || dst_h > MAX_IMAGE_OUT_H) {
+        /* Fit uniformly within MAX_IMAGE_OUT_W x MAX_IMAGE_OUT_H without upscaling */
+        if ((int64_t)crop_w * MAX_IMAGE_OUT_H >= (int64_t)crop_h * MAX_IMAGE_OUT_W) {
+            dst_w = MAX_IMAGE_OUT_W;
+            dst_h = (int)(((int64_t)crop_h * MAX_IMAGE_OUT_W + crop_w / 2) / crop_w);
+        } else {
+            dst_h = MAX_IMAGE_OUT_H;
+            dst_w = (int)(((int64_t)crop_w * MAX_IMAGE_OUT_H + crop_h / 2) / crop_h);
+        }
+    }
+    if (dst_w < 1) dst_w = 1;
+    if (dst_h < 1) dst_h = 1;
+    if (dst_w > MAX_IMAGE_OUT_W) dst_w = MAX_IMAGE_OUT_W;
+    if (dst_h > MAX_IMAGE_OUT_H) dst_h = MAX_IMAGE_OUT_H;
+
+    size_t total_px = (size_t)dst_w * (size_t)dst_h;
+    uint8_t* scaled = (uint8_t*)pd_malloc(total_px);
+    if (!scaled) return false;
+
+    /* Pass 2: ink-preserving area box-downscale directly from Gray+Alpha source */
+    size_t extreme_count = 0;
+    for (int dy = 0; dy < dst_h; dy++) {
+        int sy0 = crop_y0 + (int)(((int64_t)dy * crop_h) / dst_h);
+        int sy1 = crop_y0 + (int)(((int64_t)(dy + 1) * crop_h) / dst_h);
+        if (sy1 <= sy0) sy1 = sy0 + 1;
+        if (sy1 > crop_y0 + crop_h) sy1 = crop_y0 + crop_h;
+
+        for (int dx = 0; dx < dst_w; dx++) {
+            int sx0 = crop_x0 + (int)(((int64_t)dx * crop_w) / dst_w);
+            int sx1 = crop_x0 + (int)(((int64_t)(dx + 1) * crop_w) / dst_w);
+            if (sx1 <= sx0) sx1 = sx0 + 1;
+            if (sx1 > crop_x0 + crop_w) sx1 = crop_x0 + crop_w;
+
+            uint32_t sum = 0;
+            uint32_t cnt = 0;
+            uint8_t min_v = 255;
+            for (int sy = sy0; sy < sy1; sy++) {
+                const uint8_t* srow = ga_pixels + (size_t)sy * (size_t)src_w * 2;
+                for (int sx = sx0; sx < sx1; sx++) {
+                    uint8_t g = composite_ga_over_white(srow[sx * 2], srow[sx * 2 + 1]);
+                    sum += g;
+                    cnt++;
+                    if (g < min_v) min_v = g;
+                }
+            }
+            uint8_t avg = (cnt > 0) ? (uint8_t)(sum / cnt) : 255;
+            /* Preserve thin handwritten ink strokes when downscaling */
+            uint8_t v = (cnt > 1 && min_v < 96)
+                ? (uint8_t)(((uint32_t)avg * 7u + (uint32_t)min_v * 3u) / 10u)
+                : avg;
+            scaled[(size_t)dy * (size_t)dst_w + (size_t)dx] = v;
+            if (v <= 48 || v >= 208) extreme_count++;
+        }
+    }
+
+    /* Pass 3 & 4: high-contrast line art threshold vs Atkinson dithering -> 1-bit MSB */
+    bool is_line_art = ((uint64_t)extreme_count * 100u >= (uint64_t)total_px * 72u);
+    size_t row_bytes = (size_t)((dst_w + 7) / 8);
+    size_t raw_bytes = row_bytes * (size_t)dst_h;
+    uint8_t* raw = (uint8_t*)pd_malloc(raw_bytes);
+    if (!raw) {
+        pd_free(scaled);
+        return false;
+    }
+    memset(raw, 0xFF, raw_bytes); /* bit 1 = white, bit 0 = black */
+
+    if (is_line_art) {
+        for (int y = 0; y < dst_h; y++) {
+            const uint8_t* srow = scaled + (size_t)y * (size_t)dst_w;
+            uint8_t* drow = raw + (size_t)y * row_bytes;
+            for (int x = 0; x < dst_w; x++) {
+                if (srow[x] < 165) {
+                    drow[x >> 3] &= (uint8_t)~(0x80u >> (x & 7));
+                }
+            }
+        }
+    } else {
+        int16_t* err_buf = (int16_t*)pd_malloc(total_px * sizeof(int16_t));
+        if (!err_buf) {
+            pd_free(raw);
+            pd_free(scaled);
+            return false;
+        }
+        for (size_t i = 0; i < total_px; i++) err_buf[i] = (int16_t)scaled[i];
+        for (int y = 0; y < dst_h; y++) {
+            uint8_t* drow = raw + (size_t)y * row_bytes;
+            for (int x = 0; x < dst_w; x++) {
+                size_t idx = (size_t)y * (size_t)dst_w + (size_t)x;
+                int16_t old_v = err_buf[idx];
+                int16_t new_v = (old_v >= 128) ? 255 : 0;
+                if (new_v == 0) {
+                    drow[x >> 3] &= (uint8_t)~(0x80u >> (x & 7));
+                }
+                int16_t qerr = (int16_t)((old_v - new_v) / 8);
+                if (qerr != 0) {
+                    if (x + 1 < dst_w) err_buf[idx + 1] += qerr;
+                    if (x + 2 < dst_w) err_buf[idx + 2] += qerr;
+                    if (y + 1 < dst_h) {
+                        size_t next_row = idx + (size_t)dst_w;
+                        if (x > 0) err_buf[next_row - 1] += qerr;
+                        err_buf[next_row] += qerr;
+                        if (x + 1 < dst_w) err_buf[next_row + 1] += qerr;
+                    }
+                    if (y + 2 < dst_h) {
+                        err_buf[idx + (size_t)dst_w * 2] += qerr;
+                    }
+                }
+            }
+        }
+        pd_free(err_buf);
+    }
+    pd_free(scaled);
+
+    /* Pass 5: heap-backed zlib deflate */
+    size_t comp_cap = raw_bytes + (raw_bytes >> 3) + 64;
+    uint8_t* comp_buf = (uint8_t*)pd_malloc(comp_cap);
+    if (!comp_buf) {
+        pd_free(raw);
+        return false;
+    }
+
+    mz_stream zs;
+    memset(&zs, 0, sizeof(zs));
+    zs.zalloc = miniz_alloc_cb;
+    zs.zfree = miniz_free_cb;
+    if (mz_deflateInit(&zs, MZ_DEFAULT_COMPRESSION) != MZ_OK) {
+        pd_free(comp_buf);
+        pd_free(raw);
+        return false;
+    }
+    zs.next_in = raw;
+    zs.avail_in = (unsigned int)raw_bytes;
+    zs.next_out = comp_buf;
+    zs.avail_out = (unsigned int)comp_cap;
+    int zres = mz_deflate(&zs, MZ_FINISH);
+    size_t comp_len = (size_t)zs.total_out;
+    mz_deflateEnd(&zs);
+    pd_free(raw);
+
+    if (zres != MZ_STREAM_END || comp_len == 0) {
+        pd_free(comp_buf);
+        return false;
+    }
+
+    /* Pass 6: base64 encode */
+    size_t b64_cap = ((comp_len + 2) / 3) * 4 + 1;
+    char* b64_buf = (char*)pd_malloc(b64_cap);
+    if (!b64_buf) {
+        pd_free(comp_buf);
+        return false;
+    }
+    size_t b64_len = base64_encode_buf(comp_buf, comp_len, b64_buf, b64_cap);
+    pd_free(comp_buf);
+
+    if (b64_len == 0) {
+        pd_free(b64_buf);
+        return false;
+    }
+
+    *out_w = (uint16_t)dst_w;
+    *out_h = (uint16_t)dst_h;
+    *out_b64 = b64_buf;
+    *out_b64_len = b64_len;
+    return true;
+}
+
+static void step_encode_book_image(EpubJob* job) {
+    /* Free XHTML / footnote stream buffers before image decoding to maximize available RAM */
+    if (job->stream_ctx) {
+        pd_free(job->stream_ctx);
+        job->stream_ctx = NULL;
+    }
+    if (job->resolve_ctx) {
+        pd_free(job->resolve_ctx);
+        job->resolve_ctx = NULL;
+    }
+
+    int idx = job->current_image_idx;
+    if (idx < 0 || idx >= job->image_count) return;
+    job->current_image_idx++;
+
+    BookImageEntry* entry = &job->images[idx];
+    if (job->image_arena_len >= MAX_IMAGE_ARENA_BYTES) return;
+
+    int file_idx = mz_zip_reader_locate_file(&job->zip, entry->href, NULL, MZ_ZIP_FLAG_CASE_SENSITIVE);
+    if (file_idx < 0) file_idx = mz_zip_reader_locate_file(&job->zip, entry->href, NULL, 0);
+    if (file_idx < 0) return;
+
+    mz_zip_archive_file_stat fstat;
+    if (!mz_zip_reader_file_stat(&job->zip, (mz_uint)file_idx, &fstat)) return;
+    if (fstat.m_uncomp_size == 0 || fstat.m_uncomp_size > MAX_IMAGE_SRC_BYTES) return;
+
+    size_t src_size = (size_t)fstat.m_uncomp_size;
+    uint8_t* src_buf = (uint8_t*)pd_malloc(src_size);
+    if (!src_buf) return;
+
+    mz_zip_reader_extract_iter_state* iter = mz_zip_reader_extract_iter_new(&job->zip, (mz_uint)file_idx, 0);
+    if (!iter) {
+        pd_free(src_buf);
+        return;
+    }
+    size_t got_total = 0;
+    while (got_total < src_size) {
+        size_t got = mz_zip_reader_extract_iter_read(iter, src_buf + got_total, src_size - got_total);
+        if (got == 0) break;
+        got_total += got;
+    }
+    mz_zip_reader_extract_iter_free(iter);
+
+    if (got_total == 0) {
+        pd_free(src_buf);
+        return;
+    }
+
+    int img_w = 0, img_h = 0, img_comp = 0;
+    if (!stbi_info_from_memory(src_buf, (int)got_total, &img_w, &img_h, &img_comp) ||
+        img_w <= 0 || img_h <= 0 ||
+        (uint64_t)img_w * (uint64_t)img_h > MAX_IMAGE_SRC_PIXELS) {
+        pd_free(src_buf);
+        return;
+    }
+
+    uint8_t* ga = stbi_load_from_memory(src_buf, (int)got_total, &img_w, &img_h, &img_comp, 2);
+    pd_free(src_buf);
+    if (!ga) return;
+
+    uint16_t out_w = 0, out_h = 0;
+    char* b64_buf = NULL;
+    size_t b64_len = 0;
+    bool ok = encode_gray_alpha_to_1bit_b64(ga, img_w, img_h, &out_w, &out_h, &b64_buf, &b64_len);
+    stbi_image_free(ga);
+
+    if (!ok || !b64_buf || b64_len == 0) {
+        if (b64_buf) pd_free(b64_buf);
+        return;
+    }
+
+    if (job->image_arena_len + b64_len <= MAX_IMAGE_ARENA_BYTES) {
+        if (job->image_arena_len + b64_len > job->image_arena_cap) {
+            size_t new_cap = (job->image_arena_cap == 0) ? 16384 : job->image_arena_cap * 2;
+            while (new_cap < job->image_arena_len + b64_len) new_cap *= 2;
+            if (new_cap > MAX_IMAGE_ARENA_BYTES) new_cap = MAX_IMAGE_ARENA_BYTES;
+            char* grown = (char*)pd_realloc(job->image_arena, new_cap);
+            if (!grown) {
+                pd_free(b64_buf);
+                return;
+            }
+            job->image_arena = grown;
+            job->image_arena_cap = new_cap;
+        }
+        entry->w = out_w;
+        entry->h = out_h;
+        entry->b64_off = (uint32_t)job->image_arena_len;
+        entry->b64_len = (uint32_t)b64_len;
+        memcpy(job->image_arena + job->image_arena_len, b64_buf, b64_len);
+        job->image_arena_len += b64_len;
+    }
+    pd_free(b64_buf);
+}
+
 static bool pd_write_all(SDFile* f, const void* buf, size_t len) {
     if (len == 0) return true;
     if (!f) return false;
@@ -3143,6 +3771,15 @@ static int l_step_epub_index(lua_State* L) {
         return 3;
     }
 
+    if (active_job->image_count > 0 &&
+        active_job->current_image_idx < active_job->image_count) {
+        step_encode_book_image(active_job);
+        pd->lua->pushBool(0);
+        pd->lua->pushInt(active_job->spine_count);
+        pd->lua->pushInt(active_job->spine_count);
+        return 3;
+    }
+
     if (!active_job->finalizing) {
         if (active_job->temp_txt_file) {
             pd->file->close(active_job->temp_txt_file);
@@ -3248,6 +3885,38 @@ static int l_step_epub_index(lua_State* L) {
             emitted_notes++;
         }
 
+        /* Serialize decoded inline images into compact JSON array `"images":[{"w":...,"h":...,"b":"..."}]` */
+        bool has_valid_images = false;
+        for (int i = 0; i < active_job->image_count; i++) {
+            if (active_job->images[i].w > 0 && active_job->images[i].h > 0 && active_job->images[i].b64_len > 0) {
+                has_valid_images = true;
+                break;
+            }
+        }
+        if (write_ok && has_valid_images && active_job->image_arena) {
+            const char* imgs_open = "],\"images\":[";
+            write_ok = pd_write_all(active_job->out_pdb_file, imgs_open, strlen(imgs_open));
+            for (int i = 0; write_ok && i < active_job->image_count; i++) {
+                BookImageEntry* img = &active_job->images[i];
+                if (i > 0) write_ok = pd_write_all(active_job->out_pdb_file, ",", 1);
+                if (!write_ok) break;
+                if (img->w > 0 && img->h > 0 && img->b64_len > 0) {
+                    size_t n = 0;
+                    n = buf_append_str(entry_buf, n, sizeof(entry_buf), "{\"w\":");
+                    n = buf_append_uint(entry_buf, n, sizeof(entry_buf), img->w);
+                    n = buf_append_str(entry_buf, n, sizeof(entry_buf), ",\"h\":");
+                    n = buf_append_uint(entry_buf, n, sizeof(entry_buf), img->h);
+                    n = buf_append_str(entry_buf, n, sizeof(entry_buf), ",\"b\":\"");
+                    write_ok = pd_write_all(active_job->out_pdb_file, entry_buf, n) &&
+                               pd_write_all(active_job->out_pdb_file, active_job->image_arena + img->b64_off, img->b64_len) &&
+                               pd_write_all(active_job->out_pdb_file, "\"}", 2);
+                } else {
+                    const char* empty_slot = "{\"w\":0,\"h\":0,\"b\":\"\"}";
+                    write_ok = pd_write_all(active_job->out_pdb_file, empty_slot, strlen(empty_slot));
+                }
+            }
+        }
+
         const char* header_end = "]}\n---PDB---\n";
         if (write_ok) {
             write_ok = pd_write_all(active_job->out_pdb_file, header_end, strlen(header_end));
@@ -3270,6 +3939,18 @@ static int l_step_epub_index(lua_State* L) {
             active_job->note_arena = NULL;
             active_job->note_arena_len = 0;
             active_job->note_arena_cap = 0;
+        }
+        if (active_job->images) {
+            pd_free(active_job->images);
+            active_job->images = NULL;
+            active_job->image_count = 0;
+            active_job->image_cap = 0;
+        }
+        if (active_job->image_arena) {
+            pd_free(active_job->image_arena);
+            active_job->image_arena = NULL;
+            active_job->image_arena_len = 0;
+            active_job->image_arena_cap = 0;
         }
 
         if (!write_ok) {
@@ -3378,6 +4059,9 @@ int eventHandler(PlaydateAPI* playdate, PDSystemEvent event, uint32_t arg) {
         }
         if (!pd->lua->addFunction(l_close_xtc, "folio_c.closeXtc", &err) && err) {
             pd->system->logToConsole("folio_c.closeXtc failed: %s", err);
+        }
+        if (!pd->lua->addFunction(l_blit_pdb_image, "folio_c.blitPdbImage", &err) && err) {
+            pd->system->logToConsole("folio_c.blitPdbImage failed: %s", err);
         }
     } else if (event == kEventTerminate) {
         cleanup_active_job();

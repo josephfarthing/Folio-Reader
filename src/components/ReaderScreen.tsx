@@ -4,6 +4,7 @@ import {
   DEVICE_WIDTH,
   getFooterHeightPx,
   getReflowContentHeight,
+  type BookImage,
   type FontOption,
   type FooterMode,
   type Footnote,
@@ -15,11 +16,42 @@ import {
   SPACING_PRESET_MAP,
 } from '../types';
 import {
+  blitPdbImageToCanvas2D,
   compress1BitPage,
   packRgbaTo1Bit,
   XTC_PAGE_H,
   XTC_SCREEN_W,
 } from '../lib/xtcAndEpub';
+
+const InlinePdbImageCanvas: React.FC<{
+  image: BookImage;
+  darkMode: boolean;
+  alt?: string;
+}> = ({ image, darkMode, alt }) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const fg: [number, number, number] = darkMode ? [183, 181, 173] : [26, 25, 24];
+    const bg: [number, number, number] = darkMode ? [26, 25, 24] : [183, 181, 173];
+    blitPdbImageToCanvas2D(ctx, image, 0, 0, fg, bg);
+  }, [image, darkMode]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      width={image.w}
+      height={image.h}
+      aria-label={alt || 'Book illustration'}
+      className="block pixelated"
+      style={{ width: `${image.w}px`, height: `${image.h}px` }}
+      data-testid="inline-book-image-canvas"
+    />
+  );
+};
 
 export interface ReaderScreenProps {
   visibleLines: LayoutLine[];
@@ -45,6 +77,7 @@ export interface ReaderScreenProps {
   skimChapter: string | null;
   isLoading: boolean;
   pageFootnotes?: Footnote[];
+  bookImages?: BookImage[];
   onOpenFootnotes?: () => void;
   onXtcSampleMetrics?: (compressedBytes: number) => void;
 }
@@ -73,6 +106,7 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
   skimChapter,
   isLoading,
   pageFootnotes = [],
+  bookImages = [],
   onOpenFootnotes,
   onXtcSampleMetrics,
 }) => {
@@ -109,6 +143,13 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
             ctx.beginPath();
             ctx.arc(cx + dx, midY, 2, 0, Math.PI * 2);
             ctx.fill();
+          }
+        } else if (line.isImage && line.imageId) {
+          const img = bookImages[line.imageId - 1];
+          if (img && img.w > 0 && img.h > 0 && img.b) {
+            const drawX = Math.floor((XTC_SCREEN_W - img.w) / 2);
+            const drawY = y + Math.max(0, Math.floor((line.height - img.h) / 2));
+            blitPdbImageToCanvas2D(ctx, img, drawX, drawY, [0, 0, 0], [255, 255, 255]);
           }
         } else if (line.text.trim().length > 0) {
           if (line.isHeading) {
@@ -186,6 +227,7 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
     effectiveLineHeight,
     xtcThreshold,
     darkMode,
+    bookImages,
     onXtcSampleMetrics,
   ]);
 
@@ -284,6 +326,19 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
                   <span className="w-[4px] h-[4px] rounded-full bg-current" />
                   <span className="w-[4px] h-[4px] rounded-full bg-current" />
                   <span className="w-[4px] h-[4px] rounded-full bg-current" />
+                </div>
+              ) : line.isImage && line.imageId && bookImages[line.imageId - 1] ? (
+                <div
+                  key={`${line.start}-${idx}`}
+                  style={{ height: `${line.height}px` }}
+                  className="flex items-center justify-center overflow-hidden"
+                  data-testid="inline-book-image"
+                >
+                  <InlinePdbImageCanvas
+                    image={bookImages[line.imageId - 1]}
+                    darkMode={darkMode}
+                    alt={line.imageAlt}
+                  />
                 </div>
               ) : line.isHeading ? (
                 <div

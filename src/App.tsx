@@ -54,6 +54,7 @@ import {
 import { loadPersistedState, savePersistedState } from './lib/storage';
 import { stepTutorial, TUTORIAL_STEPS } from './lib/tutorialSteps';
 import {
+  blitPdbImageToCanvas2D,
   compress1BitPage,
   encodeXtc2Container,
   EPUB_PDB_VERSION,
@@ -289,8 +290,16 @@ export function App() {
       paraIndent: marginCfg.indent,
       hyphenationEnabled: persisted.hyphenationEnabled,
       measureText,
+      images: parsedBook?.images,
     }),
-    [maxTextWidth, effectiveLineHeight, marginCfg.indent, persisted.hyphenationEnabled, measureText]
+    [
+      maxTextWidth,
+      effectiveLineHeight,
+      marginCfg.indent,
+      persisted.hyphenationEnabled,
+      measureText,
+      parsedBook?.images,
+    ]
   );
 
   // Reset visited page history whenever layout metrics or active book change
@@ -1280,9 +1289,11 @@ export function App() {
           saveProgressForBook(cleanName, 0, parsed.totalChars, true, true);
           const noteSummary =
             parsed.notes.length > 0 ? `, ${parsed.notes.length} footnotes` : '';
+          const validImageCount = parsed.images.filter((im) => im.w > 0 && im.h > 0).length;
+          const imgSummary = validImageCount > 0 ? `, ${validImageCount} images` : '';
           setImportStatus({
             kind: 'ok',
-            message: `Indexed "${cleanName}" (${parsed.chapters.length} chapters${noteSummary}) — ready to read or export.`,
+            message: `Indexed "${cleanName}" (${parsed.chapters.length} chapters${noteSummary}${imgSummary}) — ready to read or export.`,
           });
           return;
         }
@@ -1399,6 +1410,13 @@ export function App() {
               ctx.arc(cx + dx, midY, 2, 0, Math.PI * 2);
               ctx.fill();
             }
+          } else if (l.isImage && l.imageId) {
+            const img = parsedBook.images[l.imageId - 1];
+            if (img && img.w > 0 && img.h > 0 && img.b) {
+              const drawX = Math.floor((XTC_SCREEN_W - img.w) / 2);
+              const imgY = drawY + Math.max(0, Math.floor((l.height - img.h) / 2));
+              blitPdbImageToCanvas2D(ctx, img, drawX, imgY, [0, 0, 0], [255, 255, 255]);
+            }
           } else if (l.text.trim().length > 0) {
             if (l.isHeading) {
               ctx.font = `${boldWeight} ${activeFont.fontSizePx}px ${activeFont.fontFamily}`;
@@ -1503,9 +1521,13 @@ export function App() {
       v: number;
       chapters: Array<{ title: string; index: number }>;
       notes?: Array<{ pos: number; mark: string; text: string }>;
+      images?: typeof parsedBook.images;
     } = { v: EPUB_PDB_VERSION, chapters: metaChapters };
     if (metaNotes.length > 0) {
       headerObj.notes = metaNotes;
+    }
+    if (parsedBook.images.some((im) => im.w > 0 && im.h > 0 && im.b.length > 0)) {
+      headerObj.images = parsedBook.images;
     }
     const rawPdb = `${JSON.stringify(headerObj)}\n---PDB---\n${parsedBook.body}`;
     const blob = new Blob([rawPdb], { type: 'text/plain;charset=utf-8' });
@@ -1707,6 +1729,7 @@ export function App() {
                   skimChapter={skimChapter}
                   isLoading={isLoadingBook}
                   pageFootnotes={pageFootnotes}
+                  bookImages={parsedBook?.images}
                   onOpenFootnotes={handleOpenFootnotes}
                   onXtcSampleMetrics={setLastXtcCompressedBytes}
                 />

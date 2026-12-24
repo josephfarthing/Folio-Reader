@@ -878,6 +878,294 @@
 
   const MAX_FOOTNOTE_REFS = 1024;
   const MAX_FOOTNOTE_TEXT_LEN = 1000;
+  const MAX_BOOK_IMAGES = 64;
+  const MAX_IMAGE_OUT_W = 348;
+  const MAX_IMAGE_OUT_H = 184;
+  const MAX_IMAGE_ARENA_BYTES = 384 * 1024;
+  const INLINE_IMAGE_PREFIX = '\u0006IMG:';
+  const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+  function bytesToBase64(bytes) {
+    let out = '';
+    for (let i = 0; i < bytes.length; i += 3) {
+      const b0 = bytes[i];
+      const has1 = i + 1 < bytes.length;
+      const has2 = i + 2 < bytes.length;
+      const v = (b0 << 16) | ((has1 ? bytes[i + 1] : 0) << 8) | (has2 ? bytes[i + 2] : 0);
+      out +=
+        B64_CHARS[(v >> 18) & 63] +
+        B64_CHARS[(v >> 12) & 63] +
+        (has1 ? B64_CHARS[(v >> 6) & 63] : '=') +
+        (has2 ? B64_CHARS[v & 63] : '=');
+    }
+    return out;
+  }
+
+  function compositeGaOverWhite(gray, alpha) {
+    if (alpha >= 255) return gray;
+    if (alpha <= 0) return 255;
+    return Math.floor((gray * alpha + 255 * (255 - alpha) + 127) / 255);
+  }
+
+  async function encodeGrayAlphaTo1BitBase64(gaPixels, srcW, srcH) {
+    if (!gaPixels || srcW <= 0 || srcH <= 0 || gaPixels.length < srcW * srcH * 2) return null;
+    let minX = srcW;
+    let minY = srcH;
+    let maxX = -1;
+    let maxY = -1;
+    for (let y = 0; y < srcH; y++) {
+      const rowOff = y * srcW * 2;
+      for (let x = 0; x < srcW; x++) {
+        const g = compositeGaOverWhite(gaPixels[rowOff + x * 2], gaPixels[rowOff + x * 2 + 1]);
+        if (g < 248) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+    if (maxX < minX || maxY < minY) return null;
+
+    const cropX0 = Math.max(0, minX - 2);
+    const cropY0 = Math.max(0, minY - 2);
+    const cropX1 = Math.min(srcW - 1, maxX + 2);
+    const cropY1 = Math.min(srcH - 1, maxY + 2);
+    const cropW = cropX1 - cropX0 + 1;
+    const cropH = cropY1 - cropY0 + 1;
+
+    let dstW = cropW;
+    let dstH = cropH;
+    if (dstW > MAX_IMAGE_OUT_W || dstH > MAX_IMAGE_OUT_H) {
+      if (cropW * MAX_IMAGE_OUT_H >= cropH * MAX_IMAGE_OUT_W) {
+        dstW = MAX_IMAGE_OUT_W;
+        dstH = Math.max(1, Math.round((cropH * MAX_IMAGE_OUT_W) / cropW));
+      } else {
+        dstH = MAX_IMAGE_OUT_H;
+        dstW = Math.max(1, Math.round((cropW * MAX_IMAGE_OUT_H) / cropH));
+      }
+    }
+    dstW = Math.max(1, Math.min(MAX_IMAGE_OUT_W, dstW));
+    dstH = Math.max(1, Math.min(MAX_IMAGE_OUT_H, dstH));
+
+    const totalPx = dstW * dstH;
+    const scaled = new Uint8Array(totalPx);
+    let extremeCount = 0;
+
+    for (let dy = 0; dy < dstH; dy++) {
+      const sy0 = cropY0 + Math.floor((dy * cropH) / dstH);
+      const sy1 = Math.min(cropY0 + cropH, Math.max(sy0 + 1, cropY0 + Math.floor(((dy + 1) * cropH) / dstH)));
+      for (let dx = 0; dx < dstW; dx++) {
+        const sx0 = cropX0 + Math.floor((dx * cropW) / dstW);
+        const sx1 = Math.min(cropX0 + cropW, Math.max(sx0 + 1, cropX0 + Math.floor(((dx + 1) * cropW) / dstW)));
+        let sum = 0;
+        let cnt = 0;
+        let minV = 255;
+        for (let sy = sy0; sy < sy1; sy++) {
+          const srow = sy * srcW * 2;
+          for (let sx = sx0; sx < sx1; sx++) {
+            const g = compositeGaOverWhite(gaPixels[srow + sx * 2], gaPixels[srow + sx * 2 + 1]);
+            sum += g;
+            cnt++;
+            if (g < minV) minV = g;
+          }
+        }
+        const avg = cnt > 0 ? Math.floor(sum / cnt) : 255;
+        const v = cnt > 1 && minV < 96 ? Math.floor((avg * 7 + minV * 3) / 10) : avg;
+        scaled[dy * dstW + dx] = v;
+        if (v <= 48 || v >= 208) extremeCount++;
+      }
+    }
+
+    const isLineArt = extremeCount * 100 >= totalPx * 72;
+    const rowBytes = Math.ceil(dstW / 8);
+    const raw = new Uint8Array(rowBytes * dstH);
+    raw.fill(0xff);
+
+    if (isLineArt) {
+      for (let y = 0; y < dstH; y++) {
+        const sOff = y * dstW;
+        const dOff = y * rowBytes;
+        for (let x = 0; x < dstW; x++) {
+          if (scaled[sOff + x] < 165) {
+            raw[dOff + (x >> 3)] &= ~(0x80 >> (x & 7));
+          }
+        }
+      }
+    } else {
+      const errBuf = new Int16Array(totalPx);
+      for (let i = 0; i < totalPx; i++) errBuf[i] = scaled[i];
+      for (let y = 0; y < dstH; y++) {
+        const dOff = y * rowBytes;
+        for (let x = 0; x < dstW; x++) {
+          const idx = y * dstW + x;
+          const oldV = errBuf[idx];
+          const newV = oldV >= 128 ? 255 : 0;
+          if (newV === 0) {
+            raw[dOff + (x >> 3)] &= ~(0x80 >> (x & 7));
+          }
+          const qerr = Math.trunc((oldV - newV) / 8);
+          if (qerr !== 0) {
+            if (x + 1 < dstW) errBuf[idx + 1] += qerr;
+            if (x + 2 < dstW) errBuf[idx + 2] += qerr;
+            if (y + 1 < dstH) {
+              const nr = idx + dstW;
+              if (x > 0) errBuf[nr - 1] += qerr;
+              errBuf[nr] += qerr;
+              if (x + 1 < dstW) errBuf[nr + 1] += qerr;
+            }
+            if (y + 2 < dstH) errBuf[idx + dstW * 2] += qerr;
+          }
+        }
+      }
+    }
+
+    const compressed = await compressZlibBytes(raw);
+    const b = bytesToBase64(compressed);
+    if (!b) return null;
+    return { w: dstW, h: dstH, b: b };
+  }
+
+  async function decodePngFallbackToGrayAlpha(bytes) {
+    if (
+      !bytes ||
+      bytes.length < 33 ||
+      bytes[0] !== 0x89 ||
+      bytes[1] !== 0x50 ||
+      bytes[2] !== 0x4e ||
+      bytes[3] !== 0x47
+    ) {
+      return null;
+    }
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let pos = 8;
+    let width = 0;
+    let height = 0;
+    let bitDepth = 0;
+    let colorType = 0;
+    let interlace = 0;
+    const idatChunks = [];
+
+    while (pos + 12 <= bytes.length) {
+      const len = view.getUint32(pos);
+      const type = String.fromCharCode(bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]);
+      const dataStart = pos + 8;
+      const dataEnd = dataStart + len;
+      if (dataEnd + 4 > bytes.length) break;
+      if (type === 'IHDR' && len >= 13) {
+        width = view.getUint32(dataStart);
+        height = view.getUint32(dataStart + 4);
+        bitDepth = bytes[dataStart + 8];
+        colorType = bytes[dataStart + 9];
+        interlace = bytes[dataStart + 12];
+      } else if (type === 'IDAT') {
+        idatChunks.push(bytes.subarray(dataStart, dataEnd));
+      } else if (type === 'IEND') {
+        break;
+      }
+      pos = dataEnd + 4;
+    }
+
+    const bppMap = { 0: 1, 2: 3, 4: 2, 6: 4 };
+    const bpp = bppMap[colorType];
+    if (!bpp || bitDepth !== 8 || interlace !== 0 || width <= 0 || height <= 0 || width * height > 2500000) {
+      return null;
+    }
+    let totalIdat = 0;
+    for (let i = 0; i < idatChunks.length; i++) totalIdat += idatChunks[i].length;
+    const combined = new Uint8Array(totalIdat);
+    let off = 0;
+    for (let i = 0; i < idatChunks.length; i++) {
+      combined.set(idatChunks[i], off);
+      off += idatChunks[i].length;
+    }
+
+    let inflated;
+    try {
+      inflated = await decompressZlibBytes(combined);
+    } catch (_) {
+      return null;
+    }
+
+    const stride = width * bpp;
+    if (inflated.length < height * (stride + 1)) return null;
+    const raw = new Uint8Array(height * stride);
+    function paeth(a, b, c) {
+      const p = a + b - c;
+      const pa = Math.abs(p - a);
+      const pb = Math.abs(p - b);
+      const pc = Math.abs(p - c);
+      return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+    }
+    for (let y = 0; y < height; y++) {
+      const filter = inflated[y * (stride + 1)];
+      const srcOff = y * (stride + 1) + 1;
+      const dstOff = y * stride;
+      for (let x = 0; x < stride; x++) {
+        const val = inflated[srcOff + x];
+        const left = x >= bpp ? raw[dstOff + x - bpp] : 0;
+        const up = y > 0 ? raw[dstOff - stride + x] : 0;
+        const upLeft = y > 0 && x >= bpp ? raw[dstOff - stride + x - bpp] : 0;
+        let recon = val;
+        if (filter === 1) recon = (val + left) & 0xff;
+        else if (filter === 2) recon = (val + up) & 0xff;
+        else if (filter === 3) recon = (val + ((left + up) >> 1)) & 0xff;
+        else if (filter === 4) recon = (val + paeth(left, up, upLeft)) & 0xff;
+        raw[dstOff + x] = recon;
+      }
+    }
+
+    const ga = new Uint8Array(width * height * 2);
+    for (let i = 0; i < width * height; i++) {
+      if (colorType === 0) {
+        ga[i * 2] = raw[i];
+        ga[i * 2 + 1] = 255;
+      } else if (colorType === 4) {
+        ga[i * 2] = raw[i * 2];
+        ga[i * 2 + 1] = raw[i * 2 + 1];
+      } else if (colorType === 2) {
+        ga[i * 2] = Math.round(raw[i * 3] * 0.299 + raw[i * 3 + 1] * 0.587 + raw[i * 3 + 2] * 0.114);
+        ga[i * 2 + 1] = 255;
+      } else {
+        ga[i * 2] = Math.round(raw[i * 4] * 0.299 + raw[i * 4 + 1] * 0.587 + raw[i * 4 + 2] * 0.114);
+        ga[i * 2 + 1] = raw[i * 4 + 3];
+      }
+    }
+    return { width: width, height: height, ga: ga };
+  }
+
+  async function decodeImageBytesToGrayAlpha(bytes, mimeType) {
+    if (typeof document !== 'undefined' && typeof createImageBitmap === 'function') {
+      try {
+        const blob = new Blob([bytes], { type: mimeType || 'image/png' });
+        const bmp = await createImageBitmap(blob);
+        try {
+          if (bmp.width > 0 && bmp.height > 0 && bmp.width * bmp.height <= 2500000) {
+            const canvas = document.createElement('canvas');
+            canvas.width = bmp.width;
+            canvas.height = bmp.height;
+            const ctx = canvas.getContext('2d', { willReadFrequently: true });
+            if (ctx) {
+              ctx.drawImage(bmp, 0, 0);
+              const rgba = ctx.getImageData(0, 0, bmp.width, bmp.height).data;
+              const ga = new Uint8Array(bmp.width * bmp.height * 2);
+              for (let i = 0; i < bmp.width * bmp.height; i++) {
+                const p = i * 4;
+                ga[i * 2] = Math.round(rgba[p] * 0.299 + rgba[p + 1] * 0.587 + rgba[p + 2] * 0.114);
+                ga[i * 2 + 1] = rgba[p + 3];
+              }
+              return { width: bmp.width, height: bmp.height, ga: ga };
+            }
+          }
+        } finally {
+          bmp.close();
+        }
+      } catch (_) {
+        // Fall through to pure-JS PNG decoder
+      }
+    }
+    return decodePngFallbackToGrayAlpha(bytes);
+  }
 
   function isPlausibleFootnoteMark(raw) {
     const s = String(raw || '').replace(/\s+/g, '').trim();
@@ -1101,7 +1389,7 @@
     return results;
   }
 
-  function stripXhtmlToChapter(xhtml, fallbackTitle, currentZipPath) {
+  function stripXhtmlToChapter(xhtml, fallbackTitle, currentZipPath, imageCollector) {
     let clean = String(xhtml || '').replace(/^\uFEFF/, '');
     clean = clean.replace(/<!--[\s\S]*?-->/g, ' ');
     // Strip <head>, <style>, <script>, <title> blocks (avoiding self-closing tags and <header>)
@@ -1283,6 +1571,42 @@
       if (tag === 'hr') {
         flushParagraph();
         paragraphs.push('* * *');
+        continue;
+      }
+      if ((tag === 'img' || tag === 'image') && !isClosing) {
+        if (navDepth > 0 || noteDefTagStack.length > 0) continue;
+        const rawSrc = (
+          tag === 'img'
+            ? extractXmlAttribute(attrStr, 'src')
+            : extractXmlAttribute(attrStr, 'href')
+        ) || '';
+        const trimmedSrc = rawSrc.trim();
+        const rawAlt = extractXmlAttribute(attrStr, 'alt') || '';
+        const cleanAlt = rawAlt
+          .replace(/[\u0000-\u001f|]+/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 80);
+
+        let emitted = false;
+        if (imageCollector && trimmedSrc && !/^(?:https?:|data:|mailto:)/i.test(trimmedSrc)) {
+          const cleanSrc = trimmedSrc.split('#')[0].split('?')[0];
+          if (cleanSrc && !cleanSrc.toLowerCase().endsWith('.svg')) {
+            const normSrc = normalizeZipPath(curDir, cleanSrc);
+            const imgId = imageCollector.add(normSrc);
+            if (imgId > 0) {
+              flushParagraph();
+              paragraphs.push(
+                cleanAlt ? INLINE_IMAGE_PREFIX + imgId + '|' + cleanAlt : INLINE_IMAGE_PREFIX + imgId
+              );
+              emitted = true;
+            }
+          }
+        }
+        if (!emitted && cleanAlt) {
+          flushParagraph();
+          paragraphs.push('[' + cleanAlt + ']');
+        }
         continue;
       }
       if (tag === 'br') {
@@ -1518,6 +1842,21 @@
       }
     }
     const pendingFootnotes = [];
+    const collectedImagePaths = [];
+    const imageIdByLowerPath = new Map();
+    const imageCollector = {
+      add: function (zipPath) {
+        const key = String(zipPath || '').toLowerCase();
+        if (!key) return 0;
+        const existing = imageIdByLowerPath.get(key);
+        if (existing) return existing;
+        if (collectedImagePaths.length >= MAX_BOOK_IMAGES) return 0;
+        collectedImagePaths.push(zipPath);
+        const id = collectedImagePaths.length;
+        imageIdByLowerPath.set(key, id);
+        return id;
+      },
+    };
     let currentByteIndex = 1;
 
     function mapOffsetAcrossSoftHyphens(hyphenatedStr, plainOffset) {
@@ -1538,12 +1877,19 @@
       if (!html) continue;
       spineHtmlCache.set(zipHref.toLowerCase(), html);
 
-      const chap = stripXhtmlToChapter(html, 'Section ' + (chapters.length + 1), zipHref);
+      const chap = stripXhtmlToChapter(
+        html,
+        'Section ' + (chapters.length + 1),
+        zipHref,
+        imageCollector
+      );
       if (chap.paragraphs.length === 0) continue;
 
       const processedParas = opts.softHyphens
         ? chap.paragraphs.map(function (p) {
-            return p.startsWith('*') && p.endsWith('*') ? p : injectSoftHyphens(p);
+            return (p.startsWith('*') && p.endsWith('*')) || p.startsWith(INLINE_IMAGE_PREFIX)
+              ? p
+              : injectSoftHyphens(p);
           })
         : chap.paragraphs;
 
@@ -1671,11 +2017,47 @@
     }
     notes.sort(function (a, b) { return a.pos - b.pos; });
 
+    // Post-spine inline image conversion pass (1-bit MSB + zlib + base64)
+    const images = [];
+    let imageArenaUsed = 0;
+    for (let i = 0; i < collectedImagePaths.length; i++) {
+      const imgPath = collectedImagePaths[i];
+      let encoded = null;
+      if (imageArenaUsed < MAX_IMAGE_ARENA_BYTES) {
+        try {
+          const imgBytes = await readZipEntryBytes(zip, imgPath);
+          if (imgBytes && imgBytes.length > 0 && imgBytes.length <= 2 * 1024 * 1024) {
+            const lower = imgPath.toLowerCase();
+            const mime = lower.endsWith('.jpg') || lower.endsWith('.jpeg')
+              ? 'image/jpeg'
+              : lower.endsWith('.gif')
+                ? 'image/gif'
+                : lower.endsWith('.bmp')
+                  ? 'image/bmp'
+                  : 'image/png';
+            const decoded = await decodeImageBytesToGrayAlpha(imgBytes, mime);
+            if (decoded) {
+              const cand = await encodeGrayAlphaTo1BitBase64(decoded.ga, decoded.width, decoded.height);
+              if (cand && imageArenaUsed + cand.b.length <= MAX_IMAGE_ARENA_BYTES) {
+                encoded = cand;
+                imageArenaUsed += cand.b.length;
+              }
+            }
+          }
+        } catch (_) {
+          // Skip undecodable image gracefully
+        }
+      }
+      images.push(encoded || { w: 0, h: 0, b: '' });
+    }
+    const hasValidImages = images.some(function (im) { return im.w > 0 && im.h > 0 && im.b.length > 0; });
+
     return {
       title: bookTitle,
       sourceFormat: 'epub',
       chapters,
       notes,
+      images: hasValidImages ? images : [],
       body,
       wordCount: body.trim().split(/\s+/).length,
     };
@@ -1786,9 +2168,22 @@
           })
           .filter(Boolean)
       : [];
+    const cleanImages = Array.isArray(book.images)
+      ? book.images.map(function (im) {
+          const w = Math.max(0, Math.floor((im && im.w) || 0));
+          const h = Math.max(0, Math.floor((im && im.h) || 0));
+          const b = im && typeof im.b === 'string' ? im.b : '';
+          return w > 0 && h > 0 && b.length > 0 ? { w: w, h: h, b: b } : { w: 0, h: 0, b: '' };
+        })
+      : [];
+    const hasValidImages = cleanImages.some(function (im) { return im.w > 0 && im.h > 0 && im.b.length > 0; });
     const headerObj =
-      cleanNotes.length > 0
-        ? { v: 4, chapters: cleanChapters, notes: cleanNotes }
+      cleanNotes.length > 0 || hasValidImages
+        ? Object.assign(
+            { v: 5, chapters: cleanChapters },
+            cleanNotes.length > 0 ? { notes: cleanNotes } : {},
+            hasValidImages ? { images: cleanImages } : {}
+          )
         : { chapters: cleanChapters };
     const text = JSON.stringify(headerObj) + '\n---PDB---\n' + book.body;
     const bytes = textEncoder.encode(text);

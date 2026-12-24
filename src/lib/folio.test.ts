@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import JSZip from 'jszip';
-import { inflate } from 'pako';
+import { deflate, inflate } from 'pako';
 import {
   CONTENT_HEIGHT,
   CRANK_MODE_OPTIONS,
@@ -34,6 +34,7 @@ import {
   findSuffixHyphenBreak,
   INLINE_BOLD_OFF,
   INLINE_BOLD_ON,
+  INLINE_IMAGE_PREFIX,
   INLINE_ITALIC_OFF,
   INLINE_ITALIC_ON,
   isHeadingParagraph,
@@ -72,9 +73,13 @@ import {
 } from './calibreMetadata';
 import {
   compress1BitPage,
+  decodePdbImageTo1Bit,
+  encodeGrayAlphaTo1BitBase64,
   encodeXtc2Container,
   estimateBookXtcMetrics,
   estimatePowerProfile,
+  MAX_IMAGE_OUT_H,
+  MAX_IMAGE_OUT_W,
   packRgbaTo1Bit,
   parseEpubArrayBuffer,
   XTC_PAGE_BYTES,
@@ -649,7 +654,7 @@ test('parseEpubArrayBuffer resolves real EPUB3 nav and EPUB2 toc.ncx chapter tit
   assert.equal(res3.parsed.chapters.length, 2);
   assert.equal(res3.parsed.chapters[0].title, 'I. The Loomings');
   assert.equal(res3.parsed.chapters[1].title, 'II. The Carpet-Bag');
-  assert.ok(res3.rawPdbText.startsWith('{"v":4,"chapters":'));
+  assert.ok(res3.rawPdbText.startsWith('{"v":5,"chapters":'));
   assert.ok(res3.parsed.body.includes('*Chapter One*'));
   assert.ok(res3.parsed.body.includes(`${INLINE_ITALIC_ON}Ishmael${INLINE_ITALIC_OFF}`));
   assert.ok(res3.parsed.body.includes(`${INLINE_BOLD_ON}this night${INLINE_BOLD_OFF}`));
@@ -1497,12 +1502,14 @@ test('c_src/epub_bridge.c uses streaming XHTML extraction, chunked PDB finalizat
   assert.ok(cSrc.includes('is_manifest_readable_or_toc'), 'C OPF manifest must ignore images/CSS/fonts');
   assert.ok(cSrc.includes('find_matching_nav_close'), 'EPUB3 nav parser must track nested <nav> depth');
   assert.ok(cSrc.includes('xs_match_anchor'), 'C streaming XHTML parser must resolve #fragment anchors');
-  assert.match(cSrc, /#define\s+EPUB_PDB_VERSION\s+4/, 'C EPUB bridge must emit v4 PDB headers');
+  assert.match(cSrc, /#define\s+EPUB_PDB_VERSION\s+5/, 'C EPUB bridge must emit v5 PDB headers');
   assert.ok(cSrc.includes('step_resolve_footnote_file'), 'C EPUB bridge must resolve footnote targets in a streaming pass');
   assert.ok(cSrc.includes('\\"notes\\":['), 'C EPUB bridge must serialize notes array in PDB header');
+  assert.ok(cSrc.includes('\\"images\\":['), 'C EPUB bridge must serialize images array in PDB header');
+  assert.ok(cSrc.includes('blitPdbImage'), 'C EPUB bridge must expose folio_c.blitPdbImage to Lua');
 
   const luaSrc = fs.readFileSync(path.resolve(process.cwd(), 'source/main.lua'), 'utf-8');
-  assert.ok(luaSrc.includes('EPUB_CACHE_VERSION <const> = 4'), 'Lua reader must bump EPUB cache version to 4');
+  assert.ok(luaSrc.includes('EPUB_CACHE_VERSION <const> = 5'), 'Lua reader must bump EPUB cache version to 5');
   assert.ok(luaSrc.includes('MODAL_FOOTNOTE <const> = 6'), 'Lua reader must define MODAL_FOOTNOTE');
   assert.ok(luaSrc.includes('ui.getPageFootnotes'), 'Lua reader must detect footnotes on current page');
   assert.ok(luaSrc.includes('ui.drawFootnoteModal'), 'Lua reader must render footnote popover card');
@@ -1512,8 +1519,8 @@ test('c_src/epub_bridge.c uses streaming XHTML extraction, chunked PDB finalizat
   );
 
   const pdxinfo = fs.readFileSync(path.resolve(process.cwd(), 'source/pdxinfo'), 'utf-8');
-  assert.match(pdxinfo, /version=1\.0\.25/);
-  assert.match(pdxinfo, /buildNumber=25/);
+  assert.match(pdxinfo, /version=1\.0\.26/);
+  assert.match(pdxinfo, /buildNumber=26/);
 });
 
 test('parseEpubArrayBuffer extracts EPUB2 (Discworld-style) and EPUB3 footnotes, skips back-links, and round-trips through parseBookContent', async () => {
@@ -1640,6 +1647,240 @@ test('Code review regression invariants across C, Lua, Python, and Web Simulator
   assert.ok(appSrc.includes('saveProgressForBook(cleanName, 0, parsed.totalChars, true, true)'), 'EPUB import must save initial progress under cleanName');
 
   const pySrc = fs.readFileSync(path.resolve(process.cwd(), 'build_pdb.py'), 'utf-8');
-  assert.ok(pySrc.includes('PDB_VERSION = 4'), 'build_pdb.py must emit Folio PDB v4');
-  assert.ok(pySrc.includes('resolve_footnote_body'), 'build_pdb.py must resolve footnotes into v4 header');
+  assert.ok(pySrc.includes('PDB_VERSION = 5'), 'build_pdb.py must emit Folio PDB v5');
+  assert.ok(pySrc.includes('resolve_footnote_body'), 'build_pdb.py must resolve footnotes into v5 header');
+  assert.ok(pySrc.includes('encode_image_bytes_to_1bit_b64'), 'build_pdb.py must encode inline images into v5 header');
 });
+
+function buildMinimalRgbaPng(w: number, h: number, rgba: Uint8Array): Uint8Array {
+  const crcTable = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    crcTable[n] = c >>> 0;
+  }
+  const crc32 = (buf: Uint8Array) => {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const makeChunk = (type: string, data: Uint8Array) => {
+    const out = new Uint8Array(12 + data.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, data.length, false);
+    for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+    out.set(data, 8);
+    dv.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)), false);
+    return out;
+  };
+  const ihdr = new Uint8Array(13);
+  const ihdv = new DataView(ihdr.buffer);
+  ihdv.setUint32(0, w, false);
+  ihdv.setUint32(4, h, false);
+  ihdr[8] = 8; // 8-bit depth
+  ihdr[9] = 6; // RGBA
+  const raw = new Uint8Array(h * (1 + w * 4));
+  for (let y = 0; y < h; y++) {
+    raw[y * (1 + w * 4)] = 0;
+    raw.set(rgba.subarray(y * w * 4, (y + 1) * w * 4), y * (1 + w * 4) + 1);
+  }
+  const idat = deflate(raw);
+  const sig = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+  const c1 = makeChunk('IHDR', ihdr);
+  const c2 = makeChunk('IDAT', idat);
+  const c3 = makeChunk('IEND', new Uint8Array(0));
+  const png = new Uint8Array(sig.length + c1.length + c2.length + c3.length);
+  let o = 0;
+  for (const part of [sig, c1, c2, c3]) {
+    png.set(part, o);
+    o += part.length;
+  }
+  return png;
+}
+
+test('encodeGrayAlphaTo1BitBase64 auto-trims transparent line art, dithers midtones, downscales oversize, and rejects blank spacers', () => {
+  // 1. Transparent-background black-ink note with generous empty padding -> auto-trimmed
+  const w1 = 220;
+  const h1 = 100;
+  const ga1 = new Uint8Array(w1 * h1 * 2);
+  // All pixels transparent (alpha = 0) except a 60x20 black handwritten stroke box at (80..140, 40..60)
+  for (let y = 40; y < 60; y++) {
+    for (let x = 80; x < 140; x++) {
+      if (y === 40 || y === 59 || x === 80 || x === 139 || (x + y) % 7 === 0) {
+        ga1[(y * w1 + x) * 2] = 10;
+        ga1[(y * w1 + x) * 2 + 1] = 255;
+      }
+    }
+  }
+  const enc1 = encodeGrayAlphaTo1BitBase64(ga1, w1, h1);
+  assert.ok(enc1, 'Line-art note should encode');
+  assert.ok(enc1.w <= 70 && enc1.h <= 30, `Expected tight auto-trim around 64x24, got ${enc1.w}x${enc1.h}`);
+  const dec1 = decodePdbImageTo1Bit(enc1);
+  assert.ok(dec1);
+  const stride1 = Math.ceil(enc1.w / 8);
+  assert.equal(dec1.length, stride1 * enc1.h);
+  let blackPixels = 0;
+  for (let y = 0; y < enc1.h; y++) {
+    for (let x = 0; x < enc1.w; x++) {
+      const bit = (dec1[y * stride1 + (x >> 3)] >> (7 - (x & 7))) & 1;
+      if (bit === 0) blackPixels++;
+    }
+  }
+  assert.ok(blackPixels > 100, 'Decoded 1-bit line art should preserve black ink pixels');
+
+  // 2. Shaded midtone gradient -> Atkinson dithering produces a balanced mix of black & white bits
+  const w2 = 120;
+  const h2 = 60;
+  const ga2 = new Uint8Array(w2 * h2 * 2);
+  for (let y = 0; y < h2; y++) {
+    for (let x = 0; x < w2; x++) {
+      ga2[(y * w2 + x) * 2] = Math.round(40 + (x / (w2 - 1)) * 180);
+      ga2[(y * w2 + x) * 2 + 1] = 255;
+    }
+  }
+  const enc2 = encodeGrayAlphaTo1BitBase64(ga2, w2, h2);
+  assert.ok(enc2);
+  const dec2 = decodePdbImageTo1Bit(enc2);
+  assert.ok(dec2);
+  const stride2 = Math.ceil(enc2.w / 8);
+  let midBlack = 0;
+  for (let y = 0; y < enc2.h; y++) {
+    for (let x = 0; x < enc2.w; x++) {
+      if (((dec2[y * stride2 + (x >> 3)] >> (7 - (x & 7))) & 1) === 0) midBlack++;
+    }
+  }
+  assert.ok(midBlack > w2 * h2 * 0.25 && midBlack < w2 * h2 * 0.75, 'Atkinson dithering should yield balanced halftone');
+
+  // 3. Oversize image downscales uniformly to fit within MAX_IMAGE_OUT_W x MAX_IMAGE_OUT_H
+  const w3 = 700;
+  const h3 = 400;
+  const ga3 = new Uint8Array(w3 * h3 * 2);
+  for (let i = 0; i < w3 * h3; i++) {
+    ga3[i * 2] = i % 13 === 0 ? 0 : 255;
+    ga3[i * 2 + 1] = 255;
+  }
+  const enc3 = encodeGrayAlphaTo1BitBase64(ga3, w3, h3);
+  assert.ok(enc3);
+  assert.ok(enc3.w <= MAX_IMAGE_OUT_W && enc3.h <= MAX_IMAGE_OUT_H, `Oversize image must fit ${MAX_IMAGE_OUT_W}x${MAX_IMAGE_OUT_H}`);
+
+  // 4. Blank white spacer is rejected (returns null)
+  const ga4 = new Uint8Array(40 * 20 * 2).fill(255);
+  assert.equal(encodeGrayAlphaTo1BitBase64(ga4, 40, 20), null);
+});
+
+test('EPUB inline black-and-white images round-trip through PDB v5, layoutForwardLines, and layoutBackwardPage', async () => {
+  // Build a crisp 160x48 handwritten-note RGBA PNG (black text-like strokes on transparent background)
+  const w = 160;
+  const h = 48;
+  const rgba = new Uint8Array(w * h * 4);
+  for (let y = 8; y < 40; y++) {
+    for (let x = 12; x < 148; x++) {
+      const border = y === 8 || y === 39 || x === 12 || x === 147;
+      const scrawl = y >= 18 && y <= 30 && ((x % 12 < 3) || (y === 24 && x % 12 < 8));
+      if (border || scrawl) {
+        const idx = (y * w + x) * 4;
+        rgba[idx] = 15;
+        rgba[idx + 1] = 15;
+        rgba[idx + 2] = 15;
+        rgba[idx + 3] = 255;
+      }
+    }
+  }
+  const notePng = buildMinimalRgbaPng(w, h, rgba);
+
+  const zip = new JSZip();
+  zip.file(
+    'META-INF/container.xml',
+    `<?xml version="1.0"?><container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>`
+  );
+  zip.file(
+    'OEBPS/content.opf',
+    `<package version="2.0"><manifest>
+      <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+      <item id="ch1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/>
+      <item id="img1" href="Images/handwritten_note.png" media-type="image/png"/>
+    </manifest><spine toc="ncx"><itemref idref="ch1"/></spine></package>`
+  );
+  zip.file(
+    'OEBPS/toc.ncx',
+    `<ncx><navMap><navPoint id="n1"><navLabel><text>Reaper Man</text></navLabel><content src="Text/ch1.xhtml"/></navPoint></navMap></ncx>`
+  );
+  zip.file('OEBPS/Images/handwritten_note.png', notePng);
+  zip.file(
+    'OEBPS/Text/ch1.xhtml',
+    `<html><body>
+      <h1>Reaper Man</h1>
+      <p>He unfolded the crumpled paper pinned to the barn door:</p>
+      <p><img src="../Images/handwritten_note.png" alt="GONE TO SHARPEN SCYTHE"/></p>
+      <p>The ink was still slightly damp at the edges.</p>
+      <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+        <image xlink:href="../Images/handwritten_note.png"/>
+      </svg>
+      <p><img src="../Images/missing_note.png" alt="Handwritten postscript"/></p>
+    </body></html>`
+  );
+
+  const res = await parseEpubArrayBuffer(await zip.generateAsync({ type: 'arraybuffer' }));
+  assert.ok(res.rawPdbText.startsWith('{"v":5,"chapters":'), 'EPUB with images must emit v5 PDB header');
+  assert.equal(res.parsed.images.length, 2, 'Duplicate image href must reuse slot 1; missing image keeps slot 2 placeholder');
+  assert.ok(res.parsed.images[0].w > 0 && res.parsed.images[0].h > 0 && res.parsed.images[0].b.length > 0);
+  assert.equal(res.parsed.images[1].w, 0, 'Missing image asset should encode as empty placeholder slot');
+  assert.ok(res.parsed.body.includes(`${INLINE_IMAGE_PREFIX}1|GONE TO SHARPEN SCYTHE`));
+  assert.ok(res.parsed.body.includes(`${INLINE_IMAGE_PREFIX}2|Handwritten postscript`));
+
+  // Round-trip through parseBookContent
+  const book = parseBookContent(res.rawPdbText, true);
+  assert.equal(book.images.length, 2);
+  assert.equal(book.images[0].w, res.parsed.images[0].w);
+  assert.equal(book.images[0].h, res.parsed.images[0].h);
+  assert.equal(book.images[0].b, res.parsed.images[0].b);
+
+  // Verify inline layout engine renders the image block, keeps following paragraph flush-left, and supports backward paging
+  const cfg = {
+    maxWidth: 360,
+    lineHeight: 20,
+    paraIndent: 12,
+    hyphenationEnabled: true,
+    measureText: fixedMeasure,
+    images: book.images,
+  };
+  const allLines = layoutForwardLines(book.body, 0, 40, cfg);
+  const imgLineIdx = allLines.findIndex((ln) => ln.isImage && ln.imageId === 1);
+  assert.ok(imgLineIdx > 0, 'Inline image should appear in flow after opening prose');
+  const imgLine = allLines[imgLineIdx];
+  assert.equal(imgLine.imageW, book.images[0].w);
+  assert.equal(imgLine.imageH, book.images[0].h);
+  assert.equal(imgLine.height, book.images[0].h + 12);
+
+  // Paragraph immediately following an inline image must render flush-left (no first-line indent)
+  const afterImgLine = allLines.slice(imgLineIdx + 1).find((ln) => ln.text.trim().length > 0 && !ln.isImage);
+  assert.ok(afterImgLine, 'Expected prose line after inline image');
+  assert.equal(afterImgLine.isParagraphStart, false, 'Paragraph following inline image must not be indented');
+
+  // Missing image with alt text should fall back to centered italic [alt] text
+  const combinedText = allLines.map((l) => l.text).join('\n');
+  assert.ok(combinedText.includes('[Handwritten postscript]'), 'Missing image with alt text should render bracketed fallback');
+
+  // Backward layout must preserve inline images (never trim them as blank lines)
+  const backLines = layoutBackwardPage(book.body, imgLine.stop + 1, CONTENT_HEIGHT, cfg);
+  assert.ok(
+    backLines.some((ln) => ln.isImage && ln.imageId === 1),
+    'Backward pagination ending right after an inline image must retain the image on screen'
+  );
+});
+
+test('Inline image invariants across C, Lua, Python, and vendored stb_image.h', () => {
+  assert.ok(fs.existsSync(path.resolve(process.cwd(), 'c_src/stb_image.h')), 'c_src/stb_image.h must be vendored');
+  const licenses = fs.readFileSync(path.resolve(process.cwd(), 'THIRD_PARTY_LICENSES.md'), 'utf-8');
+  assert.ok(licenses.includes('stb_image'), 'THIRD_PARTY_LICENSES.md must credit stb_image.h');
+
+  const cSrc = fs.readFileSync(path.resolve(process.cwd(), 'c_src/epub_bridge.c'), 'utf-8');
+  assert.ok(cSrc.includes('step_encode_book_image'), 'C EPUB indexer must encode inline images incrementally');
+  assert.ok(cSrc.includes('l_blit_pdb_image'), 'C EPUB bridge must implement native 1-bit image blitter');
+
+  const luaSrc = fs.readFileSync(path.resolve(process.cwd(), 'source/main.lua'), 'utf-8');
+  assert.ok(luaSrc.includes('local bookImages = {}'), 'Lua reader must hold parsed bookImages');
+  assert.ok(luaSrc.includes('sub(prevLine, 1, 5) == "\\6IMG:"'), 'Lua indent rule must treat inline images as flush-left breaks');
+  assert.ok(luaSrc.includes('folio_c.blitPdbImage'), 'Lua renderer must blit inline images via C bridge');
+});
+

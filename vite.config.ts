@@ -18,13 +18,24 @@ export default defineConfig({
       },
     },
   ],
+  optimizeDeps: {
+    entries: ['index.html'],
+  },
   server: {
     host: '0.0.0.0',
     port: 3000,
     allowedHosts: true,
     hmr: false,
     watch: {
-      ignored: ['**/source/**', '**/c_src/**', '**/scripts/**', '**/.playwright-cli/**'],
+      ignored: [
+        '**/source/**',
+        '**/c_src/**',
+        '**/scripts/**',
+        '**/calibre_plugin/**',
+        '**/public/books/**',
+        '**/public/assets/**',
+        '**/.playwright-cli/**',
+      ],
     },
   },
   preview: {

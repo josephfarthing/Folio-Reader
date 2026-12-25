@@ -1519,8 +1519,8 @@ test('c_src/epub_bridge.c uses streaming XHTML extraction, chunked PDB finalizat
   );
 
   const pdxinfo = fs.readFileSync(path.resolve(process.cwd(), 'source/pdxinfo'), 'utf-8');
-  assert.match(pdxinfo, /version=1\.0\.29/);
-  assert.match(pdxinfo, /buildNumber=29/);
+  assert.match(pdxinfo, /version=1\.0\.30/);
+  assert.match(pdxinfo, /buildNumber=30/);
 });
 
 test('parseEpubArrayBuffer extracts EPUB2 (Discworld-style) and EPUB3 footnotes, skips back-links, and round-trips through parseBookContent', async () => {
@@ -1881,6 +1881,8 @@ test('Inline image invariants across C, Lua, Python, and vendored stb_image.h', 
   assert.ok(cSrc.includes('#define STBI_NO_FAILURE_STRINGS'), 'C EPUB bridge must disable stb_image failure strings');
   assert.ok(cSrc.includes('pd->lua->argIsNil(4)'), 'l_blit_pdb_image must guard nil bitmap argument before getBitmap(4)');
   assert.ok(cSrc.includes('push_step_result(0, active_job->current_image_idx, active_job->image_count, "images")'), 'l_step_epub_index must report live image indexing progress');
+  assert.ok(cSrc.includes('MAX_SHADED_IMAGE_PX'), 'C image encoder must filter out overly large detailed shaded illustrations');
+  assert.ok(cSrc.includes('active_job->skip_images = skip_images;'), 'beginEpubIndex must support optional skipImages mode');
 
   const stbiSrc = fs.readFileSync(path.resolve(process.cwd(), 'c_src/stb_image.h'), 'utf-8');
   assert.ok(!stbiSrc.includes('stbi__zbuf a;'), 'stb_image.h must heap-allocate stbi__zbuf (~4 KB) off Playdate thread stack');
@@ -1897,5 +1899,7 @@ test('Inline image invariants across C, Lua, Python, and vendored stb_image.h', 
   assert.ok(luaSrc.includes('*Processing Images*'), 'Indexing UI must show live Processing Images stage');
   assert.ok(luaSrc.includes('Image %d of %d'), 'Indexing UI must display per-image counter');
   assert.ok(luaSrc.includes('find(probe, inStr and \'[\\\\"]\' or \'["%[%]]\', pos)'), 'extractJsonArray must use C-speed string.find jumps to avoid Playdate 10s watchdog stalls');
+  assert.ok(luaSrc.includes('MODAL_RECOVERY') && luaSrc.includes('Convert Without Images'), 'Lua startup must offer crash-recovery Convert Without Images modal');
+  assert.ok(luaSrc.includes('state.pendingIndex'), 'Lua must persist pendingIndex before conversion and clear it after openBookStream succeeds');
 });
 

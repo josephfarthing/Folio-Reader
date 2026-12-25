@@ -89,6 +89,7 @@ local MODAL_SETTINGS <const> = 3
 local MODAL_ALERT <const>    = 4
 local MODAL_TUTORIAL <const> = 5
 local MODAL_FOOTNOTE <const> = 6
+local MODAL_RECOVERY <const> = 7
 local TUTORIAL_STEP_COUNT <const> = 6
 local EPUB_CACHE_VERSION <const> = 5
 local LIB_SORT_AZ <const> = 1
@@ -3000,7 +3001,7 @@ end
 -- on-device via `folio_c.beginEpubIndex` into `cache/<safeName>.pdb` (1 chapter/frame in
 -- `SCENE_INDEXING`). Cache entries are version- and file-size-stamped so updated EPUBs
 -- or indexer upgrades automatically invalidate stale caches (or via manual Re-index).
-local function openBook(book, forceReindex)
+local function openBook(book, forceReindex, skipImages)
     wakeDisplay()
     if lower(sub(book.path, -5)) == ".epub" then
         if not pd.file.isdir("cache") then pd.file.mkdir("cache") end
@@ -3008,6 +3009,8 @@ local function openBook(book, forceReindex)
         local cachePath = "cache/" .. safeName .. ".pdb"
         local epubSize = pd.file.getSize("books/" .. book.path) or 0
         local bEntry = state.books[book.title]
+        local useSkipImages = (skipImages ~= nil) and (skipImages and true or false)
+            or (bEntry and bEntry.skipImages and true or false)
         local cacheValid = (not forceReindex)
             and pd.file.exists(cachePath)
             and bEntry
@@ -3015,7 +3018,17 @@ local function openBook(book, forceReindex)
             and ((not bEntry.epubSize) or (bEntry.epubSize == epubSize))
 
         if cacheValid then
+            -- Guard cached EPUB opens too so a stall/crash parsing a heavy image header
+            -- automatically offers "Convert Without Images" on the next launch.
+            state.pendingIndex = {
+                path = book.path,
+                title = book.title,
+                skipImages = useSkipImages,
+            }
+            flushStateToDisk()
             openBookStream(book, cachePath)
+            state.pendingIndex = nil
+            flushStateToDisk()
             return
         end
         if bookFile then
@@ -3026,15 +3039,29 @@ local function openBook(book, forceReindex)
             pd.file.delete(cachePath)
         end
         if folio_c and folio_c.beginEpubIndex then
-            local ok, totalOrErr = folio_c.beginEpubIndex("books/" .. book.path, cachePath)
+            state.pendingIndex = {
+                path = book.path,
+                title = book.title,
+                skipImages = useSkipImages,
+            }
+            flushStateToDisk()
+
+            local ok, totalOrErr = folio_c.beginEpubIndex("books/" .. book.path, cachePath, useSkipImages and 1 or 0)
             if ok then
-                indexingBook = { book = book, cachePath = cachePath, epubSize = epubSize }
+                indexingBook = {
+                    book = book,
+                    cachePath = cachePath,
+                    epubSize = epubSize,
+                    skipImages = useSkipImages,
+                }
                 indexProgress.curr = 0
                 indexProgress.total = max(1, totalOrErr)
                 indexProgress.phase = "chapters"
                 scene = SCENE_INDEXING
                 return
             else
+                state.pendingIndex = nil
+                flushStateToDisk()
                 alertMessage = "EPUB Error: " .. tostring(totalOrErr)
                 openModal(MODAL_ALERT)
                 return
@@ -3138,6 +3165,36 @@ function ui.drawAlertModal(now)
     gfx.drawTextInRect(alertMessage, 38, 90 + my, 324, 62, nil, nil, kTextAlignment.center)
     setUiMetaFont()
     gfx.drawTextAligned("Press [A] or [B] to dismiss", SCREEN_W / 2, 164 + my, kTextAlignment.center)
+    setUiFont()
+end
+
+ui.recovery = { book = nil, selected = 1 }
+
+function ui.drawRecoveryModal(now)
+    local my = floor(evalTween(anim.modalY, now))
+    ui.drawCard(22, 24 + my, 356, 192)
+    setUiFont()
+    gfx.drawTextAligned("*Indexing Interrupted*", SCREEN_W / 2, 34 + my, kTextAlignment.center)
+    gfx.drawLine(34, 56 + my, 366, 56 + my)
+    local title = (ui.recovery.book and ui.recovery.book.title) or "This book"
+    local msg = "\"" .. sanitizeDisplayText(title) .. "\" didn't finish converting last time. Convert without images?"
+    gfx.drawTextInRect(msg, 34, 64 + my, 332, 52, nil, "...", kTextAlignment.center)
+
+    local opts = { "Convert Without Images", "Back to Library" }
+    for i = 1, 2 do
+        local ry = 122 + (i - 1) * 32 + my
+        local ty = ry + floor((26 - UI_FONT_H) / 2)
+        gfx.drawTextAligned(opts[i], SCREEN_W / 2, ty, kTextAlignment.center)
+        if ui.recovery.selected == i then
+            gfx.setColor(gfx.kColorXOR)
+            gfx.fillRoundRect(42, ry, 316, 26, 4)
+            gfx.setColor(gfx.kColorBlack)
+        end
+    end
+
+    gfx.drawLine(34, 188 + my, 366, 188 + my)
+    setUiMetaFont()
+    gfx.drawTextAligned("[U/D] Choose · [A] Confirm · [B] Cancel", SCREEN_W / 2, 193 + my, kTextAlignment.center)
     setUiFont()
 end
 
@@ -3407,6 +3464,7 @@ function ui.getBookOptionRows(targetBook)
     insert(rows, { kind = "resetProgress", label = "Reset Progress" })
     if lower(targetBook.ext or "") == ".epub" then
         insert(rows, { kind = "reindexEpub", label = "Re-index EPUB" })
+        insert(rows, { kind = "reindexNoImages", label = "Re-index (No Images)" })
     end
     local curFolder = calibre.getBookFolder(targetBook.title)
     insert(rows, { kind = "shelf", folder = nil, label = (not curFolder and "> " or "  ") .. "Shelf: None" })
@@ -3930,6 +3988,8 @@ function ui.drawLibrary(now)
         ui.drawSettingsModal(now)
     elseif activeModal == MODAL_ALERT then
         ui.drawAlertModal(now)
+    elseif activeModal == MODAL_RECOVERY then
+        ui.drawRecoveryModal(now)
     elseif activeModal == MODAL_TUTORIAL then
         ui.drawTutorialModal(now)
     end
@@ -4120,6 +4180,8 @@ function ui.drawReader(now)
         ui.drawSettingsModal(now)
     elseif activeModal == MODAL_ALERT then
         ui.drawAlertModal(now)
+    elseif activeModal == MODAL_RECOVERY then
+        ui.drawRecoveryModal(now)
     elseif activeModal == MODAL_TUTORIAL then
         ui.drawTutorialModal(now)
     end
@@ -4304,11 +4366,17 @@ function pd.update()
                 end
                 bEntry.cacheVer = EPUB_CACHE_VERSION
                 bEntry.epubSize = indexingBook.epubSize
+                bEntry.skipImages = indexingBook.skipImages and true or false
                 bEntry.lutKey = ""
                 bEntry.lut = { 1 }
                 flushStateToDisk()
                 openBookStream(indexingBook.book, indexingBook.cachePath)
+                -- Clear crash-recovery marker only AFTER indexing AND initial book open succeed.
+                state.pendingIndex = nil
+                flushStateToDisk()
             else
+                state.pendingIndex = nil
+                flushStateToDisk()
                 scene = SCENE_LIBRARY
                 alertMessage = "Could not create EPUB cache file."
                 openModal(MODAL_ALERT)
@@ -4340,6 +4408,16 @@ function pd.AButtonDown()
     wakeDisplay()
     if activeModal == MODAL_ALERT or activeModal == MODAL_FOOTNOTE then
         closeModal()
+        return
+    end
+    if activeModal == MODAL_RECOVERY then
+        local recBook = ui.recovery.book
+        local choice = ui.recovery.selected
+        ui.recovery.book = nil
+        closeModal()
+        if choice == 1 and recBook then
+            openBook(recBook, true, true)
+        end
         return
     end
     if activeModal == MODAL_TUTORIAL then
@@ -4392,7 +4470,10 @@ function pd.AButtonDown()
                         closeModal()
                     elseif chosen.kind == "reindexEpub" then
                         closeModal()
-                        openBook(targetBook, true)
+                        openBook(targetBook, true, false)
+                    elseif chosen.kind == "reindexNoImages" then
+                        closeModal()
+                        openBook(targetBook, true, true)
                     elseif chosen.kind == "shelf" then
                         state.folderMap[targetBook.title] = chosen.folder or ""
                         flushStateToDisk()
@@ -4473,6 +4554,10 @@ function pd.upButtonDown()
     if pd.keyboard.isVisible() then return end
     resetCrankAccum()
     wakeDisplay()
+    if activeModal == MODAL_RECOVERY then
+        ui.recovery.selected = (ui.recovery.selected == 1) and 2 or 1
+        return
+    end
     if activeModal == MODAL_FOOTNOTE then
         local step = (ui.fnModal.lineH >= 38) and ui.fnModal.lineH or (ui.fnModal.lineH * 2)
         ui.scrollFootnoteBy(-step)
@@ -4508,6 +4593,10 @@ function pd.downButtonDown()
     if pd.keyboard.isVisible() then return end
     resetCrankAccum()
     wakeDisplay()
+    if activeModal == MODAL_RECOVERY then
+        ui.recovery.selected = (ui.recovery.selected == 1) and 2 or 1
+        return
+    end
     if activeModal == MODAL_FOOTNOTE then
         local step = (ui.fnModal.lineH >= 38) and ui.fnModal.lineH or (ui.fnModal.lineH * 2)
         ui.scrollFootnoteBy(step)
@@ -4632,6 +4721,14 @@ end
 function pd.cranked(change, _)
     if pd.keyboard.isVisible() or pd.isCrankDocked() then
         resetCrankAccum()
+        return
+    end
+    if activeModal == MODAL_RECOVERY then
+        local ticks = consumeMenuCrankTicks(change)
+        if ticks ~= 0 then
+            wakeDisplay()
+            ui.recovery.selected = (ui.recovery.selected == 1) and 2 or 1
+        end
         return
     end
     if activeModal == MODAL_FOOTNOTE then
@@ -4849,14 +4946,47 @@ loadState()
 scanBooks()
 setupMenus()
 
-if state.lastBookPath then
+local handledCrashRecovery = false
+if state.pendingIndex and state.pendingIndex.path then
+    local pending = state.pendingIndex
+    state.pendingIndex = nil
+    flushStateToDisk()
+
+    local safeName = calibre.buildCacheSlug(pending.path)
+    local staleCache = "cache/" .. safeName .. ".pdb"
+    if pd.file.exists(staleCache) then
+        pd.file.delete(staleCache)
+    end
+
+    local recBook = nil
+    for i = 1, #masterLibrary do
+        if masterLibrary[i].path == pending.path then
+            recBook = masterLibrary[i]
+            break
+        end
+    end
+
+    if recBook then
+        handledCrashRecovery = true
+        if not pending.skipImages then
+            ui.recovery.book = recBook
+            ui.recovery.selected = 1
+            openModal(MODAL_RECOVERY)
+        else
+            alertMessage = "\"" .. sanitizeDisplayText(recBook.title) .. "\" couldn't finish loading last time and was skipped."
+            openModal(MODAL_ALERT)
+        end
+    end
+end
+
+if (not handledCrashRecovery) and state.lastBookPath then
     for i = 1, #masterLibrary do
         if masterLibrary[i].path == state.lastBookPath then
             openBook(masterLibrary[i])
             break
         end
     end
-elseif not state.tutorialSeen then
+elseif (not handledCrashRecovery) and not state.tutorialSeen then
     tutorialStep = 1
     openModal(MODAL_TUTORIAL)
 end

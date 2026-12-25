@@ -82,14 +82,15 @@
 #define XHTML_TAG_BUF_MAX        2048
 #define FINAL_COPY_IO_BUF        16384
 #define FINAL_COPY_CHUNK_BYTES   (256 * 1024)
-#define MAX_BOOK_IMAGES          64
-#define MAX_IMAGE_SRC_BYTES      (768 * 1024)
-#define MAX_IMAGE_SRC_PIXELS     1000000
-#define MAX_IMAGE_SRC_DIM        2048
+#define MAX_BOOK_IMAGES          48
+#define MAX_IMAGE_SRC_BYTES      (384 * 1024)
+#define MAX_IMAGE_SRC_PIXELS     640000
+#define MAX_IMAGE_SRC_DIM        1400
 #define MAX_IMAGE_OUT_W          348
 #define MAX_IMAGE_OUT_H          184
+#define MAX_SHADED_IMAGE_PX      28000
 #define MAX_IMAGE_RAW_1BIT_BYTES (((MAX_IMAGE_OUT_W + 7) / 8) * MAX_IMAGE_OUT_H)
-#define MAX_IMAGE_ARENA_BYTES    (384 * 1024)
+#define MAX_IMAGE_ARENA_BYTES    (256 * 1024)
 #define EPUB_PDB_VERSION         5
 
 /*
@@ -1058,6 +1059,7 @@ typedef struct {
     mz_zip_reader_extract_iter_state* active_iter; /* Open ZIP stream for multi-frame giant chapters */
     uint32_t        total_bytes_written;    /* 1-based offset into PDB text body (matches Lua string indices) */
     uint32_t        final_copied_bytes;     /* Bytes copied from temp file into final PDB during finalization */
+    bool            skip_images;            /* When true, skip extracting inline EPUB images (crash-recovery / text-only mode) */
 } EpubJob;
 
 static EpubJob* active_job = NULL;
@@ -2468,7 +2470,8 @@ static void xs_handle_tag(EpubJob* job, XhtmlStreamCtx* ctx) {
         while (calen > 0 && clean_alt[calen - 1] == ' ') calen--;
         clean_alt[calen] = '\0';
 
-        if (raw_src[0] != '\0' &&
+        if (!job->skip_images &&
+            raw_src[0] != '\0' &&
             !str_istarts_with(raw_src, strlen(raw_src), "http:") &&
             !str_istarts_with(raw_src, strlen(raw_src), "https:") &&
             !str_istarts_with(raw_src, strlen(raw_src), "data:")) {
@@ -3342,8 +3345,15 @@ static FOLIO_NOINLINE bool encode_gray_alpha_to_1bit_b64(
         }
     }
 
-    /* Pass 3 & 4: high-contrast line art threshold vs Atkinson dithering -> 1-bit MSB */
+    /* Pass 3 & 4: high-contrast line art threshold vs Atkinson dithering -> 1-bit MSB.
+     * Skip overly large, heavily shaded/detailed illustrations (e.g. full-page engravings
+     * or photos) that do not translate well to Playdate's 1-bit screen, while always
+     * keeping crisp handwritten notes, typography, and compact vignettes. */
     bool is_line_art = ((uint64_t)extreme_count * 100u >= (uint64_t)total_px * 72u);
+    if (!is_line_art && total_px > MAX_SHADED_IMAGE_PX) {
+        pd_free(scaled);
+        return false;
+    }
     size_t row_bytes = (size_t)((dst_w + 7) / 8);
     size_t raw_bytes = row_bytes * (size_t)dst_h;
     uint8_t* raw = (uint8_t*)pd_malloc(raw_bytes);
@@ -3602,7 +3612,7 @@ static bool write_json_escaped(SDFile* f, const char* s, size_t len) {
  * `META-INF/container.xml` (with a central-directory `.opf` fallback), builds
  * the filtered spine and TOC tables, and opens the temporary plain-text staging file.
  *
- * Lua signature: local ok, totalChaptersOrErr = folio_c.beginEpubIndex(epubPath, outPdbPath)
+ * Lua signature: local ok, totalChaptersOrErr = folio_c.beginEpubIndex(epubPath, outPdbPath [, skipImagesInt])
  */
 static int l_begin_epub_index(lua_State* L) {
     (void)L;
@@ -3615,6 +3625,9 @@ static int l_begin_epub_index(lua_State* L) {
         pd->lua->pushString("Invalid arguments");
         return 2;
     }
+    bool skip_images = (pd->lua->getArgCount() >= 3 &&
+                        !pd->lua->argIsNil(3) &&
+                        pd->lua->getArgInt(3) != 0);
 
     active_job = (EpubJob*)pd_calloc(1, sizeof(EpubJob));
     if (!active_job) {
@@ -3622,6 +3635,7 @@ static int l_begin_epub_index(lua_State* L) {
         pd->lua->pushString("Out of memory");
         return 2;
     }
+    active_job->skip_images = skip_images;
 
     buf_append_str(active_job->out_pdb_path, 0, MAX_PATH_LEN, out_pdb_path);
     size_t tpos = buf_append_str(active_job->temp_txt_path, 0, MAX_PATH_LEN, out_pdb_path);

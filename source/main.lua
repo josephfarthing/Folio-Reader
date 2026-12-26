@@ -927,6 +927,10 @@ local function updatePowerGovernor()
 
     -- Keep Library & open modals snappy while easing down on deep inactivity (50Hz -> 30Hz -> 10Hz, 0 SPI writes)
     if scene == SCENE_LIBRARY or activeModal ~= MODAL_NONE then
+        if scene == SCENE_LIBRARY and activeModal == MODAL_NONE and ui and ui.cover and ui.cover.prewarmPending then
+            setRefreshHz(ACTIVE_REFRESH_HZ)
+            return
+        end
         if idleMs > DEEP_IDLE_MS then
             setRefreshHz(READ_WAIT_HZ)
         elseif idleMs > ACTIVE_HOLD_MS then
@@ -2889,6 +2893,9 @@ local function syncLibrarySelection(animate)
         snapTween(anim.shelfScrollX, targetScrollX)
         snapTween(anim.shelfLift, 4)
     end
+    if ui and ui.cover then
+        ui.cover.prewarmPending = true
+    end
 end
 
 ----------------------------------------------------------------------
@@ -3176,6 +3183,7 @@ do
                             insert(outList, {
                                 path = relPath,
                                 title = displayTitle,
+                                sortKey = lower(displayTitle),
                                 author = author,
                                 subtitle = subtitle,
                                 tags = tags,
@@ -3320,11 +3328,11 @@ refreshVisibleBooks = function(keepShelfScrollY)
             local ra = (sa and sa.lastReadAt) or 0
             local rb = (sb and sb.lastReadAt) or 0
             if ra ~= rb then return ra > rb end
-            return lower(a.title) < lower(b.title)
+            return (a.sortKey or lower(a.title)) < (b.sortKey or lower(b.title))
         end)
     else
         table.sort(visibleBooks, function(a, b)
-            return lower(a.title) < lower(b.title)
+            return (a.sortKey or lower(a.title)) < (b.sortKey or lower(b.title))
         end)
     end
 
@@ -3344,6 +3352,12 @@ scanBooks = function()
     masterLibrary = {}
     if not pd.file.isdir("books") then pd.file.mkdir("books") end
     if not pd.file.isdir("cache") then pd.file.mkdir("cache") end
+    if ui and ui.cover then
+        ui.cover.scanDone = false
+        ui.cover.scanCursor = 1
+        ui.cover.scannedSet = {}
+        ui.cover.prewarmPending = true
+    end
 
     local manifest = calibre.loadManifest()
     local opfCache = {}
@@ -3363,7 +3377,7 @@ scanBooks = function()
         markStateDirty()
     end
     calibre.resolveShelves()
-    table.sort(masterLibrary, function(a, b) return lower(a.title) < lower(b.title) end)
+    table.sort(masterLibrary, function(a, b) return (a.sortKey or lower(a.title)) < (b.sortKey or lower(b.title)) end)
     refreshVisibleBooks()
 end
 
@@ -3535,8 +3549,12 @@ local function openBook(book, forceReindex, skipImages)
             end
             ui.invalidateBookCover(book.path)
             ui.cover.scanDone = false
+            ui.cover.scanCursor = 1
         end
         if folio_c and folio_c.beginEpubIndex then
+            if ui and ui.trimCoverCaches then
+                ui.trimCoverCaches()
+            end
             state.pendingIndex = {
                 path = book.path,
                 title = book.title,
@@ -3909,17 +3927,24 @@ end
 
 ui.cover = {
     lru = {},
-    order = {},
-    maxItems = 20,
+    used = {},
+    count = 0,
+    tick = 0,
+    maxItems = 96,
     scanDone = false,
+    scanCursor = 1,
+    scannedSet = {},
     lastScanMs = 0,
+    prewarmPending = true,
 }
 
 -- Off-screen 1-bit bitmap cache for procedural covers (eliminates 50fps text/shape redraws)
 ui.procCover = {
     lru = {},
-    order = {},
-    maxItems = 24,
+    used = {},
+    count = 0,
+    tick = 0,
+    maxItems = 64,
 }
 
 ui.openAnim = {
@@ -4104,17 +4129,34 @@ end
 
 function ui.invalidateBookCover(bookPath)
     if not bookPath then return end
-    ui.cover.lru[bookPath] = nil
-    for i = #ui.cover.order, 1, -1 do
-        if ui.cover.order[i] == bookPath then
-            remove(ui.cover.order, i)
-        end
+    if ui.cover.lru[bookPath] ~= nil then
+        ui.cover.lru[bookPath] = nil
+        ui.cover.used[bookPath] = nil
+        ui.cover.count = max(0, (ui.cover.count or 0) - 1)
     end
+    if ui.cover.scannedSet then
+        ui.cover.scannedSet[bookPath] = nil
+    end
+    ui.cover.prewarmPending = true
+end
+
+function ui.trimCoverCaches()
+    ui.cover.lru = {}
+    ui.cover.used = {}
+    ui.cover.count = 0
+    ui.cover.prewarmPending = true
+    ui.procCover.lru = {}
+    ui.procCover.used = {}
+    ui.procCover.count = 0
+    collectgarbage("collect")
 end
 
 function ui.getBookCoverPath(book)
     if not book or not book.path then return nil end
-    return "cache/" .. calibre.buildCacheSlug(book.path) .. ".cov"
+    if book._covPath then return book._covPath end
+    local covPath = "cache/" .. calibre.buildCacheSlug(book.path) .. ".cov"
+    book._covPath = covPath
+    return covPath
 end
 
 function ui.materializeCoverSidecar(book, coverObj)
@@ -4286,7 +4328,147 @@ function ui.extractCoverForBook(book)
 
     local srcSize = pd.file.getSize("books/" .. book.path) or 0
     ui.writeEmptyCoverSentinel(covPath, srcSize)
-    ui.cover.lru[book.path] = false
+    ui.cachePutCover(book.path, false)
+    return false
+end
+
+function ui.cachePutCover(bookPath, entry)
+    if not bookPath then return end
+    local c = ui.cover
+    c.tick = (c.tick or 0) + 1
+    if c.lru[bookPath] == nil then
+        if (c.count or 0) >= (c.maxItems or 96) then
+            local oldestKey, oldestTick = nil, nil
+            for k, t in pairs(c.used) do
+                if not oldestTick or t < oldestTick then
+                    oldestTick = t
+                    oldestKey = k
+                end
+            end
+            if oldestKey then
+                c.lru[oldestKey] = nil
+                c.used[oldestKey] = nil
+                c.count = max(0, (c.count or 1) - 1)
+            end
+        end
+        c.count = (c.count or 0) + 1
+    end
+    c.lru[bookPath] = entry
+    c.used[bookPath] = c.tick
+end
+
+-- Pre-scales/centers a cover bitmap ONCE into exact 66x94 card art so 50fps shelf scrolling
+-- uses pure 1:1 DMA img:draw() instead of slow per-frame software drawScaled().
+function ui.fitCoverToCard(srcImg, srcW, srcH, targetW, targetH)
+    if not srcImg then return nil end
+    local tw = targetW or 66
+    local th = targetH or 94
+    local sw = max(1, floor(srcW or tw))
+    local sh = max(1, floor(srcH or th))
+    if sw == tw and sh == th then
+        return srcImg
+    end
+    local fitted = gfx.image.new(tw, th, gfx.kColorWhite)
+    if not fitted then return srcImg end
+    gfx.pushContext(fitted)
+    local scale = min(tw / sw, th / sh)
+    if abs(scale - 1.0) < 0.06 then
+        local dx = floor((tw - sw) / 2)
+        local dy = floor((th - sh) / 2)
+        srcImg:draw(dx, dy)
+    else
+        local dw = floor(sw * scale)
+        local dh = floor(sh * scale)
+        local dx = floor((tw - dw) / 2)
+        local dy = floor((th - dh) / 2)
+        srcImg:drawScaled(dx, dy, scale)
+    end
+    gfx.popContext()
+    return fitted
+end
+
+function ui.stepCoverPrewarm()
+    if state.libViewMode == "list" then
+        ui.cover.prewarmPending = false
+        return false
+    end
+    if not ui.cover.prewarmPending then return false end
+    if hasActiveAnimations() then return false end
+
+    local rows = ui.shelfRowsCache
+    if not rows or #rows == 0 then
+        ui.cover.prewarmPending = false
+        return false
+    end
+
+    local activeRowIdx = ui.getActiveShelfRowIndex()
+    local function tryWarmBook(b, isVisibleCard)
+        if not b or not b.path then return false end
+        local cached = ui.cover.lru[b.path]
+        if cached == nil then
+            local entry = ui.getCoverImage(b, false)
+            if not entry then
+                ui.getProceduralCoverImage(b, 66, 94, false)
+            end
+            if isVisibleCard then
+                isDirty = true
+            end
+            return true
+        elseif cached == false then
+            local procKey = (b.title or "Book") .. "|" .. (b.author or "") .. "|66x94"
+            if not ui.procCover.lru[procKey] then
+                ui.getProceduralCoverImage(b, 66, 94, false)
+                if isVisibleCard then
+                    isDirty = true
+                end
+                return true
+            end
+        end
+        return false
+    end
+
+    -- 1. Active row: warm focused book first, then expand outward (+/- 5 cards)
+    local activeRow = rows[activeRowIdx]
+    if activeRow and activeRow.books and #activeRow.books > 0 then
+        local rBooks = activeRow.books
+        local center = max(1, min(#rBooks, selectedBookIdx or 1))
+        if tryWarmBook(rBooks[center], true) then return true end
+        for d = 1, 5 do
+            local rIdx = center + d
+            if rIdx <= #rBooks then
+                if tryWarmBook(rBooks[rIdx], d <= 3) then return true end
+            end
+            local lIdx = center - d
+            if lIdx >= 1 then
+                if tryWarmBook(rBooks[lIdx], d <= 3) then return true end
+            end
+        end
+    end
+
+    -- 2. Immediate neighbor shelf rows (next row peeking below + previous row above)
+    local rowOffsets = { 1, -1 }
+    for oi = 1, #rowOffsets do
+        local ri = activeRowIdx + rowOffsets[oi]
+        local row = rows[ri]
+        if row and row.books and #row.books > 0 then
+            local rBooks = row.books
+            local center = max(1, min(#rBooks, ui.shelfBookIndices[row.tabIdx] or 1))
+            local isPeeking = (rowOffsets[oi] == 1)
+            if tryWarmBook(rBooks[center], isPeeking) then return true end
+            for d = 1, 3 do
+                local rIdx = center + d
+                if rIdx <= #rBooks then
+                    if tryWarmBook(rBooks[rIdx], isPeeking) then return true end
+                end
+                local lIdx = center - d
+                if lIdx >= 1 then
+                    if tryWarmBook(rBooks[lIdx], isPeeking) then return true end
+                end
+            end
+        end
+    end
+
+    ui.cover.prewarmPending = false
     return false
 end
 
@@ -4296,6 +4478,12 @@ function ui.stepShelfCoverScan(now)
     if hasActiveAnimations() then return end
     ui.cover.lastScanMs = now
 
+    local scanned = ui.cover.scannedSet
+    if not scanned then
+        scanned = {}
+        ui.cover.scannedSet = scanned
+    end
+
     -- Prioritize currently visible books around the focused card first
     local target = nil
     if visibleBooks and #visibleBooks > 0 then
@@ -4304,21 +4492,34 @@ function ui.stepShelfCoverScan(now)
         local endI = min(totalVis, (selectedBookIdx or 1) + 4)
         for i = startI, endI do
             local b = visibleBooks[i]
-            if b and ui.needsCoverScan(b) then
-                target = b
-                break
+            if b and b.path and not scanned[b.path] then
+                if ui.needsCoverScan(b) then
+                    target = b
+                    break
+                else
+                    scanned[b.path] = true
+                end
             end
         end
     end
 
+    -- O(1) amortized monotonic cursor across masterLibrary (never re-stats already-checked books)
     if not target and masterLibrary then
-        for i = 1, #masterLibrary do
-            local b = masterLibrary[i]
-            if b and ui.needsCoverScan(b) then
-                target = b
-                break
+        local totalLib = #masterLibrary
+        local cursor = ui.cover.scanCursor or 1
+        while cursor <= totalLib do
+            local b = masterLibrary[cursor]
+            cursor = cursor + 1
+            if b and b.path and not scanned[b.path] then
+                if ui.needsCoverScan(b) then
+                    target = b
+                    break
+                else
+                    scanned[b.path] = true
+                end
             end
         end
+        ui.cover.scanCursor = cursor
     end
 
     if not target then
@@ -4327,17 +4528,26 @@ function ui.stepShelfCoverScan(now)
     end
 
     local extracted = ui.extractCoverForBook(target)
+    scanned[target.path] = true
     if extracted then
+        ui.cover.prewarmPending = true
         isDirty = true
         wakeDisplay()
     end
 end
 
-function ui.getCoverImage(book)
-    if not book or not book.path then return nil end
+function ui.getCoverImage(book, deferDecode)
+    if not book or not book.path then return nil, false end
     local cached = ui.cover.lru[book.path]
     if cached ~= nil then
-        return (cached ~= false) and cached or nil
+        ui.cover.tick = (ui.cover.tick or 0) + 1
+        ui.cover.used[book.path] = ui.cover.tick
+        return (cached ~= false) and cached or nil, false
+    end
+
+    if deferDecode then
+        ui.cover.prewarmPending = true
+        return nil, true
     end
 
     local entry = false
@@ -4356,7 +4566,8 @@ function ui.getCoverImage(book)
                     local ch = max(1, min(160, floor(tonumber(dec.h))))
                     local img = gfx.image.new(cw, ch, gfx.kColorWhite)
                     if img and folio_c.blitPdbImage(dec.b, cw, ch, img, 0, 0) then
-                        entry = { img = img, w = cw, h = ch }
+                        local fitted = ui.fitCoverToCard(img, cw, ch, 66, 94)
+                        entry = { img = fitted or img, w = 66, h = 94 }
                     end
                 end
             end
@@ -4370,18 +4581,14 @@ function ui.getCoverImage(book)
             local img = gfx.image.new(builtinAsset)
             if img then
                 local bw, bh = img:getSize()
-                entry = { img = img, w = bw or 68, h = bh or 96 }
+                local fitted = ui.fitCoverToCard(img, bw or 68, bh or 96, 66, 94)
+                entry = { img = fitted or img, w = 66, h = 94 }
             end
         end
     end
 
-    ui.cover.lru[book.path] = entry
-    insert(ui.cover.order, book.path)
-    while #ui.cover.order > ui.cover.maxItems do
-        local oldest = remove(ui.cover.order, 1)
-        if oldest then ui.cover.lru[oldest] = nil end
-    end
-    return (entry ~= false) and entry or nil
+    ui.cachePutCover(book.path, entry)
+    return (entry ~= false) and entry or nil, false
 end
 
 function ui.hashTitle(str)
@@ -4416,11 +4623,11 @@ function ui.sortBookSlice(list)
             local ra = (sa and sa.lastReadAt) or 0
             local rb = (sb and sb.lastReadAt) or 0
             if ra ~= rb then return ra > rb end
-            return lower(a.title) < lower(b.title)
+            return (a.sortKey or lower(a.title)) < (b.sortKey or lower(b.title))
         end)
     else
         table.sort(list, function(a, b)
-            return lower(a.title) < lower(b.title)
+            return (a.sortKey or lower(a.title)) < (b.sortKey or lower(b.title))
         end)
     end
 end
@@ -4516,13 +4723,19 @@ function ui.selectShelfRow(nextRowIdx)
     local clamped = max(1, min(#rows, nextRowIdx))
     local row = rows[clamped]
     if not row or row.tabIdx == currentTabIdx then return end
+    local prevTabIdx = currentTabIdx
     currentTabIdx = row.tabIdx
+    visibleBooks = row.books or {}
     local savedIdx = ui.shelfBookIndices[currentTabIdx] or 1
-    refreshVisibleBooks(true)
     selectedBookIdx = max(1, min(max(1, #visibleBooks), savedIdx))
     syncLibrarySelection(false)
     startTween(anim.shelfLift, 0, 4, 180)
     ui.syncShelfRowScroll(true)
+    local prevIsFolder = (prevTabIdx > 0 and prevTabIdx <= #state.folders)
+    local nextIsFolder = (currentTabIdx > 0 and currentTabIdx <= #state.folders)
+    if prevIsFolder ~= nextIsFolder then
+        setupMenus()
+    end
     wakeDisplay()
 end
 
@@ -4736,10 +4949,19 @@ function ui.drawEditorialCover(book, x, y, w, h)
     setUiFont()
 end
 
-function ui.getProceduralCoverImage(book, w, h)
+function ui.getProceduralCoverImage(book, w, h, deferRender)
     local key = (book.title or "Book") .. "|" .. (book.author or "") .. "|" .. w .. "x" .. h
-    local cached = ui.procCover.lru[key]
-    if cached then return cached end
+    local pc = ui.procCover
+    local cached = pc.lru[key]
+    if cached then
+        pc.tick = (pc.tick or 0) + 1
+        pc.used[key] = pc.tick
+        return cached
+    end
+    if deferRender then
+        ui.cover.prewarmPending = true
+        return nil
+    end
 
     local img = gfx.image.new(w, h, gfx.kColorWhite)
     if not img then return nil end
@@ -4747,12 +4969,26 @@ function ui.getProceduralCoverImage(book, w, h)
     ui.drawEditorialCover(book, 0, 0, w, h)
     gfx.popContext()
 
-    ui.procCover.lru[key] = img
-    insert(ui.procCover.order, key)
-    while #ui.procCover.order > ui.procCover.maxItems do
-        local oldest = remove(ui.procCover.order, 1)
-        if oldest then ui.procCover.lru[oldest] = nil end
+    pc.tick = (pc.tick or 0) + 1
+    if pc.lru[key] == nil then
+        if (pc.count or 0) >= (pc.maxItems or 64) then
+            local oldestKey, oldestTick = nil, nil
+            for k, t in pairs(pc.used) do
+                if not oldestTick or t < oldestTick then
+                    oldestTick = t
+                    oldestKey = k
+                end
+            end
+            if oldestKey then
+                pc.lru[oldestKey] = nil
+                pc.used[oldestKey] = nil
+                pc.count = max(0, (pc.count or 1) - 1)
+            end
+        end
+        pc.count = (pc.count or 0) + 1
     end
+    pc.lru[key] = img
+    pc.used[key] = pc.tick
     return img
 end
 
@@ -4987,7 +5223,7 @@ function ui.drawBookOpenOverlay(now)
     end
 end
 
-function ui.drawBookCoverCard(book, x, y, cardW, cardH, isFocused, isFinished, pctRatio)
+function ui.drawBookCoverCard(book, x, y, cardW, cardH, isFocused, isFinished, pctRatio, deferDecode)
     local rx = floor(x)
     local ry = floor(y)
 
@@ -5002,27 +5238,28 @@ function ui.drawBookCoverCard(book, x, y, cardW, cardH, isFocused, isFinished, p
     gfx.setColor(gfx.kColorWhite)
     gfx.fillRect(rx, ry, cardW, cardH)
 
-    -- Real 1-bit cover thumbnail or cached procedural fallback bitmap (single DMA draw at 50fps)
-    local coverEntry = ui.getCoverImage(book)
+    -- Pre-scaled 66x94 1-bit cover thumbnail or cached procedural bitmap (1:1 DMA draw at 50fps)
+    local coverEntry, coverDeferred = ui.getCoverImage(book, deferDecode)
     if coverEntry and coverEntry.img then
-        local innerW = cardW - 2
-        local innerH = cardH - 2
-        local scale = min(innerW / max(1, coverEntry.w), innerH / max(1, coverEntry.h))
-        if abs(scale - 1.0) < 0.06 then
-            local dx = rx + floor((cardW - coverEntry.w) / 2)
-            local dy = ry + floor((cardH - coverEntry.h) / 2)
-            coverEntry.img:draw(dx, dy)
-        else
-            local dw = floor(coverEntry.w * scale)
-            local dh = floor(coverEntry.h * scale)
-            local dx = rx + floor((cardW - dw) / 2)
-            local dy = ry + floor((cardH - dh) / 2)
-            coverEntry.img:drawScaled(dx, dy, scale)
-        end
-    else
-        local procImg = ui.getProceduralCoverImage(book, cardW - 2, cardH - 2)
+        coverEntry.img:draw(rx + 1, ry + 1)
+    elseif coverDeferred then
+        local procImg = ui.getProceduralCoverImage(book, cardW - 2, cardH - 2, true)
         if procImg then
             procImg:draw(rx + 1, ry + 1)
+        else
+            -- Lightweight zero-hitch editorial placeholder while idle pre-warmer decodes cover
+            gfx.setColor(gfx.kColorBlack)
+            gfx.drawLine(rx + 4, ry + 2, rx + 4, ry + cardH - 3)
+            gfx.drawRect(rx + 9, ry + 12, cardW - 15, cardH - 28)
+        end
+    else
+        local procImg = ui.getProceduralCoverImage(book, cardW - 2, cardH - 2, deferDecode)
+        if procImg then
+            procImg:draw(rx + 1, ry + 1)
+        elseif deferDecode then
+            gfx.setColor(gfx.kColorBlack)
+            gfx.drawLine(rx + 4, ry + 2, rx + 4, ry + cardH - 3)
+            gfx.drawRect(rx + 9, ry + 12, cardW - 15, cardH - 28)
         else
             ui.drawEditorialCover(book, rx + 1, ry + 1, cardW - 2, cardH - 2)
         end
@@ -6130,6 +6367,7 @@ function ui.drawLibrary(now)
         local scrollY = evalTween(anim.shelfScrollY, now)
         local activeScrollX = evalTween(anim.shelfScrollX, now)
         local activeLift = floor(evalTween(anim.shelfLift, now) + 0.5)
+        local deferCovers = anim.shelfScrollX.active or anim.shelfScrollY.active
         local cardW, cardH, gap, padX, rowPitchY = 68, 96, 12, 16, 132
         local pitchX = cardW + gap
 
@@ -6187,8 +6425,10 @@ function ui.drawLibrary(now)
                     rowSelIdx = max(1, min(#rowBooks, rowSelIdx))
                     local rowScrollX = isActiveRow and activeScrollX or ui.computeShelfScrollX(rowSelIdx, #rowBooks)
 
-                    -- Draw unselected books first, then focused book on top so its 2px halo & lift are crisp
-                    for bi = 1, #rowBooks do
+                    -- O(1) visible card window (draws only 5-6 on-screen cards regardless of library size)
+                    local firstBi = max(1, floor((rowScrollX - padX - cardW - 6) / pitchX) + 1)
+                    local lastBi = min(#rowBooks, ceil((rowScrollX + SCREEN_W + 6 - padX) / pitchX) + 1)
+                    for bi = firstBi, lastBi do
                         if not (isActiveRow and bi == rowSelIdx) then
                             local bx = padX + (bi - 1) * pitchX - rowScrollX
                             if bx + cardW > -6 and bx < SCREEN_W + 6 then
@@ -6196,7 +6436,7 @@ function ui.drawLibrary(now)
                                 local bState = state.books[b.title]
                                 local isFin = bState and (bState.finished or (bState.pct or 0) >= 0.995)
                                 local pctRatio = isFin and 1 or (bState and max(0, min(1, bState.pct or 0)) or 0)
-                                ui.drawBookCoverCard(b, bx, shelfLedgeY - cardH - 3, cardW, cardH, false, isFin, pctRatio)
+                                ui.drawBookCoverCard(b, bx, shelfLedgeY - cardH - 3, cardW, cardH, false, isFin, pctRatio, true)
                             end
                         end
                     end
@@ -6207,7 +6447,7 @@ function ui.drawLibrary(now)
                         local bState = state.books[b.title]
                         local isFin = bState and (bState.finished or (bState.pct or 0) >= 0.995)
                         local pctRatio = isFin and 1 or (bState and max(0, min(1, bState.pct or 0)) or 0)
-                        ui.drawBookCoverCard(b, bx, shelfLedgeY - cardH - 3 - activeLift, cardW, cardH, true, isFin, pctRatio)
+                        ui.drawBookCoverCard(b, bx, shelfLedgeY - cardH - 3 - activeLift, cardW, cardH, true, isFin, pctRatio, deferCovers)
                     end
                 end
 
@@ -6889,7 +7129,9 @@ function pd.update()
     if scene == SCENE_READER and pendingPreRender then
         executePendingPreRender()
     elseif scene == SCENE_LIBRARY and activeModal == MODAL_NONE and not ui.openAnim.active and not isHoldingA then
-        ui.stepShelfCoverScan(now)
+        if not ui.stepCoverPrewarm() then
+            ui.stepShelfCoverScan(now)
+        end
     end
 end
 

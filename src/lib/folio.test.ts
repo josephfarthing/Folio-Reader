@@ -1546,8 +1546,8 @@ test('c_src/epub_bridge.c uses streaming XHTML extraction, chunked PDB finalizat
   );
 
   const pdxinfo = fs.readFileSync(path.resolve(process.cwd(), 'source/pdxinfo'), 'utf-8');
-  assert.match(pdxinfo, /version=1\.1\.6-a1/);
-  assert.match(pdxinfo, /buildNumber=37/);
+  assert.match(pdxinfo, /version=1\.1\.6-a2/);
+  assert.match(pdxinfo, /buildNumber=38/);
 });
 
 test('parseEpubArrayBuffer extracts EPUB2 (Discworld-style) and EPUB3 footnotes, skips back-links, and round-trips through parseBookContent', async () => {
@@ -2328,12 +2328,13 @@ test('Playdate Home Screen pause safety and end-to-end shelf cover loading invar
     );
   }
 
-  // Vertical shelf row transitions must preserve anim.shelfScrollY before tweening
+  // Vertical shelf row transitions must preserve anim.shelfScrollY and switch rows in O(1) without full library re-sorts
   assert.ok(
     luaSrc.includes('refreshVisibleBooks = function(keepShelfScrollY)') &&
       luaSrc.includes('if not keepShelfScrollY and ui and ui.syncShelfRowScroll then') &&
-      luaSrc.includes('refreshVisibleBooks(true)'),
-    'ui.selectShelfRow must pass keepShelfScrollY=true so vertical shelf glide animates cleanly at 50fps'
+      luaSrc.includes('visibleBooks = row.books or {}') &&
+      luaSrc.includes('ui.syncShelfRowScroll(true)'),
+    'ui.selectShelfRow must switch directly to pre-sorted ui.shelfRowsCache rows so vertical shelf glide animates cleanly at 50fps'
   );
 
   // Typography dock must match Web Simulator 2-row horizontal layout with pixel-art arrows and safe vertical clearance
@@ -2459,6 +2460,21 @@ test('Alpha Network Test (1.1.6-a1) feature-gates Playdate OS 2.7+ HTTP, dispatc
   assert.ok(luaSrc.includes('gutendex.com') && luaSrc.includes('www.gutenberg.org'), 'Network test must probe Gutendex JSON and Project Gutenberg EPUB');
   assert.ok(luaSrc.includes('pd.network.setEnabled(false)'), 'Network test must support shutting down Wi-Fi for battery life');
   assert.ok(luaSrc.includes('byte(head4, 1) == 80 and byte(head4, 2) == 75'), 'EPUB download test must verify ZIP magic header before renaming into books/');
+});
+
+test('Large-library (119+ books) Cover Shelf performance optimizations are wired cleanly in Playdate Lua', () => {
+  const luaSrc = fs.readFileSync(path.resolve(process.cwd(), 'source/main.lua'), 'utf-8');
+  assert.ok(luaSrc.includes('maxItems = 96') && luaSrc.includes('maxItems = 64'), 'Cover and procedural cover LRU caches must be sized for large libraries');
+  assert.ok(luaSrc.includes('function ui.fitCoverToCard(') && luaSrc.includes('coverEntry.img:draw(rx + 1, ry + 1)'), 'Covers must be pre-scaled once to 66x94 so shelf drawing uses 1:1 DMA draw without per-frame drawScaled');
+  assert.ok(luaSrc.includes('function ui.stepCoverPrewarm()') && luaSrc.includes('if not ui.stepCoverPrewarm() then'), 'Idle Library frames must pre-warm visible and neighbor covers before scanning disk');
+  assert.ok(luaSrc.includes('function ui.trimCoverCaches()') && luaSrc.includes('ui.trimCoverCaches()'), 'Cover caches must trim cleanly before C EPUB indexing');
+  assert.ok(luaSrc.includes('if book._covPath then return book._covPath end'), 'ui.getBookCoverPath must memoize cache paths per book');
+  assert.ok(luaSrc.includes('sortKey = lower(displayTitle)'), 'calibre.scanDir must precompute lowercase sort keys');
+  assert.ok(luaSrc.includes('local firstBi = max(1, floor((rowScrollX - padX - cardW - 6) / pitchX) + 1)'), 'ui.drawLibrary must cull shelf cards to the O(1) visible window');
+  assert.ok(luaSrc.includes('ui.cover.scanCursor') && luaSrc.includes('ui.cover.scannedSet'), 'ui.stepShelfCoverScan must advance a monotonic cursor instead of O(N^2) Flash rescans');
+
+  const pdxinfoRaw = fs.readFileSync(path.resolve(process.cwd(), 'source/pdxinfo'), 'utf-8');
+  assert.ok(pdxinfoRaw.includes('version=1.1.6-a2') && pdxinfoRaw.includes('buildNumber=38'), 'source/pdxinfo must be bumped to 1.1.6-a2 (build 38)');
 });
 
 

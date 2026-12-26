@@ -60,6 +60,8 @@ export interface ScreenModalsProps {
   folders: string[];
   currentTabIndex: number;
   libSort: LibrarySortMode;
+  hideBuiltInBooks?: boolean;
+  libraryBookCount?: number;
   assignTargetBook: string | null;
   assignedFolderName: string | null;
   assignTargetBookFinished: boolean;
@@ -73,6 +75,7 @@ export interface ScreenModalsProps {
   onOpenTutorial: () => void;
   onCompleteTutorial: () => void;
   onToggleLibSort: () => void;
+  onToggleHideBuiltInBooks?: () => void;
   onJumpToIndex: (charIndex: number) => void;
   onDeleteBookmark: (bookmarkIdx: number) => void;
   onUpdateSettings: (patch: Partial<FolioSettings>) => void;
@@ -230,6 +233,8 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
   folders,
   currentTabIndex,
   libSort,
+  hideBuiltInBooks = false,
+  libraryBookCount,
   assignTargetBook,
   assignedFolderName,
   assignTargetBookFinished,
@@ -243,6 +248,7 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
   onOpenTutorial,
   onCompleteTutorial,
   onToggleLibSort,
+  onToggleHideBuiltInBooks,
   onJumpToIndex,
   onDeleteBookmark,
   onUpdateSettings,
@@ -373,7 +379,10 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
                 </div>
                 <div className="border-b border-current my-2" />
                 <p className="text-[12px] opacity-85 leading-relaxed">
-                  Minimalist Playdate e-reader. Zero idle screen writes.
+                  Minimalist Playdate e-reader.
+                  {typeof libraryBookCount === 'number'
+                    ? ` ${libraryBookCount} ${libraryBookCount === 1 ? 'book' : 'books'} in library.`
+                    : ' Zero idle screen writes.'}
                 </p>
               </div>
               <div className="pt-1.5 border-t border-current flex items-center justify-between text-[11px] font-semibold font-mono-tabular">
@@ -385,8 +394,8 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
         </div>
 
         {/* Right: System Menu Actions */}
-        <div className={`w-[186px] p-2.5 flex flex-col gap-1.5 ${modalShellClass}`}>
-          <p className="text-[11px] font-bold uppercase tracking-wider px-1 opacity-80">
+        <div className={`w-[186px] p-2 flex flex-col gap-1 ${modalShellClass}`}>
+          <p className="text-[10.5px] font-bold uppercase tracking-wider px-1 opacity-80">
             Playdate Menu
           </p>
           {scene === 'READER' && (
@@ -411,7 +420,7 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
             <button
               type="button"
               onClick={onDeleteCurrentFolder}
-              className={`w-full text-left px-2.5 py-1.5 rounded-[4px] text-[13px] font-semibold border border-current ${hoverInvertBtnClass} cursor-pointer`}
+              className={`w-full text-left px-2.5 py-1 rounded-[4px] text-[12.5px] font-semibold border border-current ${hoverInvertBtnClass} cursor-pointer`}
             >
               Del Folder
             </button>
@@ -427,7 +436,7 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
                       onClose();
                     }}
                     data-testid="pause-clear-search-btn"
-                    className={`w-full text-left px-2.5 py-1.5 rounded-[4px] text-[13px] font-semibold border border-current ${hoverInvertBtnClass} cursor-pointer`}
+                    className={`w-full text-left px-2.5 py-1 rounded-[4px] text-[12.5px] font-semibold border border-current ${hoverInvertBtnClass} cursor-pointer`}
                   >
                     Clear Search
                   </button>
@@ -436,7 +445,7 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
                     type="button"
                     onClick={onOpenLibrarySearch}
                     data-testid="pause-search-btn"
-                    className={`w-full text-left px-2.5 py-1.5 rounded-[4px] text-[13px] font-semibold border border-current ${hoverInvertBtnClass} cursor-pointer`}
+                    className={`w-full text-left px-2.5 py-1 rounded-[4px] text-[12.5px] font-semibold border border-current ${hoverInvertBtnClass} cursor-pointer`}
                   >
                     Search
                   </button>
@@ -445,24 +454,35 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
                 type="button"
                 onClick={onToggleLibSort}
                 data-testid="lib-sort-toggle"
-                className={`w-full text-left px-2.5 py-1.5 rounded-[4px] text-[13px] font-semibold border border-current ${hoverInvertBtnClass} cursor-pointer flex items-center justify-between`}
+                className={`w-full text-left px-2.5 py-1 rounded-[4px] text-[12.5px] font-semibold border border-current ${hoverInvertBtnClass} cursor-pointer flex items-center justify-between`}
               >
                 <span>Sort</span>
                 <span className="font-mono-tabular">{libSort === 'recent' ? 'Recent' : 'A-Z'}</span>
               </button>
+              {onToggleHideBuiltInBooks && (
+                <button
+                  type="button"
+                  onClick={onToggleHideBuiltInBooks}
+                  data-testid="lib-hide-builtin-toggle"
+                  className={`w-full text-left px-2.5 py-1 rounded-[4px] text-[12.5px] font-semibold border border-current ${hoverInvertBtnClass} cursor-pointer flex items-center justify-between`}
+                >
+                  <span>Built-in</span>
+                  <span className="font-mono-tabular">{hideBuiltInBooks ? 'Hidden' : 'Shown'}</span>
+                </button>
+              )}
             </>
           )}
           <button
             type="button"
             onClick={onOpenSettings}
-            className={`w-full text-left px-2.5 py-1.5 rounded-[4px] text-[13px] font-semibold border border-current ${hoverInvertBtnClass} cursor-pointer`}
+            className={`w-full text-left px-2.5 py-1 rounded-[4px] text-[12.5px] font-semibold border border-current ${hoverInvertBtnClass} cursor-pointer`}
           >
             Typography
           </button>
           <button
             type="button"
             onClick={onClose}
-            className={`w-full text-left px-2.5 py-1.5 rounded-[4px] text-[13px] font-bold ${solidBtnClass} cursor-pointer`}
+            className={`w-full text-left px-2.5 py-1 rounded-[4px] text-[12.5px] font-bold ${solidBtnClass} cursor-pointer`}
           >
             Resume
           </button>
@@ -898,6 +918,12 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
         disabled: false,
         onStep: () => onUpdateSettings({ darkMode: !settings.darkMode }),
       },
+      {
+        label: 'Built-in Books',
+        value: hideBuiltInBooks ? 'Hidden' : 'Shown',
+        disabled: false,
+        onStep: () => onToggleHideBuiltInBooks?.(),
+      },
     ];
 
     const clampedSel = Math.max(0, Math.min(rows.length - 1, selectedIndex));
@@ -924,8 +950,8 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
         data-testid="settings-modal"
         data-dock-position={barIsTop ? 'top' : 'bottom'}
       >
-        {/* In Library, render a live reading sample card in the open space */}
-        {scene === 'LIBRARY' && (
+        {/* In Library, render a live reading sample card in the open space (except on Built-in Books toggle so the shelf previews live) */}
+        {scene === 'LIBRARY' && clampedSel !== 10 && (
           <div
             className={`pointer-events-auto absolute left-[14px] w-[372px] h-[136px] flex flex-col justify-between overflow-hidden ${modalShellClass}`}
             style={{ top: barIsTop ? '68px' : '34px' }}
@@ -1067,6 +1093,7 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
       | { kind: 'reset'; label: string; testId: string }
       | { kind: 'reindex'; label: string; testId: string }
       | { kind: 'shelf'; label: string; value: string | null; active: boolean; testId: string }
+      | { kind: 'toggle-builtin'; label: string; testId: string }
       | { kind: 'tutorial'; label: string; testId: string };
 
     const options: BookOptRow[] = [
@@ -1097,6 +1124,11 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
         active: assignedFolderName === folder,
         testId: `book-opt-shelf-${folder}`,
       })),
+      {
+        kind: 'toggle-builtin',
+        label: hideBuiltInBooks ? 'Show Built-in Books' : 'Hide Built-in Books',
+        testId: 'book-opt-toggle-builtin',
+      },
       {
         kind: 'tutorial',
         label: 'Folio Tutorial',
@@ -1129,6 +1161,9 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
         onClose();
       } else if (opt.kind === 'reindex') {
         onReindexEpub?.(assignTargetBook);
+        onClose();
+      } else if (opt.kind === 'toggle-builtin') {
+        onToggleHideBuiltInBooks?.();
         onClose();
       } else if (opt.kind === 'tutorial') {
         onOpenTutorial();

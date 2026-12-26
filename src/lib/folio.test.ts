@@ -338,7 +338,7 @@ test('XTC2 1-bit packer, Zlib container, and 4Hz power profile match c_src/epub_
 test('12 reading font families x 6 sizes (24-46px) match Playdate .fnt assets and Large HUD viewport math', () => {
   assert.equal(FONT_FAMILIES.length, 12);
   assert.equal(FONT_SIZES.length, 6);
-  assert.equal(SETTINGS_ROW_COUNT, 10);
+  assert.equal(SETTINGS_ROW_COUNT, 11);
   assert.ok(FOOTER_MODE_OPTIONS.some((o) => o.id === 'ch-time'));
   assert.deepEqual(
     CRANK_MODE_OPTIONS.map((o) => o.id),
@@ -927,6 +927,7 @@ test('source/main.lua stays strictly under Playdate Lua 220-local chunk limit wi
     'load',
     'run',
     'kFileRead',
+    'kFileReadData',
     'kFileWrite',
     'kFileAppend',
     'kSeekSet',
@@ -1546,8 +1547,8 @@ test('c_src/epub_bridge.c uses streaming XHTML extraction, chunked PDB finalizat
   );
 
   const pdxinfo = fs.readFileSync(path.resolve(process.cwd(), 'source/pdxinfo'), 'utf-8');
-  assert.match(pdxinfo, /version=1\.1\.3/);
-  assert.match(pdxinfo, /buildNumber=34/);
+  assert.match(pdxinfo, /version=1\.1\.4/);
+  assert.match(pdxinfo, /buildNumber=35/);
 });
 
 test('parseEpubArrayBuffer extracts EPUB2 (Discworld-style) and EPUB3 footnotes, skips back-links, and round-trips through parseBookContent', async () => {
@@ -2289,8 +2290,9 @@ test('Playdate Home Screen pause safety and end-to-end shelf cover loading invar
   // Home Screen pause card must never reference non-existent global masterBooks
   assert.ok(!/\bmasterBooks\b/.test(luaSrc), 'source/main.lua must never reference nil global masterBooks');
   assert.ok(
-    luaSrc.includes('local bookCount = (masterLibrary and #masterLibrary) or 0'),
-    'Library Pause Card must safely count masterLibrary'
+    luaSrc.includes('if masterLibrary then') &&
+      luaSrc.includes('calibre.isBookVisible(masterLibrary[i])'),
+    'Library Pause Card must safely count visible books in masterLibrary'
   );
 
   // Playdate Lua SDK: pd.file.open(path, pd.file.kFileRead) ONLY reads .pdx bundle and returns nil for Data/ files!
@@ -2373,6 +2375,57 @@ test('Playdate Home Screen pause safety and end-to-end shelf cover loading invar
       }
     }
   }
+});
+
+test('Built-in books ship with embedded 68x96 1-bit covers and support Hide Built-in Books across Playdate & Web', () => {
+  // 1. Every bundled Web book has isBuiltIn=true and a valid decodable 68x96 1-bit cover
+  const fullLib = buildMasterLibrary([], false);
+  assert.equal(fullLib.length, 7);
+  for (const book of fullLib) {
+    assert.equal(book.isBuiltIn, true, `Bundled book '${book.name}' must be flagged isBuiltIn`);
+    assert.ok(book.cover && book.cover.w === 68 && book.cover.h === 96 && book.cover.b.length > 50, `Bundled book '${book.name}' must ship with a 68x96 1-bit cover`);
+    const decoded = decodePdbImageTo1Bit(book.cover!);
+    assert.ok(decoded && decoded.length === Math.ceil(68 / 8) * 96, `Cover for '${book.name}' must zlib-decode cleanly`);
+  }
+
+  // 2. buildMasterLibrary(..., true) hides all built-in books while keeping custom books
+  assert.equal(buildMasterLibrary([], true).length, 0);
+  const customOnly = buildMasterLibrary(
+    [
+      {
+        name: 'My Custom Novel',
+        filename: 'My Custom Novel.epub',
+        ext: '.epub',
+        path: '',
+        isPDB: false,
+      },
+    ],
+    true
+  );
+  assert.deepEqual(
+    customOnly.map((b) => b.name),
+    ['My Custom Novel']
+  );
+
+  // 3. Every bundled Playdate .pdb in source/books/ embeds a decodable 68x96 1-bit cover in its JSON header
+  const sourceBooksDir = path.resolve(process.cwd(), 'source/books');
+  const pdbFiles = fs.readdirSync(sourceBooksDir).filter((f) => f.endsWith('.pdb'));
+  assert.equal(pdbFiles.length, 7);
+  for (const file of pdbFiles) {
+    const raw = fs.readFileSync(path.join(sourceBooksDir, file), 'utf-8');
+    const parsed = parseBookContent(raw, true);
+    assert.ok(parsed.cover && parsed.cover.w === 68 && parsed.cover.h === 96, `Playdate built-in '${file}' must embed a 68x96 cover`);
+    const decoded = decodePdbImageTo1Bit(parsed.cover!);
+    assert.ok(decoded && decoded.length === Math.ceil(68 / 8) * 96, `Playdate cover in '${file}' must decode cleanly`);
+  }
+
+  // 4. Playdate Lua wires hideBuiltIn, built-in cover sentinel refresh, Book Options & Settings toggle, and empty-shelf recovery
+  const luaSrc = fs.readFileSync(path.resolve(process.cwd(), 'source/main.lua'), 'utf-8');
+  assert.ok(luaSrc.includes('hideBuiltIn = false'), 'Lua state must declare hideBuiltIn preference');
+  assert.ok(luaSrc.includes('calibre.builtinPaths') && luaSrc.includes('function calibre.isBookVisible('), 'Lua must detect and filter built-in books');
+  assert.ok(luaSrc.includes('state.builtinCoversV1'), 'Lua must clear stale empty cover sentinels for built-in books on upgrade');
+  assert.ok(luaSrc.includes('"Built-in Books"') && luaSrc.includes('kind = "toggleBuiltIn"'), 'Lua must expose Built-in Books toggle in Display bar and Book Options');
+  assert.ok(luaSrc.includes('Built-in books are hidden.'), 'Lua must offer clear empty-library recovery when built-in books are hidden');
 });
 
 

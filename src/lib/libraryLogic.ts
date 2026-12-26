@@ -1,4 +1,5 @@
 import type { BookEntry, Bookmark, BookProgressState, LibrarySortMode } from '../types';
+import { BUNDLED_BOOK_COVERS } from './bundledCovers';
 
 export const TAB_READING = -1;
 export const TAB_ALL_BOOKS = 0;
@@ -12,6 +13,8 @@ export const BUNDLED_BOOKS: BookEntry[] = [
     path: '/books/Adventures%20of%20Sherlock%20Holmes.txt',
     isPDB: false,
     author: 'Arthur Conan Doyle',
+    isBuiltIn: true,
+    cover: BUNDLED_BOOK_COVERS['Adventures of Sherlock Holmes'],
   },
   {
     name: 'Frankenstein',
@@ -20,6 +23,8 @@ export const BUNDLED_BOOKS: BookEntry[] = [
     path: '/books/Frankenstein.txt',
     isPDB: false,
     author: 'Mary Shelley',
+    isBuiltIn: true,
+    cover: BUNDLED_BOOK_COVERS['Frankenstein'],
   },
   {
     name: 'Northanger Abbey',
@@ -28,6 +33,8 @@ export const BUNDLED_BOOKS: BookEntry[] = [
     path: '/books/Northanger%20Abbey.txt',
     isPDB: false,
     author: 'Jane Austen',
+    isBuiltIn: true,
+    cover: BUNDLED_BOOK_COVERS['Northanger Abbey'],
   },
   {
     name: 'Pride and Prejudice',
@@ -36,6 +43,8 @@ export const BUNDLED_BOOKS: BookEntry[] = [
     path: '/books/Pride%20and%20Prejudice.txt',
     isPDB: false,
     author: 'Jane Austen',
+    isBuiltIn: true,
+    cover: BUNDLED_BOOK_COVERS['Pride and Prejudice'],
   },
   {
     name: 'The Great Gatsby',
@@ -44,6 +53,8 @@ export const BUNDLED_BOOKS: BookEntry[] = [
     path: '/books/The%20Great%20Gatsby.txt',
     isPDB: false,
     author: 'F. Scott Fitzgerald',
+    isBuiltIn: true,
+    cover: BUNDLED_BOOK_COVERS['The Great Gatsby'],
   },
   {
     name: 'Folio User Guide',
@@ -52,6 +63,8 @@ export const BUNDLED_BOOKS: BookEntry[] = [
     path: '/books/Folio%20User%20Guide.pdb',
     isPDB: true,
     author: 'Folio',
+    isBuiltIn: true,
+    cover: BUNDLED_BOOK_COVERS['Folio User Guide'],
   },
   {
     name: 'Ulysses - James Joyce',
@@ -60,6 +73,8 @@ export const BUNDLED_BOOKS: BookEntry[] = [
     path: '/books/Ulysses%20-%20James%20Joyce.pdb',
     isPDB: true,
     author: 'James Joyce',
+    isBuiltIn: true,
+    cover: BUNDLED_BOOK_COVERS['Ulysses - James Joyce'],
   },
 ];
 
@@ -83,9 +98,14 @@ export function sortBooks(
   });
 }
 
-export function buildMasterLibrary(customBooks: BookEntry[]): BookEntry[] {
+export function buildMasterLibrary(
+  customBooks: BookEntry[],
+  hideBuiltIn = false
+): BookEntry[] {
   const byName = new Map<string, BookEntry>();
-  for (const book of BUNDLED_BOOKS) byName.set(book.name, book);
+  if (!hideBuiltIn) {
+    for (const book of BUNDLED_BOOKS) byName.set(book.name, book);
+  }
   for (const book of customBooks) byName.set(book.name, book);
   return sortBooksAZ(Array.from(byName.values()));
 }

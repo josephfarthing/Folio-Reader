@@ -208,7 +208,7 @@ local CRANK_MODES <const> = {
     "Page Flip"
 }
 
-local SETTINGS_ROW_COUNT <const> = 10
+local SETTINGS_ROW_COUNT <const> = 11
 local SETTINGS_VISIBLE_ROWS <const> = 5
 local LIB_VISIBLE_ROWS <const> = 4
 local NAV_VISIBLE_ROWS <const> = 4
@@ -218,13 +218,14 @@ local FOLDER_VISIBLE_ROWS <const> = 5
 -- 3. PERSISTENT STATE & RUNTIME VARIABLES
 ----------------------------------------------------------------------
 -- Persisted to `Data/<bundle>/folio_state.json` via `pd.datastore` (debounced on writes).
--- Migration flags (`fontScaleV3`, `fontDefaultV4`, `fontListV5`, `footerV2`) let older save files upgrade cleanly in `loadState()`.
+-- Migration flags (`fontScaleV3`, `fontDefaultV4`, `fontListV5`, `footerV2`, `builtinCoversV1`) let older save files upgrade cleanly in `loadState()`.
 -- `books[title]` stores `{ byte, pct, bookmarks = { { byte, pct, snippet } }, lutKey, lut }`.
 local state = {
     fontScaleV3 = true,
     fontDefaultV4 = true,
     fontListV5 = true,
     footerV2 = true,
+    builtinCoversV1 = false,
     darkMode = false,
     fontFamilyIdx = DEFAULT_FONT_FAMILY_IDX,
     fontSizeIdx = DEFAULT_FONT_SIZE_IDX,
@@ -237,6 +238,7 @@ local state = {
     crankMode = 1,      -- 1 = Smooth scroll, 2 = Page Flip (45 deg detent)
     libSort = LIB_SORT_AZ, -- 1 = A-Z, 2 = Recently Read
     libViewMode = "shelf", -- "shelf" (Cover Shelf) | "list" (Compact List)
+    hideBuiltIn = false,   -- Hide bundled .pdx books from Library shelves & lists
     readSeq = 0,        -- Monotonic sequence counter for Recently Read sorting
     charsPerMin = 1350, -- Adaptive EMA reading pace for reflowable books
     pagesPerMin = 1.4,  -- Adaptive EMA reading pace for XTC2 books
@@ -600,6 +602,8 @@ local function loadState()
         if loaded.libViewMode == "shelf" or loaded.libViewMode == "list" then
             state.libViewMode = loaded.libViewMode
         end
+        if loaded.hideBuiltIn ~= nil then state.hideBuiltIn = loaded.hideBuiltIn end
+        if loaded.builtinCoversV1 ~= nil then state.builtinCoversV1 = loaded.builtinCoversV1 end
         if loaded.readSeq then state.readSeq = loaded.readSeq end
         if loaded.charsPerMin then state.charsPerMin = loaded.charsPerMin end
         if loaded.pagesPerMin then state.pagesPerMin = loaded.pagesPerMin end
@@ -3100,6 +3104,20 @@ do
         return rec
     end
 
+    calibre.builtinPaths = {
+        ["dracula - bram stoker.pdb"] = true,
+        ["folio user guide.pdb"] = true,
+        ["frankenstein; or, the modern prometheus - mary wollstonecraft shelley.pdb"] = true,
+        ["grimms fairy tales - jacob grimm.pdb"] = true,
+        ["middlemarch - george eliot.pdb"] = true,
+        ["moby dick; or, the whale - herman melville.pdb"] = true,
+        ["the great gatsby  - f. scott fitzgerald .pdb"] = true,
+    }
+
+    function calibre.isBookVisible(book)
+        return not (state.hideBuiltIn and book and book.isBuiltIn)
+    end
+
     function calibre.scanDir(relDir, depth, manifest, opfCache, outList)
         local diskDir = (#relDir > 0) and ("books/" .. sub(relDir, 1, -2)) or "books"
         local entries = pd.file.listFiles(diskDir) or {}
@@ -3122,6 +3140,19 @@ do
                         if ext5 == ".epub" or ext4 == ".pdb" or ext4 == ".txt" or ext4 == ".xtc" then
                             local ext = (ext5 == ".epub") and ".epub" or ext4
                             local normRel = calibre.normalizePath(relPath)
+                            local isBuiltIn = false
+                            if calibre.builtinPaths[normRel] then
+                                if pd.file.kFileReadData then
+                                    local df = pd.file.open(fullPath, pd.file.kFileReadData)
+                                    if df then
+                                        df:close()
+                                    else
+                                        isBuiltIn = true
+                                    end
+                                else
+                                    isBuiltIn = true
+                                end
+                            end
                             local meta = manifest.byPath[normRel] or manifest.byBase[lower(cleanName)]
                             if not meta and #relDir > 0 then
                                 meta = calibre.readSiblingOpf(relDir, opfCache)
@@ -3150,6 +3181,7 @@ do
                                 subtitle = subtitle,
                                 tags = tags,
                                 ext = ext,
+                                isBuiltIn = isBuiltIn,
                             })
                         end
                     end
@@ -3244,20 +3276,25 @@ end
 refreshVisibleBooks = function(keepShelfScrollY)
     visibleBooks = {}
     if currentTabIdx == 0 then
-        for i = 1, #masterLibrary do insert(visibleBooks, masterLibrary[i]) end
+        for i = 1, #masterLibrary do
+            local b = masterLibrary[i]
+            if calibre.isBookVisible(b) then insert(visibleBooks, b) end
+        end
     elseif currentTabIdx == -1 then
         for i = 1, #masterLibrary do
             local b = masterLibrary[i]
-            local bState = state.books[b.title]
-            if bState and not bState.finished and bState.pct and bState.pct > 0.005 and bState.pct < 0.995 then
-                insert(visibleBooks, b)
+            if calibre.isBookVisible(b) then
+                local bState = state.books[b.title]
+                if bState and not bState.finished and bState.pct and bState.pct > 0.005 and bState.pct < 0.995 then
+                    insert(visibleBooks, b)
+                end
             end
         end
     elseif currentTabIdx > 0 and currentTabIdx <= #state.folders then
         local folderName = state.folders[currentTabIdx]
         for i = 1, #masterLibrary do
             local b = masterLibrary[i]
-            if calibre.getBookFolder(b.title) == folderName then
+            if calibre.isBookVisible(b) and calibre.getBookFolder(b.title) == folderName then
                 insert(visibleBooks, b)
             end
         end
@@ -3311,6 +3348,20 @@ scanBooks = function()
     local manifest = calibre.loadManifest()
     local opfCache = {}
     calibre.scanDir("", 0, manifest, opfCache, masterLibrary)
+    -- Clear pre-v1.1.4 empty cover sentinels for built-in books so newly embedded 1-bit covers appear immediately
+    if not state.builtinCoversV1 then
+        for i = 1, #masterLibrary do
+            local b = masterLibrary[i]
+            if b and b.isBuiltIn and ui and ui.getBookCoverPath then
+                local covPath = ui.getBookCoverPath(b)
+                if covPath and pd.file.exists(covPath) and (pd.file.getSize(covPath) or 0) <= 32 then
+                    pd.file.delete(covPath)
+                end
+            end
+        end
+        state.builtinCoversV1 = true
+        markStateDirty()
+    end
     calibre.resolveShelves()
     table.sort(masterLibrary, function(a, b) return lower(a.title) < lower(b.title) end)
     refreshVisibleBooks()
@@ -4338,9 +4389,11 @@ function ui.rebuildShelfRows()
         local matched = {}
         for i = 1, #masterLibrary do
             local b = masterLibrary[i]
-            local hay = lower((b.title or "") .. " " .. (b.subtitle or "") .. " " .. (b.author or ""))
-            if find(hay, needle, 1, true) then
-                insert(matched, b)
+            if calibre.isBookVisible(b) then
+                local hay = lower((b.title or "") .. " " .. (b.subtitle or "") .. " " .. (b.author or ""))
+                if find(hay, needle, 1, true) then
+                    insert(matched, b)
+                end
             end
         end
         ui.sortBookSlice(matched)
@@ -4352,9 +4405,11 @@ function ui.rebuildShelfRows()
     local readingBooks = {}
     for i = 1, #masterLibrary do
         local b = masterLibrary[i]
-        local bState = state.books[b.title]
-        if bState and not bState.finished and bState.pct and bState.pct > 0.005 and bState.pct < 0.995 then
-            insert(readingBooks, b)
+        if calibre.isBookVisible(b) then
+            local bState = state.books[b.title]
+            if bState and not bState.finished and bState.pct and bState.pct > 0.005 and bState.pct < 0.995 then
+                insert(readingBooks, b)
+            end
         end
     end
     if #readingBooks > 0 then
@@ -4363,7 +4418,10 @@ function ui.rebuildShelfRows()
     end
 
     local allList = {}
-    for i = 1, #masterLibrary do insert(allList, masterLibrary[i]) end
+    for i = 1, #masterLibrary do
+        local b = masterLibrary[i]
+        if calibre.isBookVisible(b) then insert(allList, b) end
+    end
     ui.sortBookSlice(allList)
     insert(rows, { tabIdx = 0, label = "All Books", books = allList })
 
@@ -4372,7 +4430,7 @@ function ui.rebuildShelfRows()
         local fBooks = {}
         for i = 1, #masterLibrary do
             local b = masterLibrary[i]
-            if calibre.getBookFolder(b.title) == folderName then
+            if calibre.isBookVisible(b) and calibre.getBookFolder(b.title) == folderName then
                 insert(fBooks, b)
             end
         end
@@ -5044,22 +5102,23 @@ function ui.drawSettingsModal(now)
     local barIsTop = ui.isFooterSettingRow(settingsSelectedRow)
     local barY = floor(evalTween(anim.typoY, now)) + (barIsTop and -slideOffset or slideOffset)
 
-    -- In Library, render a live reading sample in the open viewport so changes remain visible
-    if scene == SCENE_LIBRARY then
+    -- In Library, render a live reading sample in the open viewport (except on Built-in Books toggle so the shelf previews live)
+    if scene == SCENE_LIBRARY and settingsSelectedRow ~= 11 then
         ui.drawTypographySampleCard(barIsTop)
     end
 
     local rows = {
-        { label = "Footer HUD",   val = FOOTER_MODES[state.footerMode],        disabled = false },
-        { label = "HUD Size",     val = state.hudLarge and "Large" or "Standard", disabled = (state.footerMode == 5) },
-        { label = "Font Family",  val = isXTC and "Fixed (XTC2)" or FONT_FAMILIES[state.fontFamilyIdx].name, disabled = isXTC },
-        { label = "Font Size",    val = isXTC and "Fixed (XTC2)" or FONT_SIZES[state.fontSizeIdx].name, disabled = isXTC },
-        { label = "Margins",      val = isXTC and "Fixed (XTC2)" or MARGIN_PRESETS[state.marginIdx].name, disabled = isXTC },
-        { label = "Line Spacing", val = isXTC and "Fixed (XTC2)" or SPACING_PRESETS[state.spacingIdx].name, disabled = isXTC },
-        { label = "Hyphenation",  val = isXTC and "Baked (XTC2)" or (state.hyphenate and "On" or "Off"), disabled = isXTC },
-        { label = "Guide Dots",   val = state.guideDots and "On" or "Off",     disabled = false },
-        { label = "Crank Mode",   val = CRANK_MODES[state.crankMode],          disabled = false },
-        { label = "Dark Mode",    val = state.darkMode and "Inverted" or "Paper", disabled = false },
+        { label = "Footer HUD",     val = FOOTER_MODES[state.footerMode],        disabled = false },
+        { label = "HUD Size",       val = state.hudLarge and "Large" or "Standard", disabled = (state.footerMode == 5) },
+        { label = "Font Family",    val = isXTC and "Fixed (XTC2)" or FONT_FAMILIES[state.fontFamilyIdx].name, disabled = isXTC },
+        { label = "Font Size",      val = isXTC and "Fixed (XTC2)" or FONT_SIZES[state.fontSizeIdx].name, disabled = isXTC },
+        { label = "Margins",        val = isXTC and "Fixed (XTC2)" or MARGIN_PRESETS[state.marginIdx].name, disabled = isXTC },
+        { label = "Line Spacing",   val = isXTC and "Fixed (XTC2)" or SPACING_PRESETS[state.spacingIdx].name, disabled = isXTC },
+        { label = "Hyphenation",    val = isXTC and "Baked (XTC2)" or (state.hyphenate and "On" or "Off"), disabled = isXTC },
+        { label = "Guide Dots",     val = state.guideDots and "On" or "Off",     disabled = false },
+        { label = "Crank Mode",     val = CRANK_MODES[state.crankMode],          disabled = false },
+        { label = "Dark Mode",      val = state.darkMode and "Inverted" or "Paper", disabled = false },
+        { label = "Built-in Books", val = state.hideBuiltIn and "Hidden" or "Shown", disabled = false },
     }
     local cur = rows[settingsSelectedRow] or rows[1]
 
@@ -5130,6 +5189,7 @@ function ui.getBookOptionRows(targetBook)
         local fName = state.folders[i]
         insert(rows, { kind = "shelf", folder = fName, label = ((curFolder == fName) and "> " or "  ") .. "Shelf: " .. fName })
     end
+    insert(rows, { kind = "toggleBuiltIn", label = state.hideBuiltIn and "Show Built-in Books" or "Hide Built-in Books" })
     insert(rows, { kind = "tutorial", label = "Folio Tutorial" })
     return rows
 end
@@ -5646,11 +5706,14 @@ function ui.drawLibrary(now)
                     setUiMetaFont()
                     ui.drawRichText("Press [A] to name a new shelf.", fx + cardW + 14, fy + 44, kTextAlignment.left)
                 elseif #rowBooks == 0 then
+                    local builtInEmpty = (not hasFilter) and state.hideBuiltIn and row.tabIdx == 0
                     gfx.drawRect(padX, shelfLedgeY - 68, cardW, 64)
                     setUiMetaFont()
-                    gfx.drawTextAligned("Empty", padX + floor(cardW / 2), shelfLedgeY - 42, kTextAlignment.center)
-                    local emptyHint = hasFilter and "Press [B] to clear filter." or "Hold [A] on a book to place it here."
-                    ui.drawRichText(emptyHint, padX + cardW + 14, shelfLedgeY - 42, kTextAlignment.left)
+                    gfx.drawTextAligned(builtInEmpty and "Hidden" or "Empty", padX + floor(cardW / 2), shelfLedgeY - 42, kTextAlignment.center)
+                    local emptyHint = hasFilter and "Press [B] to clear filter."
+                        or (builtInEmpty and "Built-in books are hidden.\nPress [A] to show built-in books."
+                        or "Hold [A] on a book to place it here.")
+                    ui.drawRichText(emptyHint, padX + cardW + 14, builtInEmpty and (shelfLedgeY - 50) or (shelfLedgeY - 42), kTextAlignment.left)
                 else
                     local rowSelIdx = isActiveRow and selectedBookIdx or (ui.shelfBookIndices[row.tabIdx] or 1)
                     rowSelIdx = max(1, min(#rowBooks, rowSelIdx))
@@ -5739,7 +5802,10 @@ function ui.drawLibrary(now)
             end
         else
             setUiMetaFont()
-            ui.drawRichText("Empty shelf · Press [U/D] to browse shelves", 12, stageBottom + 13, kTextAlignment.left)
+            local emptyBarMsg = ((not hasFilter) and state.hideBuiltIn and currentTabIdx == 0)
+                and "Built-in books hidden · Press [A] to show"
+                or "Empty shelf · Press [U/D] to browse shelves"
+            ui.drawRichText(emptyBarMsg, 12, stageBottom + 13, kTextAlignment.left)
             setUiFont()
         end
     else
@@ -5781,9 +5847,12 @@ function ui.drawLibrary(now)
             ui.drawRichText("Press [A] to name a new folder.", SCREEN_W / 2, 118, kTextAlignment.center)
             setUiFont()
         elseif #visibleBooks == 0 then
+            local builtInEmpty = (not hasFilter) and state.hideBuiltIn and currentTabIdx == 0
             local emptyMsg
             if hasFilter then
                 emptyMsg = 'No books match "' .. sanitizeDisplayText(ui.libFilter) .. '".'
+            elseif builtInEmpty then
+                emptyMsg = "Built-in books are hidden."
             elseif currentTabIdx == -1 then
                 emptyMsg = "No books in progress yet."
             else
@@ -5791,7 +5860,9 @@ function ui.drawLibrary(now)
             end
             gfx.drawTextAligned(emptyMsg, SCREEN_W / 2, 92, kTextAlignment.center)
             setUiMetaFont()
-            local subMsg = hasFilter and "Press [B] to clear the library filter." or "Copy .pdb, .epub, .xtc, or .txt into books/"
+            local subMsg = hasFilter and "Press [B] to clear the library filter."
+                or (builtInEmpty and "Copy books into books/ or press [A] to show built-in."
+                or "Copy .pdb, .epub, .xtc, or .txt into books/")
             ui.drawRichText(subMsg, SCREEN_W / 2, 120, kTextAlignment.center)
             setUiFont()
         else
@@ -6123,6 +6194,11 @@ function ui.adjustSettingOption(delta)
     elseif settingsSelectedRow == 10 then
         state.darkMode = not state.darkMode
         disp.setInverted(state.darkMode)
+    elseif settingsSelectedRow == 11 then
+        state.hideBuiltIn = not state.hideBuiltIn
+        flushStateToDisk()
+        refreshVisibleBooks()
+        return
     end
     applyTypographyMetrics()
     local sigChanged = (getLayoutSignature() ~= prevSig)
@@ -6420,6 +6496,11 @@ function pd.AButtonDown()
                         flushStateToDisk()
                         refreshVisibleBooks()
                         closeModal()
+                    elseif chosen.kind == "toggleBuiltIn" then
+                        state.hideBuiltIn = not state.hideBuiltIn
+                        flushStateToDisk()
+                        refreshVisibleBooks()
+                        closeModal()
                     elseif chosen.kind == "tutorial" then
                         closeModal()
                         tutorialStep = 1
@@ -6433,6 +6514,12 @@ function pd.AButtonDown()
         end
         if currentTabIdx == #state.folders + 1 then
             promptCreateFolder()
+            return
+        end
+        if #visibleBooks == 0 and state.hideBuiltIn and currentTabIdx == 0 and (not ui.libFilter or #ui.libFilter == 0) then
+            state.hideBuiltIn = false
+            flushStateToDisk()
+            refreshVisibleBooks()
             return
         end
         aHoldStart = pd.getCurrentTimeMilliseconds()
@@ -6885,7 +6972,12 @@ function pd.gameWillPause()
         end
         gfx.drawLine(18, 50, 182, 50)
         setUiMetaFont()
-        local bookCount = (masterLibrary and #masterLibrary) or 0
+        local bookCount = 0
+        if masterLibrary then
+            for i = 1, #masterLibrary do
+                if calibre.isBookVisible(masterLibrary[i]) then bookCount = bookCount + 1 end
+            end
+        end
         local countLabel = bookCount .. (bookCount == 1 and " book" or " books") .. " in library"
         gfx.drawTextInRect("Minimalist Playdate e-reader.\n" .. countLabel .. ".", 18, 60, 164, 96, 2)
         gfx.drawLine(18, 186, 182, 186)

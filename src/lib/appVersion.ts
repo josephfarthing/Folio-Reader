@@ -16,6 +16,6 @@ export function formatVersionLabel(version: string | null | undefined): string {
 export const FOLIO_VERSION: string =
   typeof __FOLIO_VERSION__ === 'string' && __FOLIO_VERSION__.trim().length > 0
     ? __FOLIO_VERSION__.trim()
-    : '1.1.3';
+    : '1.1.4';
 
 export const FOLIO_VERSION_LABEL: string = formatVersionLabel(FOLIO_VERSION);

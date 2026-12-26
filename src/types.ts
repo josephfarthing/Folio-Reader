@@ -70,6 +70,7 @@ export interface BookEntry {
   seriesIndex?: number;
   tags?: string[];
   cover?: BookImage;
+  isBuiltIn?: boolean;
 }
 
 export interface Chapter {
@@ -139,6 +140,7 @@ export interface PersistedState extends FolioSettings {
   tutorialSeen?: boolean;
   libSort: LibrarySortMode;
   libViewMode: LibraryViewMode;
+  hideBuiltInBooks?: boolean;
   readSeq: number;
   books: Record<string, BookProgressState>;
   lastBookKey: string | null;
@@ -190,7 +192,7 @@ export const DEVICE_HEIGHT = 240;
 export const CONTENT_HEIGHT = 224; // Standard 400x224 XTC2 & base reflowable viewport
 export const HUD_STANDARD_HEIGHT = 18;
 export const HUD_LARGE_HEIGHT = 24;
-export const SETTINGS_ROW_COUNT = 10;
+export const SETTINGS_ROW_COUNT = 11;
 export const DEFAULT_FONT_FAMILY_ID: FontFamilyId = 'dejavu-serif';
 export const DEFAULT_FONT_SIZE_ID: FontSizeId = 'large';
 

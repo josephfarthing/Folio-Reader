@@ -24,6 +24,7 @@ export interface LibraryScreenProps {
   booksState: Record<string, BookProgressState>;
   viewMode: LibraryViewMode;
   filterQuery: string;
+  hideBuiltInBooks?: boolean;
   darkMode: boolean;
   launchingBookName?: string | null;
   onSelectTab: (tabIdx: number) => void;
@@ -35,6 +36,7 @@ export interface LibraryScreenProps {
   onRequestNewFolder: () => void;
   onToggleViewMode: () => void;
   onClearFilter: () => void;
+  onShowBuiltInBooks?: () => void;
 }
 
 const LIB_VISIBLE_ROWS = 4;
@@ -58,6 +60,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   booksState,
   viewMode,
   filterQuery,
+  hideBuiltInBooks = false,
   darkMode,
   launchingBookName = null,
   onSelectTab,
@@ -69,6 +72,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   onRequestNewFolder,
   onToggleViewMode,
   onClearFilter,
+  onShowBuiltInBooks,
 }) => {
   const isNewFolderTab =
     currentTabIndex === folders.length + 1 && folders.length < MAX_CUSTOM_FOLDERS;
@@ -383,22 +387,39 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                           </div>
                         </div>
                       ) : row.books.length === 0 ? (
-                        <div className="px-[16px] pb-[18px] flex items-center gap-2.5 opacity-80">
+                        <div className="px-[16px] pb-[14px] flex items-center gap-2.5 opacity-90">
                           <div
                             style={{ width: `${SHELF_COVER_W}px`, height: `${SHELF_COVER_H - 24}px` }}
-                            className="rounded-[3px] border border-dashed border-current/70 flex items-center justify-center text-[10px] font-semibold"
+                            className="rounded-[3px] border border-dashed border-current/70 flex items-center justify-center text-[10px] font-semibold shrink-0"
                           >
-                            Empty
+                            {hideBuiltInBooks && row.tabIdx === TAB_ALL_BOOKS && !hasFilter
+                              ? 'Hidden'
+                              : 'Empty'}
                           </div>
-                          <div className="text-[11px] leading-snug max-w-[260px]">
+                          <div className="text-[11px] leading-snug max-w-[268px] flex flex-col items-start gap-1.5">
                             <ControlPrompt
                               text={
                                 hasFilter
                                   ? `No matches for "${filterQuery.trim()}". Press [B] to clear.`
-                                  : 'Hold [A] on any book in All Books to place it on this shelf.'
+                                  : hideBuiltInBooks && row.tabIdx === TAB_ALL_BOOKS
+                                    ? 'Built-in books are hidden. Import a book or press [A] to show built-in books.'
+                                    : 'Hold [A] on any book in All Books to place it on this shelf.'
                               }
                               glyphSize={11}
                             />
+                            {hideBuiltInBooks &&
+                              row.tabIdx === TAB_ALL_BOOKS &&
+                              !hasFilter &&
+                              onShowBuiltInBooks && (
+                                <button
+                                  type="button"
+                                  onClick={onShowBuiltInBooks}
+                                  data-testid="empty-show-builtin-btn"
+                                  className="px-2 py-0.5 text-[10.5px] font-bold rounded-[3px] border border-current cursor-pointer hover:bg-[#1A1918] hover:text-[#B7B5AD] [.playdate-lcd-inverted_&]:hover:bg-[#B7B5AD] [.playdate-lcd-inverted_&]:hover:text-[#1A1918]"
+                                >
+                                  Show Built-in Books
+                                </button>
+                              )}
                           </div>
                         </div>
                       ) : (
@@ -575,22 +596,39 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               <p className="text-[14.5px] font-bold">
                 {hasFilter
                   ? `No matches for "${filterQuery.trim()}"`
-                  : currentTabIndex === TAB_READING
-                    ? 'No books in progress yet.'
-                    : 'No books in this shelf yet.'}
+                  : hideBuiltInBooks && currentTabIndex === TAB_ALL_BOOKS
+                    ? 'Built-in books are hidden.'
+                    : currentTabIndex === TAB_READING
+                      ? 'No books in progress yet.'
+                      : 'No books in this shelf yet.'}
               </p>
               <p className="text-[12px] opacity-80">
                 <ControlPrompt
                   text={
                     hasFilter
                       ? 'Press [B] to clear the search filter.'
-                      : currentTabIndex === TAB_READING
-                        ? 'Open a book from All Books to begin reading.'
-                        : 'Hold [A] on any book in All Books to assign it here.'
+                      : hideBuiltInBooks && currentTabIndex === TAB_ALL_BOOKS
+                        ? 'Import your own books or press [A] to show built-in books.'
+                        : currentTabIndex === TAB_READING
+                          ? 'Open a book from All Books to begin reading.'
+                          : 'Hold [A] on any book in All Books to assign it here.'
                   }
                   glyphSize={11}
                 />
               </p>
+              {hideBuiltInBooks &&
+                currentTabIndex === TAB_ALL_BOOKS &&
+                !hasFilter &&
+                onShowBuiltInBooks && (
+                  <button
+                    type="button"
+                    onClick={onShowBuiltInBooks}
+                    data-testid="list-empty-show-builtin-btn"
+                    className="mt-1 px-3 py-1 rounded-[4px] border-2 border-current text-[12px] font-bold cursor-pointer hover:opacity-80"
+                  >
+                    Show Built-in Books
+                  </button>
+                )}
             </div>
           ) : (
             <div

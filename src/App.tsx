@@ -232,8 +232,8 @@ export function App() {
   );
 
   const masterLibrary = useMemo(
-    () => buildMasterLibrary(customBookEntries),
-    [customBookEntries]
+    () => buildMasterLibrary(customBookEntries, Boolean(persisted.hideBuiltInBooks)),
+    [customBookEntries, persisted.hideBuiltInBooks]
   );
 
   const resolvedShelves = useMemo(
@@ -275,7 +275,7 @@ export function App() {
     return Boolean(st?.finished) || (st?.progress ?? 0) >= 0.995;
   }, [assignTargetBook, persisted.books]);
   const assignTargetBookIsEpub = assignTargetEntry?.ext === '.epub';
-  const bookOptionsCount = 2 + 1 + resolvedShelves.folders.length + 1;
+  const bookOptionsCount = 2 + 1 + resolvedShelves.folders.length + 2;
 
   const shelfRows = useMemo(
     () =>
@@ -845,6 +845,14 @@ export function App() {
     }));
   }, []);
 
+  const handleToggleHideBuiltInBooks = useCallback(() => {
+    setPersisted((prev) => ({
+      ...prev,
+      hideBuiltInBooks: !prev.hideBuiltInBooks,
+    }));
+    setHighlightedIdx(0);
+  }, []);
+
   const handleDeleteCurrentFolder = useCallback(() => {
     setPersisted((prev) => {
       const res = deleteFolderAt(prev.folders, prev.folderMap, currentTabIdx);
@@ -892,9 +900,11 @@ export function App() {
         updateSettings({ crankMode: persisted.crankMode === 'smooth' ? 'page' : 'smooth' });
       } else if (rowIdx === 9) {
         updateSettings({ darkMode: !persisted.darkMode });
+      } else if (rowIdx === 10) {
+        handleToggleHideBuiltInBooks();
       }
     },
-    [persisted, updateSettings]
+    [persisted, updateSettings, handleToggleHideBuiltInBooks]
   );
 
   // Crank delta handler (Library browsing, modal scrolling, Fast Skim, or gapless Reader scroll)
@@ -1308,12 +1318,16 @@ export function App() {
       return;
     }
     if (activeModal === 'folder-assign' && assignTargetBook) {
-      const tutorialRowIdx = 2 + 1 + resolvedShelves.folders.length;
+      const toggleBuiltInRowIdx = 2 + 1 + resolvedShelves.folders.length;
+      const tutorialRowIdx = toggleBuiltInRowIdx + 1;
       if (modalSelectedIdx === 0) {
         handleToggleBookFinished(assignTargetBook);
         setActiveModal('none');
       } else if (modalSelectedIdx === 1) {
         handleResetBookProgress(assignTargetBook);
+        setActiveModal('none');
+      } else if (modalSelectedIdx === toggleBuiltInRowIdx) {
+        handleToggleHideBuiltInBooks();
         setActiveModal('none');
       } else if (modalSelectedIdx === tutorialRowIdx) {
         handleOpenTutorial();
@@ -1364,6 +1378,19 @@ export function App() {
         setActiveModal('new-folder');
         return;
       }
+      const activeListForA =
+        persisted.libViewMode !== 'list' ? activeShelfRow?.books ?? [] : visibleBooks;
+      const activeTabForA =
+        persisted.libViewMode !== 'list' ? activeShelfRow?.tabIdx ?? currentTabIdx : currentTabIdx;
+      if (
+        activeListForA.length === 0 &&
+        persisted.hideBuiltInBooks &&
+        activeTabForA === TAB_ALL_BOOKS &&
+        !libraryFilterQuery.trim()
+      ) {
+        handleToggleHideBuiltInBooks();
+        return;
+      }
       aPressActiveRef.current = true;
       aHoldTriggeredRef.current = false;
       if (aHoldTimerRef.current) window.clearTimeout(aHoldTimerRef.current);
@@ -1391,6 +1418,7 @@ export function App() {
     handleAssignFolder,
     handleToggleBookFinished,
     handleResetBookProgress,
+    handleToggleHideBuiltInBooks,
     handleOpenTutorial,
     navTab,
     lastJumpOrigin,
@@ -1400,6 +1428,8 @@ export function App() {
     jumpToCharIndex,
     scene,
     persisted.libViewMode,
+    persisted.hideBuiltInBooks,
+    libraryFilterQuery,
     activeShelfRow,
     currentTabIdx,
     visibleBooks,
@@ -2039,6 +2069,8 @@ export function App() {
                   }}
                   onRequestNewFolder={() => setActiveModal('new-folder')}
                   onToggleViewMode={handleToggleLibViewMode}
+                  hideBuiltInBooks={Boolean(persisted.hideBuiltInBooks)}
+                  onShowBuiltInBooks={handleToggleHideBuiltInBooks}
                   onClearFilter={() => {
                     setLibraryFilterQuery('');
                     setHighlightedIdx(0);
@@ -2119,6 +2151,8 @@ export function App() {
                 folders={resolvedShelves.folders}
                 currentTabIndex={currentTabIdx}
                 libSort={persisted.libSort}
+                hideBuiltInBooks={Boolean(persisted.hideBuiltInBooks)}
+                libraryBookCount={masterLibrary.length}
                 assignTargetBook={assignTargetBook}
                 assignedFolderName={
                   assignTargetBook ? resolvedShelves.effectiveFolderMap[assignTargetBook] ?? null : null
@@ -2143,6 +2177,7 @@ export function App() {
                 onOpenTutorial={handleOpenTutorial}
                 onCompleteTutorial={handleCompleteTutorial}
                 onToggleLibSort={handleToggleLibSort}
+                onToggleHideBuiltInBooks={handleToggleHideBuiltInBooks}
                 onJumpToIndex={jumpToCharIndex}
                 onDeleteBookmark={handleDeleteBookmark}
                 onUpdateSettings={updateSettings}

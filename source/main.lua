@@ -3241,7 +3241,7 @@ do
     end
 end
 
-refreshVisibleBooks = function()
+refreshVisibleBooks = function(keepShelfScrollY)
     visibleBooks = {}
     if currentTabIdx == 0 then
         for i = 1, #masterLibrary do insert(visibleBooks, masterLibrary[i]) end
@@ -3296,7 +3296,7 @@ refreshVisibleBooks = function()
     end
     selectedBookIdx = max(1, min(selectedBookIdx, max(1, #visibleBooks)))
     syncLibrarySelection(false)
-    if ui and ui.syncShelfRowScroll then
+    if not keepShelfScrollY and ui and ui.syncShelfRowScroll then
         ui.syncShelfRowScroll(false)
     end
     setupMenus()
@@ -4416,9 +4416,10 @@ function ui.selectShelfRow(nextRowIdx)
     if not row or row.tabIdx == currentTabIdx then return end
     currentTabIdx = row.tabIdx
     local savedIdx = ui.shelfBookIndices[currentTabIdx] or 1
-    refreshVisibleBooks()
+    refreshVisibleBooks(true)
     selectedBookIdx = max(1, min(max(1, #visibleBooks), savedIdx))
     syncLibrarySelection(false)
+    startTween(anim.shelfLift, 0, 4, 180)
     ui.syncShelfRowScroll(true)
     wakeDisplay()
 end

@@ -1546,8 +1546,8 @@ test('c_src/epub_bridge.c uses streaming XHTML extraction, chunked PDB finalizat
   );
 
   const pdxinfo = fs.readFileSync(path.resolve(process.cwd(), 'source/pdxinfo'), 'utf-8');
-  assert.match(pdxinfo, /version=1\.1\.1/);
-  assert.match(pdxinfo, /buildNumber=32/);
+  assert.match(pdxinfo, /version=1\.1\.2/);
+  assert.match(pdxinfo, /buildNumber=33/);
 });
 
 test('parseEpubArrayBuffer extracts EPUB2 (Discworld-style) and EPUB3 footnotes, skips back-links, and round-trips through parseBookContent', async () => {
@@ -2326,6 +2326,14 @@ test('Playdate Home Screen pause safety and end-to-end shelf cover loading invar
       `Undeclared anim field 'anim.${m[1]}' referenced in source/main.lua`
     );
   }
+
+  // Vertical shelf row transitions must preserve anim.shelfScrollY before tweening
+  assert.ok(
+    luaSrc.includes('refreshVisibleBooks = function(keepShelfScrollY)') &&
+      luaSrc.includes('if not keepShelfScrollY and ui and ui.syncShelfRowScroll then') &&
+      luaSrc.includes('refreshVisibleBooks(true)'),
+    'ui.selectShelfRow must pass keepShelfScrollY=true so vertical shelf glide animates cleanly at 50fps'
+  );
 });
 
 

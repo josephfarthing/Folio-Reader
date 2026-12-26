@@ -12,7 +12,7 @@ function readPdxInfoVersion(): string {
   } catch {
     // Fallback if source/pdxinfo is absent
   }
-  return '1.1.1';
+  return '1.1.2';
 }
 
 export default defineConfig({

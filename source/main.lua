@@ -4208,7 +4208,7 @@ end
 function ui.stepShelfCoverScan(now)
     if ui.cover.scanDone then return end
     if now - (ui.cover.lastScanMs or 0) < 90 then return end
-    if anim.shelfScrollX.active or anim.shelfRowY.active or anim.shelfIdx.active then return end
+    if hasActiveAnimations() then return end
     ui.cover.lastScanMs = now
 
     -- Prioritize currently visible books around the focused card first

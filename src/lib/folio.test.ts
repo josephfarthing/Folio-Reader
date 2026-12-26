@@ -1546,8 +1546,8 @@ test('c_src/epub_bridge.c uses streaming XHTML extraction, chunked PDB finalizat
   );
 
   const pdxinfo = fs.readFileSync(path.resolve(process.cwd(), 'source/pdxinfo'), 'utf-8');
-  assert.match(pdxinfo, /version=1\.1\.0/);
-  assert.match(pdxinfo, /buildNumber=31/);
+  assert.match(pdxinfo, /version=1\.1\.1/);
+  assert.match(pdxinfo, /buildNumber=32/);
 });
 
 test('parseEpubArrayBuffer extracts EPUB2 (Discworld-style) and EPUB3 footnotes, skips back-links, and round-trips through parseBookContent', async () => {
@@ -2313,6 +2313,19 @@ test('Playdate Home Screen pause safety and end-to-end shelf cover loading invar
   assert.ok(cSrc.includes('int req_comp = (img_comp == 2 || img_comp == 4) ? 2 : 1;'), 'C cover decoder must use 1-channel grayscale for opaque covers');
   assert.ok(cSrc.includes('folio_c.extractEpubCover'), 'C bridge must export folio_c.extractEpubCover');
   assert.ok(cSrc.includes('folio_c.encodeCoverFile'), 'C bridge must export folio_c.encodeCoverFile');
+
+  // Every anim.<field> access in source/main.lua must reference a real key declared on anim = { ... }
+  const animBlock = luaSrc.match(/\banim\s*=\s*\{([\s\S]*?)\n\s*\}/);
+  assert.ok(animBlock, 'source/main.lua must define anim = { ... }');
+  const declaredAnimFields = new Set(
+    Array.from(animBlock[1].matchAll(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=/gm), (m) => m[1])
+  );
+  for (const m of luaSrc.matchAll(/\banim\.([A-Za-z_][A-Za-z0-9_]*)/g)) {
+    assert.ok(
+      declaredAnimFields.has(m[1]),
+      `Undeclared anim field 'anim.${m[1]}' referenced in source/main.lua`
+    );
+  }
 });
 
 

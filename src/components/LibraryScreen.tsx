@@ -8,7 +8,12 @@ import {
 } from '../types';
 import { MAX_CUSTOM_FOLDERS, TAB_ALL_BOOKS, TAB_READING } from '../lib/libraryLogic';
 import { formatAuthorSubtitle } from '../lib/calibreMetadata';
-import { computeShelfScrollX, type LibraryShelfRow } from '../lib/folioV11';
+import {
+  computeShelfScrollX,
+  getShelfRowItemCount,
+  type LibraryShelfRow,
+  type StoreHubCard,
+} from '../lib/folioV11';
 import { BookCoverCard, SHELF_COVER_H, SHELF_COVER_W } from './BookCoverCard';
 import { ControlPrompt, FolioColophon, PlaydateButtonGlyph } from './PlaydateButtonIcon';
 
@@ -32,6 +37,8 @@ export interface LibraryScreenProps {
   onSelectShelfBook: (rowIdx: number, bookIdx: number) => void;
   onSelectShelfRow: (rowIdx: number) => void;
   onOpenBook: (book: BookEntry) => void;
+  onOpenViewAll?: (targetTabIdx: number) => void;
+  onActivateStoreCard?: (card: StoreHubCard) => void;
   onAssignFolderForBook: (book: BookEntry) => void;
   onRequestNewFolder: () => void;
   onToggleViewMode: () => void;
@@ -68,6 +75,8 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   onSelectShelfBook,
   onSelectShelfRow,
   onOpenBook,
+  onOpenViewAll,
+  onActivateStoreCard,
   onAssignFolderForBook,
   onRequestNewFolder,
   onToggleViewMode,
@@ -138,11 +147,24 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   );
   const activeShelfRow = shelfRows[safeShelfRowIdx] ?? null;
   const activeShelfBooks = activeShelfRow?.books ?? [];
-  const activeShelfBookIdx = Math.max(
+  const activeShelfItemCount = getShelfRowItemCount(activeShelfRow);
+  const activeShelfItemIdx = Math.max(
     0,
-    Math.min(Math.max(0, activeShelfBooks.length - 1), safeSelIdx)
+    Math.min(Math.max(0, activeShelfItemCount - 1), highlightedIndex)
   );
-  const selectedShelfBook = activeShelfBooks[activeShelfBookIdx] ?? null;
+  const isViewAllFocused = Boolean(
+    activeShelfRow &&
+      activeShelfRow.hasViewAll &&
+      activeShelfItemIdx === activeShelfBooks.length
+  );
+  const activeStoreCards = activeShelfRow?.storeCards ?? [];
+  const selectedStoreCard = activeShelfRow?.isStoreHub
+    ? activeStoreCards[Math.min(Math.max(0, activeStoreCards.length - 1), activeShelfItemIdx)] ?? null
+    : null;
+  const selectedShelfBook =
+    !activeShelfRow?.isStoreHub && !isViewAllFocused
+      ? activeShelfBooks[activeShelfItemIdx] ?? null
+      : null;
 
   // 4-row scrolling window for Compact List mode
   const startIdx = Math.max(
@@ -237,8 +259,10 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
         >
           <span className="truncate">
             Search: &ldquo;{filterQuery.trim()}&rdquo; ·{' '}
-            {isShelfMode ? activeShelfBooks.length : books.length}{' '}
-            {(isShelfMode ? activeShelfBooks.length : books.length) === 1 ? 'book' : 'books'}
+            {isShelfMode ? activeShelfRow?.totalCount ?? activeShelfBooks.length : books.length}{' '}
+            {(isShelfMode ? activeShelfRow?.totalCount ?? activeShelfBooks.length : books.length) === 1
+              ? 'book'
+              : 'books'}
           </span>
           <button
             type="button"
@@ -269,18 +293,19 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             >
               {shelfRows.map((row, rowIdx) => {
                 const isActiveRow = rowIdx === safeShelfRowIdx;
+                const rowItemCount = getShelfRowItemCount(row);
                 const rowSelIdx = isActiveRow
-                  ? activeShelfBookIdx
+                  ? activeShelfItemIdx
                   : Math.max(
                       0,
                       Math.min(
-                        Math.max(0, row.books.length - 1),
+                        Math.max(0, rowItemCount - 1),
                         shelfBookIndices[row.tabIdx] ?? 0
                       )
                     );
                 const scrollX = computeShelfScrollX(
                   rowSelIdx,
-                  row.books.length,
+                  rowItemCount,
                   SHELF_COVER_W,
                   SHELF_CARD_GAP,
                   DEVICE_WIDTH,
@@ -312,9 +337,9 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                         >
                           {row.label}
                         </span>
-                        {!row.isNewFolder && (
+                        {!row.isNewFolder && !row.isStoreHub && (
                           <span className="text-[10px] font-mono-tabular opacity-75 shrink-0">
-                            ({row.books.length})
+                            ({row.totalCount})
                           </span>
                         )}
                       </button>
@@ -380,10 +405,111 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                             <p className="text-[12.5px] font-bold">Create a Custom Shelf</p>
                             <p className="text-[10.5px] opacity-80">
                               <ControlPrompt
-                                text={`Press [A] to organize books into a new shelf (up to ${MAX_CUSTOM_FOLDERS}).`}
+                                text={`Press [A] to organise books into a new shelf (up to ${MAX_CUSTOM_FOLDERS}).`}
                                 glyphSize={11}
                               />
                             </p>
+                          </div>
+                        </div>
+                      ) : row.isStoreHub ? (
+                        <div className="relative w-full overflow-hidden pt-[8px] pb-[6px]">
+                          <div
+                            className="flex items-end transition-transform duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] will-change-transform"
+                            style={{
+                              paddingLeft: `${SHELF_PAD_X}px`,
+                              paddingRight: `${SHELF_PAD_X}px`,
+                              gap: `${SHELF_CARD_GAP}px`,
+                              transform: `translate3d(-${scrollX}px, 0, 0)`,
+                            }}
+                            data-testid={isActiveRow ? 'active-store-hub-track' : 'store-hub-track'}
+                          >
+                            {(row.storeCards ?? []).map((card, cIdx) => {
+                              const isCardSelected = isActiveRow && cIdx === rowSelIdx;
+                              return (
+                                <button
+                                  key={card.id}
+                                  type="button"
+                                  data-testid={`store-hub-card-${card.id}`}
+                                  onClick={() => {
+                                    if (isCardSelected) {
+                                      onActivateStoreCard?.(card);
+                                    } else {
+                                      onSelectShelfBook(rowIdx, cIdx);
+                                    }
+                                  }}
+                                  onDoubleClick={() => onActivateStoreCard?.(card)}
+                                  style={{ width: `${SHELF_COVER_W}px`, height: `${SHELF_COVER_H}px` }}
+                                  className={`relative shrink-0 rounded-[3px] bg-[#B7B5AD] [.playdate-lcd-inverted_&]:bg-[#1A1918] flex flex-col items-center justify-between pt-[10px] pb-[6px] px-[5px] cursor-pointer transition-transform duration-150 ${
+                                    isCardSelected
+                                      ? 'border-2 border-current -translate-y-[4px] shadow-[2px_3px_0_currentColor]'
+                                      : 'border border-current'
+                                  }`}
+                                >
+                                  {/* Distinct fixed-design 1-bit emblem per service */}
+                                  <svg
+                                    viewBox="0 0 48 28"
+                                    className="w-[48px] h-[28px] shrink-0"
+                                    aria-hidden="true"
+                                  >
+                                    {card.id === 'gutenberg' && (
+                                      <>
+                                        <rect x="4" y="2" width="19" height="24" fill="none" stroke="currentColor" strokeWidth="1.5" />
+                                        <rect x="25" y="2" width="19" height="24" fill="none" stroke="currentColor" strokeWidth="1.5" />
+                                        <line x1="8" y1="8" x2="19" y2="8" stroke="currentColor" strokeWidth="1.5" />
+                                        <line x1="8" y1="14" x2="19" y2="14" stroke="currentColor" strokeWidth="1.5" />
+                                        <line x1="8" y1="20" x2="16" y2="20" stroke="currentColor" strokeWidth="1.5" />
+                                        <line x1="29" y1="8" x2="40" y2="8" stroke="currentColor" strokeWidth="1.5" />
+                                        <line x1="29" y1="14" x2="40" y2="14" stroke="currentColor" strokeWidth="1.5" />
+                                        <line x1="29" y1="20" x2="37" y2="20" stroke="currentColor" strokeWidth="1.5" />
+                                      </>
+                                    )}
+                                    {card.id === 'standard-ebooks' && (
+                                      <>
+                                        <rect x="6" y="2" width="36" height="24" fill="none" stroke="currentColor" strokeWidth="1.5" />
+                                        <polygon points="24,5 35,14 24,23 13,14" fill="none" stroke="currentColor" strokeWidth="1.5" />
+                                        <circle cx="24" cy="14" r="3" fill="currentColor" />
+                                      </>
+                                    )}
+                                    {card.id === 'calibre' && (
+                                      <>
+                                        <rect x="4" y="4" width="9" height="21" fill="none" stroke="currentColor" strokeWidth="1.5" />
+                                        <rect x="15" y="2" width="9" height="23" fill="none" stroke="currentColor" strokeWidth="1.5" />
+                                        <rect x="26" y="6" width="9" height="19" fill="none" stroke="currentColor" strokeWidth="1.5" />
+                                        <rect x="6" y="8" width="5" height="2" fill="currentColor" />
+                                        <rect x="17" y="6" width="5" height="2" fill="currentColor" />
+                                        <line x1="37" y1="11" x2="43" y2="11" stroke="currentColor" strokeWidth="1.5" />
+                                        <polygon points="43,8 43,14 47,11" fill="currentColor" />
+                                        <line x1="40" y1="19" x2="46" y2="19" stroke="currentColor" strokeWidth="1.5" />
+                                        <polygon points="40,16 40,22 36,19" fill="currentColor" />
+                                      </>
+                                    )}
+                                    {card.id === 'storage' && (
+                                      <>
+                                        <rect x="4" y="3" width="40" height="22" rx="3" fill="none" stroke="currentColor" strokeWidth="1.5" />
+                                        <rect x="9" y="15" width="30" height="5" fill="none" stroke="currentColor" strokeWidth="1.5" />
+                                        <rect x="10" y="16" width="18" height="3" fill="currentColor" />
+                                        <circle cx="12" cy="9" r="2" fill="currentColor" />
+                                        <line x1="18" y1="9" x2="37" y2="9" stroke="currentColor" strokeWidth="1.5" />
+                                      </>
+                                    )}
+                                  </svg>
+
+                                  <span className="text-[13px] font-bold leading-none tracking-tight">
+                                    {card.shortCode}
+                                  </span>
+
+                                  <span
+                                    className={`w-full py-[2px] rounded-[3px] text-[8.5px] font-bold leading-none text-center truncate ${
+                                      card.available
+                                        ? 'bg-[#1A1918] text-[#B7B5AD] [.playdate-lcd-inverted_&]:bg-[#B7B5AD] [.playdate-lcd-inverted_&]:text-[#1A1918]'
+                                        : 'border border-current'
+                                    }`}
+                                  >
+                                    {card.available ? card.badge : 'Soon'}
+                                  </span>
+                                </button>
+                              );
+                            })}
                           </div>
                         </div>
                       ) : row.books.length === 0 ? (
@@ -463,6 +589,59 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                                 />
                               );
                             })}
+                            {row.hasViewAll && (() => {
+                              const viewAllIdx = row.books.length;
+                              const isViewAllSelected = isActiveRow && rowSelIdx === viewAllIdx;
+                              const targetTab = row.viewAllTargetTabIdx ?? TAB_ALL_BOOKS;
+                              return (
+                                <button
+                                  key={`${row.tabIdx}-view-all`}
+                                  type="button"
+                                  data-testid={`shelf-view-all-${row.tabIdx}`}
+                                  onClick={() => {
+                                    if (isViewAllSelected) {
+                                      onOpenViewAll?.(targetTab);
+                                    } else {
+                                      onSelectShelfBook(rowIdx, viewAllIdx);
+                                    }
+                                  }}
+                                  onDoubleClick={() => onOpenViewAll?.(targetTab)}
+                                  style={{ width: `${SHELF_COVER_W}px`, height: `${SHELF_COVER_H}px` }}
+                                  className={`relative shrink-0 rounded-[3px] bg-[#B7B5AD] [.playdate-lcd-inverted_&]:bg-[#1A1918] p-[4px] flex flex-col cursor-pointer transition-transform duration-150 ${
+                                    isViewAllSelected
+                                      ? 'border-2 border-current -translate-y-[4px] shadow-[2px_3px_0_currentColor]'
+                                      : 'border border-current'
+                                  }`}
+                                >
+                                  <div className="w-full h-full border border-current flex flex-col items-center justify-between py-[10px] px-[6px]">
+                                    <svg
+                                      viewBox="0 0 38 26"
+                                      className="w-[38px] h-[26px] shrink-0"
+                                      aria-hidden="true"
+                                    >
+                                      {[0, 7, 14, 21].map((y, idx) => (
+                                        <g key={y}>
+                                          <rect x="0" y={y} width="4" height="3" fill="currentColor" />
+                                          <rect
+                                            x="7"
+                                            y={y + 1}
+                                            width={idx % 2 === 0 ? 30 : 23}
+                                            height="2"
+                                            fill="currentColor"
+                                          />
+                                        </g>
+                                      ))}
+                                    </svg>
+                                    <div className="flex flex-col items-center leading-tight">
+                                      <span className="text-[12.5px] font-bold">All</span>
+                                      <span className="text-[9.5px] font-mono-tabular opacity-85">
+                                        {row.totalCount} {row.totalCount === 1 ? 'book' : 'books'}
+                                      </span>
+                                    </div>
+                                  </div>
+                                </button>
+                              );
+                            })()}
                           </div>
                         </div>
                       )}
@@ -502,6 +681,60 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                   Create
                 </button>
               </div>
+            ) : activeShelfRow?.isStoreHub && selectedStoreCard ? (
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => onActivateStoreCard?.(selectedStoreCard)}
+                      className="text-[12.5px] font-bold leading-tight truncate text-left cursor-pointer hover:underline"
+                      data-testid="store-hub-hero-title"
+                    >
+                      {selectedStoreCard.title}
+                    </button>
+                    <span className="text-[10px] font-mono-tabular opacity-80 shrink-0">
+                      {activeShelfItemIdx + 1}/{activeStoreCards.length}
+                    </span>
+                  </div>
+                  <div className="text-[10.5px] opacity-85 truncate mt-[1px]">
+                    {selectedStoreCard.subtitle}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onActivateStoreCard?.(selectedStoreCard)}
+                  className="px-2 py-[2px] text-[10.5px] font-bold rounded-[3px] border border-current cursor-pointer hover:bg-[#1A1918] hover:text-[#B7B5AD] [.playdate-lcd-inverted_&]:hover:bg-[#B7B5AD] [.playdate-lcd-inverted_&]:hover:text-[#1A1918] shrink-0"
+                >
+                  {selectedStoreCard.available ? 'Open' : 'Info'}
+                </button>
+              </div>
+            ) : isViewAllFocused && activeShelfRow ? (
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div
+                    className="text-[12.5px] font-bold leading-tight truncate"
+                    data-testid="view-all-hero-title"
+                  >
+                    View All · {activeShelfRow.label} ({activeShelfRow.totalCount})
+                  </div>
+                  <div className="text-[10.5px] opacity-85 truncate mt-[1px]">
+                    <ControlPrompt
+                      text="Press [A] to open the full fast catalogue list."
+                      glyphSize={11}
+                    />
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onOpenViewAll?.(activeShelfRow.viewAllTargetTabIdx ?? TAB_ALL_BOOKS)
+                  }
+                  className="px-2 py-[2px] text-[10.5px] font-bold rounded-[3px] border border-current cursor-pointer hover:bg-[#1A1918] hover:text-[#B7B5AD] [.playdate-lcd-inverted_&]:hover:bg-[#B7B5AD] [.playdate-lcd-inverted_&]:hover:text-[#1A1918] shrink-0"
+                >
+                  Open List
+                </button>
+              </div>
             ) : selectedShelfBook && activeShelfRow ? (
               (() => {
                 const meta = getBookMeta(selectedShelfBook, activeShelfRow.tabIdx);
@@ -518,7 +751,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                       </button>
                       <div className="flex items-center gap-1.5 shrink-0">
                         <span className="text-[10px] font-mono-tabular opacity-80">
-                          {activeShelfBookIdx + 1}/{activeShelfBooks.length}
+                          {activeShelfItemIdx + 1}/{activeShelfRow.totalCount}
                         </span>
                         <button
                           type="button"
@@ -801,7 +1034,11 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               hasFilter
                 ? '[A] Open · Hold [A] Options · [B] Clear'
                 : isShelfMode
-                  ? '[A] Open · [L/R] Books · [U/D] Shelves'
+                  ? activeShelfRow?.isStoreHub
+                    ? '[A] Open · [L/R] Services · [U/D] Shelves'
+                    : isViewAllFocused
+                      ? '[A] View Full List · [L/R] Books · [U/D] Shelves'
+                      : '[A] Open · [L/R] Books · [U/D] Shelves'
                   : '[A] Open · Hold [A] Options · [L/R] Tab'
             }
             glyphSize={11}
@@ -811,11 +1048,17 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           type="button"
           onClick={hasFilter ? onClearFilter : onToggleViewMode}
           data-testid="library-view-toggle"
-          aria-label={hasFilter ? 'Clear search filter' : isShelfMode ? 'Switch to List view' : 'Switch to Shelf view'}
+          aria-label={
+            hasFilter
+              ? 'Clear search filter'
+              : isShelfMode
+                ? 'Open Full Catalogue List'
+                : 'Return to Hybrid Home'
+          }
           className="ml-2 px-1.5 py-[1px] rounded-[3px] border border-current text-[10.5px] font-bold inline-flex items-center gap-1 cursor-pointer hover:bg-[#1A1918] hover:text-[#B7B5AD] [.playdate-lcd-inverted_&]:hover:bg-[#B7B5AD] [.playdate-lcd-inverted_&]:hover:text-[#1A1918] shrink-0"
         >
           <PlaydateButtonGlyph glyph="B" size={11} />
-          <span>{hasFilter ? 'Clear' : isShelfMode ? 'List' : 'Shelf'}</span>
+          <span>{hasFilter ? 'Clear' : isShelfMode ? 'List' : 'Home'}</span>
         </button>
       </div>
     </div>

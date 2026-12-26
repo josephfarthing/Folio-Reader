@@ -24,26 +24,26 @@ export interface GutenbergCatalogPage {
 }
 
 export const GUTENBERG_STORE_TABS: GutenbergStoreTab[] = [
-  { id: 'popular', label: 'Popular', path: '/books/?languages=en&mime_type=application%2Fepub' },
+  { id: 'popular', label: 'Popular', path: '/ebooks/search.opds/?query=l.en&sort_order=downloads' },
   {
     id: 'fiction',
     label: 'Fiction',
-    path: '/books/?languages=en&topic=fiction&mime_type=application%2Fepub',
+    path: '/ebooks/search.opds/?query=l.en+fiction&sort_order=downloads',
   },
   {
     id: 'scifi',
     label: 'Sci-Fi',
-    path: '/books/?languages=en&topic=science%20fiction&mime_type=application%2Fepub',
+    path: '/ebooks/search.opds/?query=l.en+science+fiction&sort_order=downloads',
   },
   {
     id: 'mystery',
     label: 'Mystery',
-    path: '/books/?languages=en&topic=detective&mime_type=application%2Fepub',
+    path: '/ebooks/search.opds/?query=l.en+detective&sort_order=downloads',
   },
   {
     id: 'history',
     label: 'History',
-    path: '/books/?languages=en&topic=history&mime_type=application%2Fepub',
+    path: '/ebooks/search.opds/?query=l.en+history&sort_order=downloads',
   },
   { id: 'search', label: 'Search', isSearch: true },
 ];
@@ -98,7 +98,10 @@ function cleanFilenameSegment(raw: string, maxLen: number): string {
 
 export function buildGutenbergFilename(title: string, author: string, id: number): string {
   const tPart = cleanFilenameSegment(title, 46);
-  const aPart = author && author !== 'Unknown Author' ? cleanFilenameSegment(author, 22) : '';
+  const aPart =
+    author && author !== 'Unknown Author' && author !== 'Project Gutenberg'
+      ? cleanFilenameSegment(author, 22)
+      : '';
   let stem = tPart;
   if (stem && aPart) {
     stem = `${stem} - ${aPart}`;
@@ -108,9 +111,21 @@ export function buildGutenbergFilename(title: string, author: string, id: number
   return `books/${stem}.epub`;
 }
 
+export function unescapeXmlText(raw: string): string {
+  return (raw || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;|&#39;|&#x27;/gi, "'")
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export function parseGutendexPath(url: string | null | undefined): string | null {
   if (!url || typeof url !== 'string') return null;
-  const trimmed = url.trim();
+  const trimmed = unescapeXmlText(url);
   if (!trimmed) return null;
   if (trimmed.startsWith('/')) return trimmed;
   try {
@@ -123,7 +138,78 @@ export function parseGutendexPath(url: string | null | undefined): string | null
   }
 }
 
+function extractOpdsLink(xmlHead: string, relName: 'next' | 'previous'): string | null {
+  const linkRe = /<link\s+([^>]+?)\/?>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = linkRe.exec(xmlHead)) !== null) {
+    const attrs = m[1] ?? '';
+    if (attrs.includes(`rel="${relName}"`) || attrs.includes(`rel='${relName}'`)) {
+      const hrefMatch = attrs.match(/href=["']([^"']+)["']/i);
+      if (hrefMatch && hrefMatch[1]) {
+        return parseGutendexPath(hrefMatch[1]);
+      }
+    }
+  }
+  return null;
+}
+
+export function parseGutenbergOpdsXml(
+  xml: string,
+  defaultTag?: string
+): GutenbergCatalogPage | null {
+  if (!xml || typeof xml !== 'string' || !xml.includes('<feed')) return null;
+
+  const firstEntryIdx = xml.indexOf('<entry');
+  const feedHead = firstEntryIdx >= 0 ? xml.slice(0, firstEntryIdx) : xml;
+  const nextPath = extractOpdsLink(feedHead, 'next');
+  const prevPath = extractOpdsLink(feedHead, 'previous');
+
+  const items: GutenbergBookItem[] = [];
+  const entryRe = /<entry>([\s\S]*?)<\/entry>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = entryRe.exec(xml)) !== null) {
+    const entry = match[1] ?? '';
+    const idMatch = entry.match(/<id>[^<]*\/ebooks\/(\d+)\.opds<\/id>/i);
+    const titleMatch = entry.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    if (!idMatch || !titleMatch) continue;
+    const id = Number(idMatch[1]);
+    const title = unescapeXmlText(titleMatch[1]);
+    if (!Number.isFinite(id) || id <= 0 || !title) continue;
+
+    const contentMatch = entry.match(/<content[^>]*>([\s\S]*?)<\/content>/i);
+    const cleanContent = contentMatch ? unescapeXmlText(contentMatch[1]) : '';
+    const dlMatch = cleanContent.match(/^(\d+)\s+downloads$/i);
+    const downloads = dlMatch ? Number(dlMatch[1]) : 0;
+    const author = dlMatch
+      ? 'Project Gutenberg'
+      : cleanContent
+        ? formatGutenbergAuthor(cleanContent)
+        : 'Unknown Author';
+
+    items.push({
+      id,
+      title,
+      author,
+      downloads,
+      lang: 'EN',
+      tags: defaultTag ? [defaultTag] : [],
+      epubUrl: `https://www.gutenberg.org/cache/epub/${id}/pg${id}-images.epub`,
+      destPath: buildGutenbergFilename(title, author, id),
+    });
+  }
+
+  return {
+    items,
+    totalCount: items.length,
+    nextPath,
+    prevPath,
+  };
+}
+
 export function parseGutendexCatalogResponse(raw: unknown): GutenbergCatalogPage | null {
+  if (typeof raw === 'string') {
+    return parseGutenbergOpdsXml(raw);
+  }
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
   if (!Array.isArray(obj.results)) return null;
@@ -198,22 +284,23 @@ export function parseGutendexCatalogResponse(raw: unknown): GutenbergCatalogPage
 }
 
 export function buildGutenbergSearchPath(query: string): string {
-  return `/books/?languages=en&mime_type=application%2Fepub&search=${encodeURIComponent(query.trim())}`;
+  return `/ebooks/search.opds/?query=l.en+${encodeURIComponent(query.trim())}&sort_order=downloads`;
 }
 
 export async function fetchGutendexCatalog(
   path: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  defaultTag?: string
 ): Promise<GutenbergCatalogPage> {
   const safePath = path.startsWith('/') ? path : `/${path}`;
-  const resp = await fetch(`https://gutendex.com${safePath}`, { signal });
+  const resp = await fetch(`https://www.gutenberg.org${safePath}`, { signal });
   if (!resp.ok) {
     throw new Error(`HTTP ${resp.status}`);
   }
-  const json: unknown = await resp.json();
-  const parsed = parseGutendexCatalogResponse(json);
+  const body = await resp.text();
+  const parsed = parseGutenbergOpdsXml(body, defaultTag);
   if (!parsed) {
-    throw new Error('Could not parse catalog response.');
+    throw new Error('Could not parse catalogue response.');
   }
   return parsed;
 }

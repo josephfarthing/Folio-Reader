@@ -79,7 +79,9 @@ export const GutenbergStoreScreen = forwardRef<GutenbergStoreHandle, GutenbergSt
     abortRef.current = ac;
     setLoading(true);
     setCatalog(null);
-    fetchGutendexCatalog(path, ac.signal)
+    const defaultTag =
+      !activeTab.isSearch && activeTab.id !== 'popular' ? activeTab.label : undefined;
+    fetchGutendexCatalog(path, ac.signal, defaultTag)
       .then((res) => {
         if (ac.signal.aborted) return;
         cacheRef.current.set(path, res);
@@ -361,7 +363,11 @@ export const GutenbergStoreScreen = forwardRef<GutenbergStoreHandle, GutenbergSt
                           {r.book.title}
                         </span>
                         <span className="text-[10px] font-mono-tabular shrink-0 opacity-85">
-                          {findInstalled(r.book) ? 'Saved' : formatGutenbergCount(r.book.downloads)}
+                          {findInstalled(r.book)
+                            ? 'Saved'
+                            : r.book.downloads > 0
+                              ? formatGutenbergCount(r.book.downloads)
+                              : `#${r.book.id}`}
                         </span>
                       </div>
                       <div className="text-[10.5px] leading-tight truncate opacity-85">
@@ -407,7 +413,10 @@ export const GutenbergStoreScreen = forwardRef<GutenbergStoreHandle, GutenbergSt
               <div className="text-[11px] opacity-85 truncate mt-0.5">{detailBook.author}</div>
               <div className="border-t border-current my-1.5" />
               <div className="text-[10.5px] font-mono-tabular">
-                PG #{detailBook.id} · {detailBook.lang} · {formatGutenbergCount(detailBook.downloads)} downloads
+                PG #{detailBook.id} · {detailBook.lang} ·{' '}
+                {detailBook.downloads > 0
+                  ? `${formatGutenbergCount(detailBook.downloads)} downloads`
+                  : 'Project Gutenberg'}
               </div>
               <div className="text-[10.5px] opacity-85 line-clamp-2 mt-0.5">
                 {detailBook.tags.length > 0 ? detailBook.tags.join(' · ') : 'Public Domain Classic'}

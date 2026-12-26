@@ -25,8 +25,12 @@ import {
   buildLibraryShelfRows,
   computeShelfScrollX,
   filterBooksByQuery,
+  getShelfRowItemCount,
   searchBookBody,
+  TAB_RECENTLY_ADDED,
+  TAB_STORES_HUB,
   type BookOpenRect,
+  type StoreHubCard,
 } from './lib/folioV11';
 import {
   findCurrentChapter,
@@ -60,6 +64,11 @@ import {
   resolveCalibreShelves,
 } from './lib/calibreMetadata';
 import { loadPersistedState, savePersistedState } from './lib/storage';
+import {
+  computeLibraryStorageSummary,
+  estimateBookStorageBytes,
+  formatStorageBytes,
+} from './lib/storageManager';
 import { stepTutorial, TUTORIAL_STEPS } from './lib/tutorialSteps';
 import {
   blitPdbImageToCanvas2D,
@@ -92,6 +101,10 @@ export function App() {
   const [showGutenbergStore, setShowGutenbergStore] = useState<boolean>(false);
   const storeRef = useRef<GutenbergStoreHandle | null>(null);
   const [activeModal, setActiveModal] = useState<ActiveModal>('none');
+  const [noticeModal, setNoticeModal] = useState<{ title: string; message: string }>({
+    title: 'Notice',
+    message: '',
+  });
   const [modalSelectedIdx, setModalSelectedIdx] = useState<number>(0);
   const [navTab, setNavTab] = useState<NavTab>('bookmarks');
   const [workbenchTab, setWorkbenchTab] = useState<WorkbenchTab>('display');
@@ -107,6 +120,10 @@ export function App() {
   });
   const [highlightedIdx, setHighlightedIdx] = useState<number>(0);
   const [assignTargetBook, setAssignTargetBook] = useState<string | null>(null);
+  const [storageConfirmBook, setStorageConfirmBook] = useState<BookEntry | null>(null);
+  const [storageConfirmChoice, setStorageConfirmChoice] = useState<0 | 1>(0);
+  const [storageReturnToList, setStorageReturnToList] = useState<boolean>(true);
+  const [storageStatusMsg, setStorageStatusMsg] = useState<string | null>(null);
   const [shelfBookIndices, setShelfBookIndices] = useState<Record<number, number>>({});
   const [libraryFilterQuery, setLibraryFilterQuery] = useState<string>('');
   const [bookSearchQuery, setBookSearchQuery] = useState<string>('');
@@ -233,6 +250,7 @@ export function App() {
         seriesIndex: cb.seriesIndex,
         tags: cb.tags,
         cover: cb.cover,
+        addedAt: cb.addedAt,
       })),
     [persisted.customBooks]
   );
@@ -281,7 +299,86 @@ export function App() {
     return Boolean(st?.finished) || (st?.progress ?? 0) >= 0.995;
   }, [assignTargetBook, persisted.books]);
   const assignTargetBookIsEpub = assignTargetEntry?.ext === '.epub';
-  const bookOptionsCount = 2 + 1 + resolvedShelves.folders.length + 3;
+  const assignTargetBookCanDelete = Boolean(assignTargetEntry && !assignTargetEntry.isBuiltIn);
+  const assignTargetBookSizeBytes = useMemo(
+    () => (assignTargetEntry ? estimateBookStorageBytes(assignTargetEntry) : 0),
+    [assignTargetEntry]
+  );
+  const storageSummary = useMemo(
+    () => computeLibraryStorageSummary(masterLibrary, 0),
+    [masterLibrary]
+  );
+  const bookOptionsCount =
+    2 + 1 + resolvedShelves.folders.length + (assignTargetBookCanDelete ? 1 : 0) + 4;
+
+  const handleOpenStorage = useCallback(() => {
+    setShowGutenbergStore(false);
+    setStorageConfirmBook(null);
+    setStorageConfirmChoice(0);
+    setStorageReturnToList(true);
+    setStorageStatusMsg(null);
+    setModalSelectedIdx(0);
+    setActiveModal('storage');
+  }, []);
+
+  const handleRequestDeleteBook = useCallback(
+    (bookName: string, returnToStorageList = false) => {
+      const target = masterLibrary.find((b) => b.name === bookName) ?? null;
+      if (!target) return;
+      if (target.isBuiltIn) {
+        setStorageStatusMsg('Built-in books are read-only. Use Hide Built-in Books.');
+        return;
+      }
+      setStorageConfirmBook(target);
+      setStorageConfirmChoice(0);
+      setStorageReturnToList(returnToStorageList);
+      setStorageStatusMsg(null);
+      setActiveModal('storage');
+    },
+    [masterLibrary]
+  );
+
+  const handleCancelDeleteBook = useCallback(() => {
+    setStorageConfirmBook(null);
+    setStorageConfirmChoice(0);
+    if (!storageReturnToList) {
+      setActiveModal('none');
+    }
+  }, [storageReturnToList]);
+
+  const handleConfirmDeleteBook = useCallback(() => {
+    if (!storageConfirmBook || storageConfirmBook.isBuiltIn) {
+      setStorageConfirmBook(null);
+      return;
+    }
+    const target = storageConfirmBook;
+    const freed = estimateBookStorageBytes(target);
+    setPersisted((prev) => {
+      const nextBooks = { ...prev.books };
+      delete nextBooks[target.name];
+      const nextFolderMap = { ...prev.folderMap };
+      delete nextFolderMap[target.name];
+      return {
+        ...prev,
+        customBooks: prev.customBooks.filter((b) => b.name !== target.name),
+        books: nextBooks,
+        folderMap: nextFolderMap,
+      };
+    });
+    if (activeBook?.name === target.name) {
+      setActiveBook(null);
+      setParsedBook(null);
+      setScene('LIBRARY');
+    }
+    setStorageConfirmBook(null);
+    setStorageConfirmChoice(0);
+    if (storageReturnToList) {
+      setStorageStatusMsg(`Deleted (freed ${formatStorageBytes(freed)}).`);
+      setModalSelectedIdx((idx) => Math.max(0, Math.min(idx, Math.max(0, storageSummary.items.length - 2))));
+    } else {
+      setActiveModal('none');
+    }
+  }, [storageConfirmBook, activeBook?.name, storageReturnToList, storageSummary.items.length]);
 
   const shelfRows = useMemo(
     () =>
@@ -330,7 +427,7 @@ export function App() {
       if (!row) return;
       setCurrentTabIdx(row.tabIdx);
       const savedIdx = shelfBookIndices[row.tabIdx] ?? 0;
-      const maxIdx = Math.max(0, row.books.length - 1);
+      const maxIdx = Math.max(0, getShelfRowItemCount(row) - 1);
       setHighlightedIdx(Math.max(0, Math.min(maxIdx, savedIdx)));
     },
     [shelfRows, shelfBookIndices]
@@ -339,10 +436,10 @@ export function App() {
   useEffect(() => {
     const activeLen =
       persisted.libViewMode !== 'list'
-        ? activeShelfRow?.books.length ?? 0
+        ? getShelfRowItemCount(activeShelfRow)
         : visibleBooks.length;
     setHighlightedIdx((prev) => Math.max(0, Math.min(prev, Math.max(0, activeLen - 1))));
-  }, [visibleBooks.length, activeShelfRow?.books.length, persisted.libViewMode, currentTabIdx]);
+  }, [visibleBooks.length, activeShelfRow, persisted.libViewMode, currentTabIdx]);
 
   // Active font & layout metrics
   const activeFont = useMemo(
@@ -844,12 +941,56 @@ export function App() {
     }));
   }, []);
 
-  const handleToggleLibViewMode = useCallback(() => {
+  const handleOpenViewAll = useCallback((targetTabIdx: number) => {
+    const safeTab =
+      targetTabIdx === TAB_STORES_HUB || targetTabIdx === TAB_RECENTLY_ADDED
+        ? TAB_ALL_BOOKS
+        : targetTabIdx;
+    setCurrentTabIdx(safeTab);
+    setHighlightedIdx(0);
     setPersisted((prev) => ({
       ...prev,
-      libViewMode: prev.libViewMode === 'list' ? 'shelf' : 'list',
+      libViewMode: 'list',
     }));
   }, []);
+
+  const handleToggleLibViewMode = useCallback(() => {
+    if (persisted.libViewMode === 'list') {
+      setPersisted((prev) => ({
+        ...prev,
+        libViewMode: 'shelf',
+      }));
+      return;
+    }
+    const targetTab = activeShelfRow?.viewAllTargetTabIdx ?? currentTabIdx;
+    handleOpenViewAll(targetTab);
+  }, [persisted.libViewMode, activeShelfRow?.viewAllTargetTabIdx, currentTabIdx, handleOpenViewAll]);
+
+  const handleActivateStoreCard = useCallback(
+    (card: StoreHubCard) => {
+      if (card.id === 'gutenberg') {
+        setActiveModal('none');
+        setShowGutenbergStore(true);
+      } else if (card.id === 'storage') {
+        handleOpenStorage();
+      } else if (card.id === 'standard-ebooks') {
+        setNoticeModal({
+          title: 'Standard Ebooks',
+          message:
+            'Curated classic editions via OPDS are planned for an upcoming Folio update.',
+        });
+        setActiveModal('notice');
+      } else if (card.id === 'calibre') {
+        setNoticeModal({
+          title: 'Calibre Sync',
+          message:
+            'Wireless Calibre Content Server sync is planned.\nUSB Calibre subfolders & metadata.opf already auto-organise shelves.',
+        });
+        setActiveModal('notice');
+      }
+    },
+    [handleOpenStorage]
+  );
 
   const handleToggleHideBuiltInBooks = useCallback(() => {
     setPersisted((prev) => ({
@@ -963,6 +1104,18 @@ export function App() {
         }
         return;
       }
+      if (activeModal === 'storage') {
+        if (storageConfirmBook) return;
+        crankAccumRef.current += deltaDeg;
+        if (Math.abs(crankAccumRef.current) >= 42) {
+          const dir = crankAccumRef.current > 0 ? 1 : -1;
+          crankAccumRef.current = 0;
+          setModalSelectedIdx((idx) =>
+            Math.max(0, Math.min(Math.max(0, storageSummary.items.length - 1), idx + dir))
+          );
+        }
+        return;
+      }
       if (activeModal === 'nav') {
         crankAccumRef.current += deltaDeg;
         if (Math.abs(crankAccumRef.current) >= 42) {
@@ -995,7 +1148,7 @@ export function App() {
           crankAccumRef.current = 0;
           const activeCount =
             persisted.libViewMode !== 'list'
-              ? activeShelfRow?.books.length ?? 0
+              ? getShelfRowItemCount(activeShelfRow)
               : visibleBooks.length;
           if (activeCount > 0) {
             setActiveBookIndex(
@@ -1063,7 +1216,7 @@ export function App() {
       persisted.crankMode,
       persisted.libViewMode,
       scene,
-      activeShelfRow?.books.length,
+      activeShelfRow,
       visibleBooks.length,
       highlightedIdx,
       setActiveBookIndex,
@@ -1075,6 +1228,8 @@ export function App() {
       goToPrevPage,
       handleFootnoteScrollDelta,
       showGutenbergStore,
+      storageConfirmBook,
+      storageSummary.items.length,
     ]
   );
 
@@ -1096,6 +1251,14 @@ export function App() {
     }
     if (activeModal === 'folder-assign') {
       setModalSelectedIdx((i) => wrapListIndex(i, -1, bookOptionsCount));
+      return;
+    }
+    if (activeModal === 'storage') {
+      if (storageConfirmBook) {
+        setStorageConfirmChoice((c) => (c === 0 ? 1 : 0));
+      } else {
+        setModalSelectedIdx((i) => wrapListIndex(i, -1, storageSummary.items.length));
+      }
       return;
     }
     if (activeModal === 'nav') {
@@ -1140,6 +1303,8 @@ export function App() {
     visibleBooks.length,
     goToPrevPage,
     showGutenbergStore,
+    storageConfirmBook,
+    storageSummary.items.length,
   ]);
 
   const handleDown = useCallback(() => {
@@ -1159,6 +1324,14 @@ export function App() {
     }
     if (activeModal === 'folder-assign') {
       setModalSelectedIdx((i) => wrapListIndex(i, 1, bookOptionsCount));
+      return;
+    }
+    if (activeModal === 'storage') {
+      if (storageConfirmBook) {
+        setStorageConfirmChoice((c) => (c === 0 ? 1 : 0));
+      } else {
+        setModalSelectedIdx((i) => wrapListIndex(i, 1, storageSummary.items.length));
+      }
       return;
     }
     if (activeModal === 'nav') {
@@ -1203,6 +1376,8 @@ export function App() {
     visibleBooks.length,
     goToNextPage,
     showGutenbergStore,
+    storageConfirmBook,
+    storageSummary.items.length,
   ]);
 
   const handleLeftDown = useCallback(() => {
@@ -1231,7 +1406,7 @@ export function App() {
     if (activeModal !== 'none') return;
     if (scene === 'LIBRARY') {
       if (persisted.libViewMode !== 'list') {
-        if ((activeShelfRow?.books.length ?? 0) > 0) {
+        if (getShelfRowItemCount(activeShelfRow) > 0) {
           setActiveBookIndex(Math.max(0, highlightedIdx - 1));
         }
       } else {
@@ -1251,7 +1426,7 @@ export function App() {
     focusNavTab,
     scene,
     persisted.libViewMode,
-    activeShelfRow?.books.length,
+    activeShelfRow,
     highlightedIdx,
     setActiveBookIndex,
     progress,
@@ -1299,7 +1474,7 @@ export function App() {
     if (activeModal !== 'none') return;
     if (scene === 'LIBRARY') {
       if (persisted.libViewMode !== 'list') {
-        const count = activeShelfRow?.books.length ?? 0;
+        const count = getShelfRowItemCount(activeShelfRow);
         if (count > 0) {
           setActiveBookIndex(Math.min(count - 1, highlightedIdx + 1));
         }
@@ -1319,7 +1494,7 @@ export function App() {
     focusNavTab,
     scene,
     persisted.libViewMode,
-    activeShelfRow?.books.length,
+    activeShelfRow,
     highlightedIdx,
     setActiveBookIndex,
     resolvedShelves.folders,
@@ -1336,7 +1511,7 @@ export function App() {
       storeRef.current?.a();
       return;
     }
-    if (activeModal === 'footnote') {
+    if (activeModal === 'footnote' || activeModal === 'notice') {
       setActiveModal('none');
       return;
     }
@@ -1353,8 +1528,26 @@ export function App() {
       adjustSettingRow(modalSelectedIdx, 1);
       return;
     }
+    if (activeModal === 'storage') {
+      if (storageConfirmBook) {
+        if (storageConfirmChoice === 1) {
+          handleConfirmDeleteBook();
+        } else {
+          handleCancelDeleteBook();
+        }
+      } else {
+        const chosen = storageSummary.items[modalSelectedIdx];
+        if (chosen) {
+          handleRequestDeleteBook(chosen.book.name, true);
+        }
+      }
+      return;
+    }
     if (activeModal === 'folder-assign' && assignTargetBook) {
-      const toggleBuiltInRowIdx = 2 + 1 + resolvedShelves.folders.length;
+      const afterShelvesIdx = 2 + 1 + resolvedShelves.folders.length;
+      const deleteRowIdx = assignTargetBookCanDelete ? afterShelvesIdx : -1;
+      const storageRowIdx = assignTargetBookCanDelete ? afterShelvesIdx + 1 : afterShelvesIdx;
+      const toggleBuiltInRowIdx = storageRowIdx + 1;
       const storeRowIdx = toggleBuiltInRowIdx + 1;
       const tutorialRowIdx = storeRowIdx + 1;
       if (modalSelectedIdx === 0) {
@@ -1363,6 +1556,10 @@ export function App() {
       } else if (modalSelectedIdx === 1) {
         handleResetBookProgress(assignTargetBook);
         setActiveModal('none');
+      } else if (assignTargetBookCanDelete && modalSelectedIdx === deleteRowIdx) {
+        handleRequestDeleteBook(assignTargetBook, false);
+      } else if (modalSelectedIdx === storageRowIdx) {
+        handleOpenStorage();
       } else if (modalSelectedIdx === toggleBuiltInRowIdx) {
         handleToggleHideBuiltInBooks();
         setActiveModal('none');
@@ -1410,6 +1607,22 @@ export function App() {
     }
     if (activeModal !== 'none') return;
     if (scene === 'LIBRARY') {
+      if (persisted.libViewMode !== 'list' && activeShelfRow?.isStoreHub) {
+        const cards = activeShelfRow.storeCards ?? [];
+        const chosenCard = cards[Math.max(0, Math.min(cards.length - 1, highlightedIdx))];
+        if (chosenCard) {
+          handleActivateStoreCard(chosenCard);
+        }
+        return;
+      }
+      if (
+        persisted.libViewMode !== 'list' &&
+        activeShelfRow?.hasViewAll &&
+        highlightedIdx === activeShelfRow.books.length
+      ) {
+        handleOpenViewAll(activeShelfRow.viewAllTargetTabIdx ?? TAB_ALL_BOOKS);
+        return;
+      }
       const isNewFolderActive =
         persisted.libViewMode !== 'list'
           ? Boolean(activeShelfRow?.isNewFolder)
@@ -1478,6 +1691,16 @@ export function App() {
     goToNextPage,
     handleCompleteTutorial,
     showGutenbergStore,
+    assignTargetBookCanDelete,
+    handleRequestDeleteBook,
+    handleOpenStorage,
+    handleConfirmDeleteBook,
+    handleCancelDeleteBook,
+    storageConfirmBook,
+    storageConfirmChoice,
+    storageSummary.items,
+    handleActivateStoreCard,
+    handleOpenViewAll,
   ]);
 
   const handleAUp = useCallback(() => {
@@ -1509,6 +1732,10 @@ export function App() {
   const handleBDown = useCallback(() => {
     if (showGutenbergStore) {
       storeRef.current?.b();
+      return;
+    }
+    if (activeModal === 'storage' && storageConfirmBook) {
+      handleCancelDeleteBook();
       return;
     }
     if (activeModal === 'tutorial') {
@@ -1547,6 +1774,8 @@ export function App() {
     handleToggleBookmark,
     handleCompleteTutorial,
     showGutenbergStore,
+    storageConfirmBook,
+    handleCancelDeleteBook,
   ]);
 
   const handleBUp = useCallback(() => {
@@ -1656,6 +1885,7 @@ export function App() {
             seriesIndex: metadata?.seriesIndex,
             tags: metadata?.tags,
             cover: parsed.cover,
+            addedAt: Date.now(),
           };
           setPersisted((prev) => ({
             ...prev,
@@ -1672,6 +1902,7 @@ export function App() {
                 seriesIndex: metadata?.seriesIndex,
                 tags: metadata?.tags,
                 cover: parsed.cover,
+                addedAt: entry.addedAt,
               },
             ],
           }));
@@ -1708,12 +1939,21 @@ export function App() {
             isPDB,
             customContent: rawText,
             cover: parsed.cover,
+            addedAt: Date.now(),
           };
           setPersisted((prev) => ({
             ...prev,
             customBooks: [
               ...prev.customBooks.filter((b) => b.name !== baseName),
-              { name: baseName, filename: file.name, ext, isPDB, content: rawText, cover: parsed.cover },
+              {
+                name: baseName,
+                filename: file.name,
+                ext,
+                isPDB,
+                content: rawText,
+                cover: parsed.cover,
+                addedAt: entry.addedAt,
+              },
             ],
           }));
           setActiveBook(entry);
@@ -2124,6 +2364,8 @@ export function App() {
                     selectShelfRow(rowIdx);
                   }}
                   onOpenBook={(book) => launchBookFromShelf(book)}
+                  onOpenViewAll={handleOpenViewAll}
+                  onActivateStoreCard={handleActivateStoreCard}
                   onAssignFolderForBook={(book) => {
                     setAssignTargetBook(book.name);
                     setModalSelectedIdx(0);
@@ -2216,6 +2458,9 @@ export function App() {
                 hideBuiltInBooks={Boolean(persisted.hideBuiltInBooks)}
                 libraryBookCount={masterLibrary.length}
                 assignTargetBook={assignTargetBook}
+                assignTargetBookSizeBytes={assignTargetBookSizeBytes}
+                assignTargetBookCanDelete={assignTargetBookCanDelete}
+                assignTargetBookIsBuiltIn={Boolean(assignTargetEntry?.isBuiltIn)}
                 assignedFolderName={
                   assignTargetBook ? resolvedShelves.effectiveFolderMap[assignTargetBook] ?? null : null
                 }
@@ -2223,7 +2468,10 @@ export function App() {
                 assignTargetBookIsEpub={assignTargetBookIsEpub}
                 selectedIndex={modalSelectedIdx}
                 onSelectIndex={setModalSelectedIdx}
-                onClose={() => setActiveModal('none')}
+                onClose={() => {
+                  setStorageConfirmBook(null);
+                  setActiveModal('none');
+                }}
                 onReturnToLibrary={() => {
                   setScene('LIBRARY');
                   setActiveModal('none');
@@ -2240,6 +2488,18 @@ export function App() {
                   setActiveModal('none');
                   setShowGutenbergStore(true);
                 }}
+                onOpenStorage={handleOpenStorage}
+                onRequestDeleteBook={handleRequestDeleteBook}
+                storageSummary={storageSummary}
+                storageStatusMsg={storageStatusMsg}
+                storageConfirmBook={storageConfirmBook}
+                storageConfirmSizeBytes={
+                  storageConfirmBook ? estimateBookStorageBytes(storageConfirmBook) : 0
+                }
+                storageConfirmChoice={storageConfirmChoice}
+                onSelectStorageConfirmChoice={setStorageConfirmChoice}
+                onConfirmDeleteBook={handleConfirmDeleteBook}
+                onCancelDeleteBook={handleCancelDeleteBook}
                 onOpenTutorial={handleOpenTutorial}
                 onCompleteTutorial={handleCompleteTutorial}
                 onToggleLibSort={handleToggleLibSort}
@@ -2258,6 +2518,8 @@ export function App() {
                 onFootnoteMaxScrollChange={handleFootnoteMaxScrollChange}
                 onStepFootnote={handleStepFootnote}
                 activeFont={activeFont}
+                noticeTitle={noticeModal.title}
+                noticeMessage={noticeModal.message}
               />
             </PlaydateConsole>
 
@@ -2314,7 +2576,7 @@ export function App() {
                       data-testid="quick-view-toggle-btn"
                       className="px-3 py-1.5 rounded-md border border-[#D9D3C7] bg-white text-[#1C1917] font-medium hover:bg-[#F2EEE6] cursor-pointer whitespace-nowrap"
                     >
-                      {persisted.libViewMode === 'list' ? 'Cover Shelf' : 'Compact List'}
+                      {persisted.libViewMode === 'list' ? 'Hybrid Home' : 'Full List'}
                     </button>
                     <button
                       type="button"
@@ -2341,6 +2603,14 @@ export function App() {
                       className="px-3 py-1.5 rounded-md border border-[#D9D3C7] bg-white text-[#1C1917] font-medium hover:bg-[#F2EEE6] cursor-pointer whitespace-nowrap"
                     >
                       {showGutenbergStore ? 'Back to Library' : 'Gutenberg Store'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleOpenStorage}
+                      data-testid="quick-storage-btn"
+                      className="px-3 py-1.5 rounded-md border border-[#D9D3C7] bg-white text-[#1C1917] font-medium hover:bg-[#F2EEE6] cursor-pointer whitespace-nowrap"
+                    >
+                      Storage ({formatStorageBytes(storageSummary.totalBytes)})
                     </button>
                     <button
                       type="button"

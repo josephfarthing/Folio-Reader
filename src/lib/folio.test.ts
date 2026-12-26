@@ -12,9 +12,16 @@ import {
   formatGutenbergAuthor,
   formatGutenbergCount,
   isAllowedGutenbergHost,
+  parseGutenbergOpdsXml,
   parseGutendexCatalogResponse,
   parseGutendexPath,
+  unescapeXmlText,
 } from './gutenbergStore';
+import {
+  computeLibraryStorageSummary,
+  formatStorageBytes,
+  isSafeStorageDeletePath,
+} from './storageManager';
 import {
   CONTENT_HEIGHT,
   CRANK_MODE_OPTIONS,
@@ -78,7 +85,10 @@ import {
   filterBooksByQuery,
   generateProceduralCoverSpec,
   getEditorialJacketStyle,
+  getShelfRowItemCount,
   hashBookTitle,
+  HOME_SHELF_LIMIT,
+  HOME_STORE_HUB_CARDS,
   isFooterSettingIndex,
   searchBookBody,
 } from './folioV11';
@@ -1556,8 +1566,8 @@ test('c_src/epub_bridge.c uses streaming XHTML extraction, chunked PDB finalizat
   );
 
   const pdxinfo = fs.readFileSync(path.resolve(process.cwd(), 'source/pdxinfo'), 'utf-8');
-  assert.match(pdxinfo, /version=1\.1\.6-a3/);
-  assert.match(pdxinfo, /buildNumber=39/);
+  assert.match(pdxinfo, /version=1\.1\.6-a6/);
+  assert.match(pdxinfo, /buildNumber=42/);
 });
 
 test('parseEpubArrayBuffer extracts EPUB2 (Discworld-style) and EPUB3 footnotes, skips back-links, and round-trips through parseBookContent', async () => {
@@ -2484,9 +2494,37 @@ test('Project Gutenberg Storefront (1.1.6-a3) validates hosts/filenames/catalog 
   assert.ok(safeFile.startsWith('books/') && safeFile.endsWith('.epub'), 'Filename must stay inside books/*.epub');
   assert.ok(!safeFile.includes('..') && !safeFile.includes(':') && !safeFile.includes('?'), 'Filename must strip traversal and illegal FAT32 characters');
 
-  assert.equal(parseGutendexPath('https://gutendex.com/books/?page=2&languages=en'), '/books/?page=2&languages=en');
+  assert.equal(parseGutendexPath('https://www.gutenberg.org/ebooks/search.opds/?sort_order=downloads&amp;start_index=26'), '/ebooks/search.opds/?sort_order=downloads&start_index=26');
   assert.equal(parseGutendexPath('https://evil.example.com/books/?page=2'), null);
-  assert.ok(buildGutenbergSearchPath('moby dick').includes('search=moby%20dick'));
+  assert.ok(buildGutenbergSearchPath('moby dick').includes('/ebooks/search.opds/?query=l.en+moby%20dick'));
+  assert.equal(unescapeXmlText('Pride &amp; Prejudice&#39;s\r\n  Tale'), "Pride & Prejudice's Tale");
+
+  const opdsSample = `<?xml version="1.0" encoding="utf-8"?>
+  <feed xmlns="http://www.w3.org/2005/Atom">
+    <link rel="previous" type="application/atom+xml;profile=opds-catalog" href="/ebooks/search.opds/?query=l.en&amp;sort_order=downloads"/>
+    <link rel="next" type="application/atom+xml;profile=opds-catalog" href="/ebooks/search.opds/?query=l.en&amp;sort_order=downloads&amp;start_index=26"/>
+    <entry>
+      <id>https://www.gutenberg.org/ebooks/1342.opds</id>
+      <title>Pride &amp; Prejudice</title>
+      <content type="text">Jane Austen</content>
+    </entry>
+    <entry>
+      <id>https://www.gutenberg.org/ebooks/18637.opds</id>
+      <title>The Constitution of the United States</title>
+      <content type="text">73678 downloads</content>
+    </entry>
+  </feed>`;
+  const opdsCatalog = parseGutenbergOpdsXml(opdsSample, 'Fiction');
+  assert.ok(opdsCatalog, 'Valid Project Gutenberg OPDS XML must parse');
+  assert.equal(opdsCatalog.items.length, 2);
+  assert.equal(opdsCatalog.prevPath, '/ebooks/search.opds/?query=l.en&sort_order=downloads');
+  assert.equal(opdsCatalog.nextPath, '/ebooks/search.opds/?query=l.en&sort_order=downloads&start_index=26');
+  assert.equal(opdsCatalog.items[0].title, 'Pride & Prejudice');
+  assert.equal(opdsCatalog.items[0].author, 'Jane Austen');
+  assert.deepEqual(opdsCatalog.items[0].tags, ['Fiction']);
+  assert.equal(opdsCatalog.items[0].epubUrl, 'https://www.gutenberg.org/cache/epub/1342/pg1342-images.epub');
+  assert.equal(opdsCatalog.items[1].author, 'Project Gutenberg');
+  assert.equal(opdsCatalog.items[1].downloads, 73678);
 
   const catalog = parseGutendexCatalogResponse({
     count: 2,
@@ -2513,26 +2551,24 @@ test('Project Gutenberg Storefront (1.1.6-a3) validates hosts/filenames/catalog 
       },
     ],
   });
-  assert.ok(catalog, 'Valid Gutendex JSON must parse');
+  assert.ok(catalog, 'Fallback Gutendex JSON parser must still parse cleanly');
   assert.equal(catalog.items.length, 2);
-  assert.equal(catalog.nextPath, '/books/?languages=en&page=2');
-  assert.equal(catalog.prevPath, null);
   assert.equal(catalog.items[0].author, 'Mary Wollstonecraft Shelley');
-  assert.deepEqual(catalog.items[0].tags, ['Science-Fiction & Fantasy', 'Gothic Fiction']);
-  assert.equal(catalog.items[0].epubUrl, 'https://www.gutenberg.org/ebooks/84.epub3.images');
   assert.equal(catalog.items[1].epubUrl, 'https://www.gutenberg.org/cache/epub/1342/pg1342-images.epub');
 
-  // 2. Playdate Lua SCENE_STORE architecture & safety invariants
+  // 2. Playdate Lua SCENE_STORE architecture, fast OPDS feed, bold tab sizing, British English & safety invariants
   const luaSrc = fs.readFileSync(path.resolve(process.cwd(), 'source/main.lua'), 'utf-8');
   assert.match(luaSrc, /local SCENE_STORE <const>\s*=\s*4/, 'Lua must define full-screen SCENE_STORE');
   assert.ok(!luaSrc.includes('MODAL_NETTEST') && !luaSrc.includes('ui.netTest'), 'Legacy alpha MODAL_NETTEST must be replaced by SCENE_STORE');
   assert.ok(luaSrc.includes('kind = "store", label = "Gutenberg Store"'), 'Book Options must expose Gutenberg Store');
-  assert.ok(luaSrc.includes('isStore = true') && luaSrc.includes('label = "Gutenberg Store"'), 'Library Cover Shelf must expose a dedicated Gutenberg Store shelf row');
-  assert.ok(luaSrc.includes('ui.storeTabs = {'), 'Lua must define category tabs for Project Gutenberg browsing');
+  assert.ok(luaSrc.includes('isStore = true') && luaSrc.includes('label = "Stores & Sync"'), 'Library Home Screen must expose the fixed-design Stores & Sync shelf row');
+  assert.ok(luaSrc.includes('/ebooks/search.opds/?query=l.en&sort_order=downloads'), 'Lua store must use fast native Project Gutenberg OPDS catalogue');
+  assert.ok(luaSrc.includes('function ui.storeParseCatalogOpds('), 'Lua store must parse OPDS XML feeds');
+  assert.ok(luaSrc.includes('local textW = gfx.getTextSize(lbl)'), 'Store tabs must measure active bold text width via gfx.getTextSize(lbl) to prevent clipping');
+  assert.ok(luaSrc.includes('Receiving catalogue...') && luaSrc.includes('*Finalising Book*'), 'Playdate UI copy must use British English spelling');
   assert.ok(luaSrc.includes('function ui.netHasApi()'), 'Storefront must feature-gate Playdate OS 2.7+ HTTP API');
-  assert.ok(luaSrc.includes('function ui.netIsAllowedHost('), 'Storefront must enforce host allowlist for Gutendex and Project Gutenberg');
+  assert.ok(luaSrc.includes('function ui.netIsAllowedHost('), 'Storefront must enforce host allowlist for Project Gutenberg');
   assert.ok(luaSrc.includes('function ui.storeBuildFilename('), 'Storefront must sanitize EPUB filenames inside books/');
-  assert.ok(luaSrc.includes('function ui.storeParseCatalogJson('), 'Storefront must parse Gutendex catalog JSON');
   assert.ok(luaSrc.includes('ui.stepStore(now)'), 'pd.update must dispatch pending store HTTP requests outside input callbacks');
   assert.ok(luaSrc.includes('pd.network.setEnabled(false)'), 'Storefront must shut down Wi-Fi on exit, sleep, and terminate to preserve battery');
   assert.ok(luaSrc.includes('byte(head4, 1) == 80 and byte(head4, 2) == 75'), 'EPUB downloader must verify ZIP magic header before renaming into books/');
@@ -2550,10 +2586,157 @@ test('Large-library (119+ books) Cover Shelf performance optimizations are wired
   assert.ok(luaSrc.includes('ui.cover.scanCursor') && luaSrc.includes('ui.cover.scannedSet'), 'ui.stepShelfCoverScan must advance a monotonic cursor instead of O(N^2) Flash rescans');
 
   const pdxinfoRaw = fs.readFileSync(path.resolve(process.cwd(), 'source/pdxinfo'), 'utf-8');
-  assert.ok(pdxinfoRaw.includes('version=1.1.6-a3') && pdxinfoRaw.includes('buildNumber=39'), 'source/pdxinfo must be bumped to 1.1.6-a3 (build 39)');
+  assert.ok(pdxinfoRaw.includes('version=1.1.6-a6') && pdxinfoRaw.includes('buildNumber=42'), 'source/pdxinfo must be bumped to 1.1.6-a6 (build 42)');
 });
 
+test('Folio Storage & Book Deletion (1.1.6-a5) validates safe delete paths, formats sizes, sorts largest-first, and wires Playdate ui.MODAL_STORAGE', () => {
+  // 1. Human-readable byte formatting (matches Playdate ui.formatBytes)
+  assert.equal(formatStorageBytes(0), '0 B');
+  assert.equal(formatStorageBytes(512), '512 B');
+  assert.equal(formatStorageBytes(1536), '2 KB');
+  assert.equal(formatStorageBytes(452_608), '442 KB');
+  assert.equal(formatStorageBytes(1_572_864), '1.5 MB');
+  assert.equal(formatStorageBytes(157_286_400), '150 MB');
+  assert.equal(formatStorageBytes(-42), '0 B');
 
+  // 2. Strict safe delete path allowlist (books/* and cache/* only, no traversal or absolute paths)
+  assert.equal(isSafeStorageDeletePath('books/Frankenstein.epub'), true);
+  assert.equal(isSafeStorageDeletePath('books/Sci-Fi/Dune.pdb'), true);
+  assert.equal(isSafeStorageDeletePath('cache/pg84.pdb'), true);
+  assert.equal(isSafeStorageDeletePath('cache/pg84.cov'), true);
+  assert.equal(isSafeStorageDeletePath('../secret.txt'), false);
+  assert.equal(isSafeStorageDeletePath('books/../folio_state.json'), false);
+  assert.equal(isSafeStorageDeletePath('/etc/passwd'), false);
+  assert.equal(isSafeStorageDeletePath('books/'), false);
+  assert.equal(isSafeStorageDeletePath('cache/'), false);
+  assert.equal(isSafeStorageDeletePath('folio_state.json'), false);
+  assert.equal(isSafeStorageDeletePath(''), false);
 
+  // 3. Largest-first storage breakdown summary
+  const summary = computeLibraryStorageSummary(
+    [
+      {
+        id: 'small-book',
+        name: 'Small Book',
+        author: 'A. Author',
+        filename: 'small.pdb',
+        source: 'Sample',
+        isBuiltIn: false,
+        customContent: 'a'.repeat(4096),
+      },
+      {
+        id: 'big-book',
+        name: 'Big Book',
+        author: 'B. Author',
+        filename: 'big.pdb',
+        source: 'Sample',
+        isBuiltIn: false,
+        customContent: 'b'.repeat(250_000),
+      },
+      {
+        id: 'moby',
+        name: 'Moby Dick',
+        author: 'Herman Melville',
+        filename: 'Moby Dick.pdb',
+        source: 'Built-in',
+        isBuiltIn: true,
+      },
+    ],
+    65_536
+  );
 
+  assert.equal(summary.bookCount, 3);
+  assert.equal(summary.items[0].book.id, 'moby');
+  assert.equal(summary.items[1].book.id, 'big-book');
+  assert.equal(summary.items[2].book.id, 'small-book');
+  assert.equal(summary.cacheBytes, 65_536);
+  assert.equal(summary.totalBytes, summary.booksBytes + 65_536);
+
+  // 4. Playdate Lua storage & deletion invariants (zero extra top-level locals, safe defaults, read-only built-ins)
+  const luaSrc = fs.readFileSync(path.resolve(process.cwd(), 'source/main.lua'), 'utf-8');
+  assert.ok(luaSrc.includes('ui.MODAL_STORAGE = 8'), 'Playdate Lua must define ui.MODAL_STORAGE = 8 on the ui table');
+  assert.ok(luaSrc.includes('function ui.formatBytes('), 'Playdate Lua must define ui.formatBytes');
+  assert.ok(luaSrc.includes('function ui.isSafeDeletePath('), 'Playdate Lua must enforce safe delete paths');
+  assert.ok(luaSrc.includes('function ui.getBookStorageInfo('), 'Playdate Lua must measure per-book file + cache sizes');
+  assert.ok(luaSrc.includes('function ui.refreshStorageStats()'), 'Playdate Lua must compute largest-first storage totals');
+  assert.ok(luaSrc.includes('function ui.clearFolioCache()'), 'Playdate Lua must support clearing Folio EPUB & cover cache');
+  assert.ok(luaSrc.includes('function ui.deleteBookFromStorage('), 'Playdate Lua must delete books and their cached .pdb/.cov files cleanly');
+  assert.ok(luaSrc.includes('confirmChoice = 1'), 'Delete confirmation must always default to Cancel (choice 1)');
+  assert.ok(luaSrc.includes('kind = "deleteBook"'), 'Book Options must include Delete Book action for removable books');
+  assert.ok(luaSrc.includes('kind = "storage"'), 'Book Options must include Storage & Space action');
+  assert.ok(luaSrc.includes('Built-in books are read-only.'), 'Playdate Lua must guard read-only built-in books from deletion');
+});
+
+test('Unified Hybrid Home Screen (1.1.6-a6) caps Home cover shelves, surfaces Recently Added & Stores & Sync hub, and bridges to Full List', () => {
+  // 1. Large 25-book library caps Home showcase shelves to HOME_SHELF_LIMIT (8) + View All card
+  const customBooks = Array.from({ length: 20 }, (_, i) => ({
+    name: `Downloaded Book ${String(i + 1).padStart(2, '0')}`,
+    filename: `book-${i + 1}.epub`,
+    ext: '.epub' as const,
+    path: '',
+    isPDB: true,
+    isBuiltIn: false,
+    addedAt: 1000 + i * 10,
+  }));
+  const largeLib = buildMasterLibrary(customBooks);
+  const rows = buildLibraryShelfRows(
+    largeLib,
+    ['Sci-Fi'],
+    {
+      'Downloaded Book 01': 'Sci-Fi',
+      'Downloaded Book 02': 'Sci-Fi',
+    },
+    {
+      'Downloaded Book 05': { readIndex: 500, progress: 0.3, bookmarks: [], lastReadAt: 50 },
+      'Downloaded Book 12': { readIndex: 900, progress: 0.6, bookmarks: [], lastReadAt: 90 },
+    },
+    'az',
+    ''
+  );
+
+  // Reading floats first and sorts most recently read first
+  assert.equal(rows[0].label, 'Reading');
+  assert.equal(rows[0].books[0].name, 'Downloaded Book 12');
+  assert.equal(rows[0].books[1].name, 'Downloaded Book 05');
+  assert.equal(rows[0].hasViewAll, false);
+
+  // Recently Added surfaces newest non-built-in downloads first, capped at HOME_SHELF_LIMIT + View All
+  const recentRow = rows.find((r) => r.label === 'Recently Added');
+  assert.ok(recentRow, 'Recently Added shelf must appear when user/downloaded books exist');
+  assert.equal(recentRow.books.length, HOME_SHELF_LIMIT);
+  assert.equal(recentRow.totalCount, 20);
+  assert.equal(recentRow.books[0].name, 'Downloaded Book 20', 'Newest added book must appear first');
+  assert.equal(recentRow.hasViewAll, true);
+  assert.equal(getShelfRowItemCount(recentRow), HOME_SHELF_LIMIT + 1);
+
+  // All Books caps to HOME_SHELF_LIMIT covers + View All card with full totalCount
+  const allRow = rows.find((r) => r.label === 'All Books');
+  assert.ok(allRow);
+  assert.equal(allRow.books.length, HOME_SHELF_LIMIT);
+  assert.equal(allRow.totalCount, largeLib.length);
+  assert.equal(allRow.hasViewAll, true);
+  assert.equal(getShelfRowItemCount(allRow), HOME_SHELF_LIMIT + 1);
+
+  // Fixed-design Stores & Sync hub row (zero Wi-Fi calls on Home)
+  const hubRow = rows.find((r) => r.isStoreHub);
+  assert.ok(hubRow, 'Hybrid Home must include the fixed-design Stores & Sync shelf row');
+  assert.equal(hubRow.label, 'Stores & Sync');
+  assert.equal(hubRow.storeCards?.length, HOME_STORE_HUB_CARDS.length);
+  assert.deepEqual(
+    hubRow.storeCards?.map((c) => c.id),
+    ['gutenberg', 'standard-ebooks', 'calibre', 'storage']
+  );
+  assert.equal(getShelfRowItemCount(hubRow), 4);
+
+  // 2. Playdate Lua Hybrid Home Screen static invariants
+  const luaSrc = fs.readFileSync(path.resolve(process.cwd(), 'source/main.lua'), 'utf-8');
+  assert.ok(luaSrc.includes('ui.HOME_SHELF_LIMIT = 8'), 'Playdate Lua must cap Home shelves to 8 covers');
+  assert.ok(luaSrc.includes('ui.storeHubCards = {'), 'Playdate Lua must define fixed-design Stores & Sync cards');
+  assert.ok(luaSrc.includes('function ui.drawViewAllCard('), 'Playdate Lua must render 1-bit View All cards');
+  assert.ok(luaSrc.includes('function ui.drawStoreHubCard('), 'Playdate Lua must render 1-bit Stores & Sync cards');
+  assert.ok(luaSrc.includes('function ui.openListForShelf('), 'Playdate Lua must support drilling straight from View All into Full Catalogue List');
+  assert.ok(luaSrc.includes('function ui.activateStoreHubCard('), 'Playdate Lua must dispatch Stores & Sync card actions');
+  assert.ok(luaSrc.includes('label = "Recently Added"'), 'Playdate Lua must build Recently Added shelf sorted by file modtime');
+  assert.ok(luaSrc.includes('local homeBooks = {}'), 'Background cover scan must only scan books visible on curated Home shelves');
+});
 

@@ -40,12 +40,74 @@ export interface ProceduralCoverSpec {
   spineWidth: number;
 }
 
+export const HOME_SHELF_LIMIT = 8;
+export const TAB_RECENTLY_ADDED = -3;
+export const TAB_STORES_HUB = -2;
+
+export type StoreHubCardId = 'gutenberg' | 'standard-ebooks' | 'calibre' | 'storage';
+
+export interface StoreHubCard {
+  id: StoreHubCardId;
+  title: string;
+  shortCode: string;
+  badge: string;
+  subtitle: string;
+  available: boolean;
+}
+
+export const HOME_STORE_HUB_CARDS: StoreHubCard[] = [
+  {
+    id: 'gutenberg',
+    title: 'Project Gutenberg',
+    shortCode: 'PG',
+    badge: '70k+ Free',
+    subtitle: 'Browse & download free public-domain EPUBs over Wi-Fi.',
+    available: true,
+  },
+  {
+    id: 'standard-ebooks',
+    title: 'Standard Ebooks',
+    shortCode: 'SE',
+    badge: 'Coming Soon',
+    subtitle: 'Curated classic editions — OPDS catalogue integration planned.',
+    available: false,
+  },
+  {
+    id: 'calibre',
+    title: 'Calibre Sync',
+    shortCode: 'CAL',
+    badge: 'Coming Soon',
+    subtitle: 'Wireless Calibre Content Server sync — USB auto-shelves already active.',
+    available: false,
+  },
+  {
+    id: 'storage',
+    title: 'Folio Storage',
+    shortCode: 'MEM',
+    badge: 'Manage',
+    subtitle: 'Inspect book sizes, delete books & clear EPUB cache.',
+    available: true,
+  },
+];
+
 export interface LibraryShelfRow {
   tabIdx: number;
   label: string;
   books: BookEntry[];
+  totalCount: number;
+  hasViewAll?: boolean;
+  viewAllTargetTabIdx?: number;
+  isStoreHub?: boolean;
+  storeCards?: StoreHubCard[];
   isNewFolder?: boolean;
   isSearchRow?: boolean;
+}
+
+export function getShelfRowItemCount(row: LibraryShelfRow | null | undefined): number {
+  if (!row) return 0;
+  if (row.isStoreHub) return row.storeCards?.length ?? 0;
+  if (row.isNewFolder) return 1;
+  return row.books.length + (row.hasViewAll ? 1 : 0);
 }
 
 export interface BookSearchMatch {
@@ -313,60 +375,111 @@ export function buildLibraryShelfRows(
       folderMap,
       sortMode
     );
+    const matched = filterBooksByQuery(allSorted, trimmed);
     return [
       {
         tabIdx: TAB_ALL_BOOKS,
         label: `Search: "${trimmed}"`,
-        books: filterBooksByQuery(allSorted, trimmed),
+        books: matched.slice(0, HOME_SHELF_LIMIT),
+        totalCount: matched.length,
+        hasViewAll: matched.length > HOME_SHELF_LIMIT,
+        viewAllTargetTabIdx: TAB_ALL_BOOKS,
         isSearchRow: true,
       },
     ];
   }
 
   const rows: LibraryShelfRow[] = [];
+
+  // 1. Continue Reading (most recently read first, capped to HOME_SHELF_LIMIT covers)
   const readingBooks = getBooksForTab(
     TAB_READING,
     allBooks,
     booksState,
     folders,
     folderMap,
-    sortMode
+    'recent'
   );
   if (readingBooks.length > 0) {
     rows.push({
       tabIdx: TAB_READING,
       label: 'Reading',
-      books: readingBooks,
+      books: readingBooks.slice(0, HOME_SHELF_LIMIT),
+      totalCount: readingBooks.length,
+      hasViewAll: readingBooks.length > HOME_SHELF_LIMIT,
+      viewAllTargetTabIdx: TAB_READING,
     });
   }
 
+  // 2. Recently Added (downloaded / sideloaded non-built-in books, newest first)
+  const addedBooks = allBooks
+    .filter((b) => !b.isBuiltIn)
+    .sort((a, b) => {
+      const aa = a.addedAt ?? 0;
+      const ab = b.addedAt ?? 0;
+      if (aa !== ab) return ab - aa;
+      return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+    });
+  if (addedBooks.length > 0) {
+    rows.push({
+      tabIdx: TAB_RECENTLY_ADDED,
+      label: 'Recently Added',
+      books: addedBooks.slice(0, HOME_SHELF_LIMIT),
+      totalCount: addedBooks.length,
+      hasViewAll: addedBooks.length > HOME_SHELF_LIMIT,
+      viewAllTargetTabIdx: TAB_ALL_BOOKS,
+    });
+  }
+
+  // 3. All Books showcase (capped to HOME_SHELF_LIMIT covers + View All bridge card)
+  const allSorted = getBooksForTab(
+    TAB_ALL_BOOKS,
+    allBooks,
+    booksState,
+    folders,
+    folderMap,
+    sortMode
+  );
   rows.push({
     tabIdx: TAB_ALL_BOOKS,
     label: 'All Books',
-    books: getBooksForTab(
-      TAB_ALL_BOOKS,
-      allBooks,
-      booksState,
-      folders,
-      folderMap,
-      sortMode
-    ),
+    books: allSorted.slice(0, HOME_SHELF_LIMIT),
+    totalCount: allSorted.length,
+    hasViewAll: allSorted.length > 0,
+    viewAllTargetTabIdx: TAB_ALL_BOOKS,
   });
 
+  // 4. Custom Folders (each capped to HOME_SHELF_LIMIT covers + View All when overflowing)
   folders.forEach((folderName, idx) => {
     const tabIdx = idx + 1;
+    const fBooks = getBooksForTab(tabIdx, allBooks, booksState, folders, folderMap, sortMode);
     rows.push({
       tabIdx,
       label: folderName,
-      books: getBooksForTab(tabIdx, allBooks, booksState, folders, folderMap, sortMode),
+      books: fBooks.slice(0, HOME_SHELF_LIMIT),
+      totalCount: fBooks.length,
+      hasViewAll: fBooks.length > HOME_SHELF_LIMIT,
+      viewAllTargetTabIdx: tabIdx,
     });
   });
 
+  // 5. Stores & Sync fixed-design editorial card shelf (zero Wi-Fi overhead on Home)
+  rows.push({
+    tabIdx: TAB_STORES_HUB,
+    label: 'Stores & Sync',
+    books: [],
+    totalCount: HOME_STORE_HUB_CARDS.length,
+    isStoreHub: true,
+    storeCards: HOME_STORE_HUB_CARDS,
+  });
+
+  // 6. + New Folder creation row when custom shelf slots remain
   if (folders.length < MAX_CUSTOM_FOLDERS) {
     rows.push({
       tabIdx: folders.length + 1,
       label: '+ New Folder',
       books: [],
+      totalCount: 0,
       isNewFolder: true,
     });
   }

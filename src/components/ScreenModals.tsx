@@ -22,6 +22,11 @@ import { isFooterSettingIndex, type BookSearchMatch } from '../lib/folioV11';
 import { FOLIO_VERSION_LABEL } from '../lib/appVersion';
 import { TUTORIAL_STEPS, stepTutorial, type TutorialStep } from '../lib/tutorialSteps';
 import { ControlPrompt, FolioColophon, PlaydateButtonGlyph } from './PlaydateButtonIcon';
+import {
+  formatStorageBytes,
+  type LibraryStorageSummary,
+} from '../lib/storageManager';
+import type { BookEntry } from '../types';
 
 export type ActiveModal =
   | 'none'
@@ -29,10 +34,12 @@ export type ActiveModal =
   | 'nav'
   | 'settings'
   | 'folder-assign'
+  | 'storage'
   | 'new-folder'
   | 'library-search'
   | 'tutorial'
-  | 'footnote';
+  | 'footnote'
+  | 'notice';
 
 export interface ScreenModalsProps {
   modal: ActiveModal;
@@ -63,6 +70,9 @@ export interface ScreenModalsProps {
   hideBuiltInBooks?: boolean;
   libraryBookCount?: number;
   assignTargetBook: string | null;
+  assignTargetBookSizeBytes?: number;
+  assignTargetBookCanDelete?: boolean;
+  assignTargetBookIsBuiltIn?: boolean;
   assignedFolderName: string | null;
   assignTargetBookFinished: boolean;
   assignTargetBookIsEpub: boolean;
@@ -73,6 +83,16 @@ export interface ScreenModalsProps {
   onOpenNav: (tab?: NavTab) => void;
   onOpenSettings: () => void;
   onOpenStore?: () => void;
+  onOpenStorage?: () => void;
+  onRequestDeleteBook?: (bookName: string, returnToStorageList?: boolean) => void;
+  storageSummary?: LibraryStorageSummary;
+  storageStatusMsg?: string | null;
+  storageConfirmBook?: BookEntry | null;
+  storageConfirmSizeBytes?: number;
+  storageConfirmChoice?: 0 | 1;
+  onSelectStorageConfirmChoice?: (choice: 0 | 1) => void;
+  onConfirmDeleteBook?: () => void;
+  onCancelDeleteBook?: () => void;
   onOpenTutorial: () => void;
   onCompleteTutorial: () => void;
   onToggleLibSort: () => void;
@@ -92,6 +112,8 @@ export interface ScreenModalsProps {
   onFootnoteMaxScrollChange?: (maxScrollPx: number) => void;
   onStepFootnote?: (delta: number) => void;
   activeFont?: FontOption;
+  noticeTitle?: string;
+  noticeMessage?: string;
 }
 
 const MARGIN_KEYS: MarginPreset[] = ['compact', 'normal', 'wide'];
@@ -237,6 +259,9 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
   hideBuiltInBooks = false,
   libraryBookCount,
   assignTargetBook,
+  assignTargetBookSizeBytes = 0,
+  assignTargetBookCanDelete = false,
+  assignTargetBookIsBuiltIn = false,
   assignedFolderName,
   assignTargetBookFinished,
   assignTargetBookIsEpub,
@@ -247,6 +272,16 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
   onOpenNav,
   onOpenSettings,
   onOpenStore,
+  onOpenStorage,
+  onRequestDeleteBook,
+  storageSummary,
+  storageStatusMsg,
+  storageConfirmBook,
+  storageConfirmSizeBytes = 0,
+  storageConfirmChoice = 0,
+  onSelectStorageConfirmChoice,
+  onConfirmDeleteBook,
+  onCancelDeleteBook,
   onOpenTutorial,
   onCompleteTutorial,
   onToggleLibSort,
@@ -266,6 +301,8 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
   onFootnoteMaxScrollChange,
   onStepFootnote,
   activeFont,
+  noticeTitle = 'Notice',
+  noticeMessage = '',
 }) => {
   const [folderNameInput, setFolderNameInput] = useState('');
   const [folderError, setFolderError] = useState<string | null>(null);
@@ -1095,6 +1132,8 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
       | { kind: 'reset'; label: string; testId: string }
       | { kind: 'reindex'; label: string; testId: string }
       | { kind: 'shelf'; label: string; value: string | null; active: boolean; testId: string }
+      | { kind: 'delete'; label: string; testId: string }
+      | { kind: 'storage'; label: string; testId: string }
       | { kind: 'toggle-builtin'; label: string; testId: string }
       | { kind: 'store'; label: string; testId: string }
       | { kind: 'tutorial'; label: string; testId: string };
@@ -1127,6 +1166,20 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
         active: assignedFolderName === folder,
         testId: `book-opt-shelf-${folder}`,
       })),
+      ...(assignTargetBookCanDelete
+        ? [
+            {
+              kind: 'delete' as const,
+              label: `Delete Book (${formatStorageBytes(assignTargetBookSizeBytes)})`,
+              testId: 'book-opt-delete',
+            },
+          ]
+        : []),
+      {
+        kind: 'storage',
+        label: 'Storage & Space',
+        testId: 'book-opt-storage',
+      },
       {
         kind: 'toggle-builtin',
         label: hideBuiltInBooks ? 'Show Built-in Books' : 'Hide Built-in Books',
@@ -1170,6 +1223,10 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
       } else if (opt.kind === 'reindex') {
         onReindexEpub?.(assignTargetBook);
         onClose();
+      } else if (opt.kind === 'delete') {
+        onRequestDeleteBook?.(assignTargetBook, false);
+      } else if (opt.kind === 'storage') {
+        onOpenStorage?.();
       } else if (opt.kind === 'toggle-builtin') {
         onToggleHideBuiltInBooks?.();
         onClose();
@@ -1184,6 +1241,12 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
       }
     };
 
+    const sizeBadge = assignTargetBookSizeBytes > 0
+      ? assignTargetBookIsBuiltIn
+        ? `Built-in · ${formatStorageBytes(assignTargetBookSizeBytes)}`
+        : formatStorageBytes(assignTargetBookSizeBytes)
+      : '';
+
     return (
       <div
         className="absolute inset-0 z-20 flex items-center justify-center p-2 bg-[#B7B5AD]/88 [.playdate-lcd-inverted_&]:bg-[#1A1918]/88"
@@ -1193,16 +1256,21 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
         data-testid="folder-assign-modal"
       >
         <div className={`w-[336px] h-[214px] px-2.5 py-2 flex flex-col justify-between ${modalShellClass}`}>
-          <div className="flex items-center justify-between pb-1 border-b border-current">
-            <span className="text-[13.5px] font-bold truncate pr-2">Book Options</span>
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Close Book Options"
-              className="p-0.5 rounded-[3px] inline-flex items-center justify-center cursor-pointer shrink-0 hover:opacity-75"
-            >
-              <PlaydateButtonGlyph glyph="B" size={11} />
-            </button>
+          <div className="flex items-center justify-between pb-1 border-b border-current gap-2">
+            <span className="text-[13.5px] font-bold truncate">Book Options</span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {sizeBadge && (
+                <span className="text-[10.5px] font-mono-tabular opacity-85">{sizeBadge}</span>
+              )}
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Close Book Options"
+                className="p-0.5 rounded-[3px] inline-flex items-center justify-center cursor-pointer shrink-0 hover:opacity-75"
+              >
+                <PlaydateButtonGlyph glyph="B" size={11} />
+              </button>
+            </div>
           </div>
           <div className={`relative flex-1 mt-1.5 ${showScroll ? 'pr-[8px]' : ''}`}>
             <div
@@ -1253,6 +1321,146 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
           </div>
           <div className="pt-1 border-t border-current text-center text-[11px] font-semibold opacity-85">
             <ControlPrompt text="[A] Select · [B] Close" glyphSize={11} />
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // 4B. Folio Storage & Book Deletion Modal
+  if (modal === 'storage') {
+    if (storageConfirmBook) {
+      return (
+        <div
+          className="absolute inset-0 z-20 flex items-center justify-center p-2 bg-[#B7B5AD]/88 [.playdate-lcd-inverted_&]:bg-[#1A1918]/88"
+          style={{ fontFamily: "'PT Sans', system-ui, sans-serif" }}
+          role="dialog"
+          aria-label="Delete Book Confirmation"
+          data-testid="delete-book-confirm-modal"
+        >
+          <div className={`w-[348px] h-[198px] px-3 py-2.5 flex flex-col justify-between ${modalShellClass}`}>
+            <div className="text-center pb-1 border-b border-current">
+              <span className="text-[13.5px] font-bold">Delete Book?</span>
+            </div>
+            <div className="text-center px-1">
+              <div className="text-[13px] font-bold truncate">{storageConfirmBook.name}</div>
+              <div className="text-[10.5px] font-mono-tabular opacity-85 mt-0.5">
+                Size: {formatStorageBytes(storageConfirmSizeBytes)}
+              </div>
+              <div className="text-[10.5px] opacity-85">
+                Removes the file, cached index &amp; bookmarks.
+              </div>
+            </div>
+            <div className="flex flex-col gap-1.5 px-4">
+              <button
+                type="button"
+                data-testid="confirm-delete-cancel"
+                onClick={() => {
+                  onSelectStorageConfirmChoice?.(0);
+                  onCancelDeleteBook?.();
+                }}
+                className={`w-full h-[25px] rounded-[4px] border border-current text-[12.5px] cursor-pointer ${
+                  storageConfirmChoice === 0 ? `${solidBtnClass} font-bold` : 'font-medium'
+                }`}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                data-testid="confirm-delete-ok"
+                onClick={() => {
+                  onSelectStorageConfirmChoice?.(1);
+                  onConfirmDeleteBook?.();
+                }}
+                className={`w-full h-[25px] rounded-[4px] border border-current text-[12.5px] cursor-pointer ${
+                  storageConfirmChoice === 1 ? `${solidBtnClass} font-bold` : 'font-medium'
+                }`}
+              >
+                Delete Permanently
+              </button>
+            </div>
+            <div className="text-center text-[10.5px] font-semibold opacity-85">
+              <ControlPrompt text="[U/D] Choose · [A] Confirm · [B] Cancel" glyphSize={11} />
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    const items = storageSummary?.items ?? [];
+    const visRows = 4;
+    const clampedSel = Math.max(0, Math.min(Math.max(0, items.length - 1), selectedIndex));
+    const startIdx = Math.max(
+      0,
+      Math.min(Math.max(0, clampedSel - 1), Math.max(0, items.length - visRows))
+    );
+    const visibleItems = items.slice(startIdx, startIdx + visRows);
+
+    return (
+      <div
+        className="absolute inset-0 z-20 flex items-center justify-center p-2 bg-[#B7B5AD]/88 [.playdate-lcd-inverted_&]:bg-[#1A1918]/88"
+        style={{ fontFamily: "'PT Sans', system-ui, sans-serif" }}
+        role="dialog"
+        aria-label="Folio Storage"
+        data-testid="storage-modal"
+      >
+        <div className={`w-[368px] h-[216px] px-3 py-2 flex flex-col justify-between ${modalShellClass}`}>
+          <div>
+            <div className="flex items-center justify-between">
+              <span className="text-[13.5px] font-bold">Folio Storage</span>
+              <span className="text-[13px] font-bold font-mono-tabular">
+                {formatStorageBytes(storageSummary?.totalBytes ?? 0)}
+              </span>
+            </div>
+            <div className="text-[10.5px] opacity-85 truncate pb-1 border-b border-current">
+              {storageStatusMsg ??
+                `${storageSummary?.bookCount ?? 0} books (${formatStorageBytes(storageSummary?.booksBytes ?? 0)}) · Cache: ${formatStorageBytes(storageSummary?.cacheBytes ?? 0)}`}
+            </div>
+          </div>
+
+          <div className="flex-1 py-1 flex flex-col gap-[3px] overflow-hidden">
+            {items.length === 0 ? (
+              <div className="h-full flex items-center justify-center text-[12px] opacity-80">
+                No books stored in Folio.
+              </div>
+            ) : (
+              visibleItems.map((item, visIdx) => {
+                const absIdx = startIdx + visIdx;
+                const isSel = absIdx === clampedSel;
+                const szLabel = item.book.isBuiltIn
+                  ? `Built-in · ${formatStorageBytes(item.totalBytes)}`
+                  : formatStorageBytes(item.totalBytes);
+                return (
+                  <button
+                    key={item.book.name}
+                    type="button"
+                    onClick={() => {
+                      onSelectIndex(absIdx);
+                      onRequestDeleteBook?.(item.book.name, true);
+                    }}
+                    className={`w-full h-[27px] px-2 rounded-[4px] flex items-center justify-between gap-2 text-left cursor-pointer ${
+                      isSel ? `${solidBtnClass} font-bold` : 'font-medium'
+                    }`}
+                  >
+                    <span className="text-[12.5px] truncate">{item.book.name}</span>
+                    <span className="text-[10.5px] font-mono-tabular shrink-0 opacity-85">
+                      {szLabel}
+                    </span>
+                  </button>
+                );
+              })
+            )}
+          </div>
+
+          <div className="pt-1 border-t border-current flex items-center justify-between text-[10.5px] font-semibold opacity-85">
+            <ControlPrompt text="[A] Delete · [U/D] Scroll · [B] Close" glyphSize={11} />
+            <button
+              type="button"
+              onClick={onClose}
+              className="underline font-bold cursor-pointer ml-1 shrink-0"
+            >
+              Close
+            </button>
           </div>
         </div>
       </div>
@@ -1610,6 +1818,36 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
           {/* Footer Hint */}
           <div className="pt-1 border-t border-current text-center text-[11px] font-semibold opacity-85">
             <ControlPrompt text={footerHint} glyphSize={11} />
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (modal === 'notice') {
+    return (
+      <div
+        className="absolute inset-0 z-30 flex items-center justify-center bg-[#B7B5AD]/85 [.playdate-lcd-inverted_&]:bg-[#1A1918]/85 p-5"
+        data-testid="notice-modal"
+      >
+        <div
+          className="w-[348px] min-h-[140px] rounded-[5px] border-2 border-current bg-[#B7B5AD] [.playdate-lcd-inverted_&]:bg-[#1A1918] shadow-[3px_3px_0_currentColor] px-4 py-3 flex flex-col justify-between text-center"
+          style={{ fontFamily: "'PT Sans', system-ui, sans-serif" }}
+        >
+          <div className="pb-1.5 border-b border-current text-[14px] font-bold leading-none">
+            {noticeTitle || 'Notice'}
+          </div>
+          <p className="my-2.5 text-[12px] leading-snug whitespace-pre-line">
+            {noticeMessage}
+          </p>
+          <div className="pt-1.5 border-t border-current/40 flex items-center justify-center">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-3 py-0.5 rounded-[3px] text-[11px] font-bold cursor-pointer bg-[#1A1918] text-[#B7B5AD] [.playdate-lcd-inverted_&]:bg-[#B7B5AD] [.playdate-lcd-inverted_&]:text-[#1A1918]"
+            >
+              <ControlPrompt text="Press [A] or [B] to dismiss" glyphSize={11} />
+            </button>
           </div>
         </div>
       </div>

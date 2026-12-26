@@ -71,6 +71,7 @@ export interface BookEntry {
   tags?: string[];
   cover?: BookImage;
   isBuiltIn?: boolean;
+  addedAt?: number;
 }
 
 export interface Chapter {
@@ -157,6 +158,7 @@ export interface PersistedState extends FolioSettings {
     seriesIndex?: number;
     tags?: string[];
     cover?: BookImage;
+    addedAt?: number;
   }>;
 }
 

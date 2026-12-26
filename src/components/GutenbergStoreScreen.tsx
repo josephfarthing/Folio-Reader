@@ -350,7 +350,7 @@ export const GutenbergStoreScreen = forwardRef<GutenbergStoreHandle, GutenbergSt
                   }}
                   className={`w-full h-[40px] px-2 rounded-[4px] text-left flex flex-col justify-center cursor-pointer ${
                     isSel
-                      ? 'bg-current text-[#B7B5AD] [.playdate-lcd-inverted_&]:text-[#1A1918]'
+                      ? 'bg-[#1A1918] text-[#B7B5AD] [.playdate-lcd-inverted_&]:bg-[#B7B5AD] [.playdate-lcd-inverted_&]:text-[#1A1918]'
                       : ''
                   }`}
                 >

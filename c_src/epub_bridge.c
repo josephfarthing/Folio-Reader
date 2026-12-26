@@ -93,9 +93,13 @@
 #define MAX_IMAGE_ARENA_BYTES    (256 * 1024)
 #define COVER_OUT_W              80
 #define COVER_OUT_H              114
-#define MAX_COVER_SRC_BYTES      (512 * 1024)
-#define MAX_COVER_SRC_PIXELS     1200000
-#define MAX_COVER_SRC_DIM        1800
+#define MAX_COVER_SRC_BYTES      (2 * 1024 * 1024)
+#define MAX_COVER_SRC_DIM        3000
+#define MAX_COVER_SRC_PX_420     3200000
+#define MAX_COVER_SRC_PX_STD     2000000
+#define MAX_COVER_SRC_PX_PROG    1400000
+#define MAX_COVER_SRC_PX_ALPHA   1600000
+#define MAX_COVER_SRC_PIXELS     MAX_COVER_SRC_PX_420
 #define EPUB_PDB_VERSION         5
 
 /*
@@ -1363,6 +1367,223 @@ static bool is_manifest_raster_image(const char* media_val, const char* href_val
            str_iends_with(href_val, ".bmp");
 }
 
+static bool href_matches_cover_meta(const char* href_val, const char* meta_val) {
+    if (!href_val || !meta_val || meta_val[0] == '\0') return false;
+    if (str_iequals(href_val, meta_val)) return true;
+    const char* slash = strrchr(href_val, '/');
+    if (slash && slash[1] != '\0' && str_iequals(slash + 1, meta_val)) return true;
+    return false;
+}
+
+/* Scans a small EPUB cover wrapper XHTML/HTML document (e.g. titlepage.xhtml or
+ * cover.xhtml) for its first raster `<img src="...">` or `<image xlink:href="...">`. */
+static FOLIO_NOINLINE bool extract_cover_img_from_xhtml(
+    mz_zip_archive* zip, const char* xhtml_path, char* out_href, size_t max_len) {
+    if (!zip || !xhtml_path || xhtml_path[0] == '\0' || !out_href || max_len == 0) return false;
+    char* xhtml = extract_zip_file_str(zip, xhtml_path, NULL);
+    if (!xhtml) return false;
+
+    char xhtml_dir[MAX_PATH_LEN] = {0};
+    const char* last_slash = strrchr(xhtml_path, '/');
+    if (last_slash) {
+        size_t dlen = (size_t)(last_slash - xhtml_path + 1);
+        if (dlen < sizeof(xhtml_dir)) {
+            memcpy(xhtml_dir, xhtml_path, dlen);
+            xhtml_dir[dlen] = '\0';
+        }
+    }
+
+    bool found = false;
+    const char* p = xhtml;
+    while (!found && (p = strchr(p, '<')) != NULL) {
+        const char* end = strchr(p, '>');
+        if (!end) break;
+        const char* tag = p + 1;
+        while (tag < end && (*tag == ' ' || *tag == '\t')) tag++;
+        const char* colon = tag;
+        while (colon < end && *colon != ' ' && *colon != '\t' && *colon != '\r' && *colon != '\n' && *colon != '/' && *colon != '>') {
+            if (*colon == ':') { tag = colon + 1; break; }
+            colon++;
+        }
+        bool is_img = ((end - tag) >= 3 &&
+                       (tag[0] == 'i' || tag[0] == 'I') &&
+                       (tag[1] == 'm' || tag[1] == 'M') &&
+                       (tag[2] == 'g' || tag[2] == 'G') &&
+                       (tag[3] == ' ' || tag[3] == '\t' || tag[3] == '\r' || tag[3] == '\n' || tag[3] == '/' || tag[3] == '>'));
+        bool is_svg_image = ((end - tag) >= 5 &&
+                             (tag[0] == 'i' || tag[0] == 'I') &&
+                             (tag[1] == 'm' || tag[1] == 'M') &&
+                             (tag[2] == 'a' || tag[2] == 'A') &&
+                             (tag[3] == 'g' || tag[3] == 'G') &&
+                             (tag[4] == 'e' || tag[4] == 'E') &&
+                             (tag[5] == ' ' || tag[5] == '\t' || tag[5] == '\r' || tag[5] == '\n' || tag[5] == '/' || tag[5] == '>'));
+        if (is_img || is_svg_image) {
+            char src_val[MAX_PATH_LEN] = {0};
+            bool has_src = is_img
+                ? extract_xml_attr(p, end, "src", src_val, sizeof(src_val))
+                : (extract_xml_attr(p, end, "href", src_val, sizeof(src_val)) ||
+                   extract_xml_attr(p, end, "src", src_val, sizeof(src_val)));
+            if (has_src && src_val[0] != '\0') {
+                char* hash = strchr(src_val, '#');
+                if (hash) *hash = '\0';
+                char* qmark = strchr(src_val, '?');
+                if (qmark) *qmark = '\0';
+                if (is_manifest_raster_image("", src_val)) {
+                    build_normalized_zip_path(xhtml_dir, src_val, out_href, max_len);
+                    if (out_href[0] != '\0') found = true;
+                }
+            }
+        }
+        p = end + 1;
+    }
+    pd_free(xhtml);
+    return found;
+}
+
+/* 5-tier EPUB cover discovery shared by full indexing and standalone shelf cover scan:
+ *  1. EPUB3 manifest `properties="... cover-image ..."`
+ *  2. EPUB2 `<meta name="cover" content="id-or-href"/>`
+ *  3. Manifest raster item with "cover" in id/href
+ *  4. `<meta name="cover">` XHTML item, `<guide><reference type="cover">`, or first spine XHTML `<img>`/`<svg><image>`
+ *  5. ZIP central-directory fallback for raster filename containing "cover" */
+static FOLIO_NOINLINE void find_epub_cover_href(
+    mz_zip_archive* zip,
+    const char* opf_dir,
+    const char* opf_xml,
+    const char* first_spine_href,
+    char* out_cover_href,
+    size_t max_len) {
+    if (!zip || !opf_xml || !out_cover_href || max_len == 0) return;
+    out_cover_href[0] = '\0';
+
+    char cover_meta_id[128];
+    extract_opf_cover_meta_id(opf_xml, cover_meta_id, sizeof(cover_meta_id));
+    bool cover_is_canonical = false;
+    char cover_xhtml_href[MAX_PATH_LEN] = {0};
+    char first_spine_id[128] = {0};
+    char resolved_first_spine[MAX_PATH_LEN] = {0};
+
+    if (first_spine_href && first_spine_href[0] != '\0') {
+        buf_append_str(resolved_first_spine, 0, sizeof(resolved_first_spine), first_spine_href);
+    } else {
+        const char* sp = opf_xml;
+        while ((sp = str_ifind(sp, "itemref")) != NULL) {
+            bool is_open = (sp > opf_xml && (sp[-1] == '<' || sp[-1] == ':'));
+            char nc = sp[7];
+            if (is_open && (nc == ' ' || nc == '\t' || nc == '\r' || nc == '\n')) {
+                const char* se = strchr(sp, '>');
+                if (se && extract_xml_attr(sp, se, "idref", first_spine_id, sizeof(first_spine_id))) {
+                    break;
+                }
+            }
+            sp += 7;
+        }
+    }
+
+    const char* p = opf_xml;
+    while ((p = str_ifind(p, "item")) != NULL) {
+        bool is_open_tag = (p > opf_xml && (p[-1] == '<' || p[-1] == ':'));
+        char next_c = p[4];
+        if (is_open_tag && (next_c == ' ' || next_c == '\t' || next_c == '\r' || next_c == '\n')) {
+            const char* end = strchr(p, '>');
+            if (!end) break;
+            char id_val[128] = {0};
+            char href_val[MAX_PATH_LEN] = {0};
+            if (extract_xml_attr(p, end, "id", id_val, sizeof(id_val)) &&
+                extract_xml_attr(p, end, "href", href_val, sizeof(href_val))) {
+                char* hash = strchr(href_val, '#');
+                if (hash) *hash = '\0';
+                char* qmark = strchr(href_val, '?');
+                if (qmark) *qmark = '\0';
+                char props_val[96] = {0};
+                extract_xml_attr(p, end, "properties", props_val, sizeof(props_val));
+                char media_val[64] = {0};
+                extract_xml_attr(p, end, "media-type", media_val, sizeof(media_val));
+
+                if (resolved_first_spine[0] == '\0' && first_spine_id[0] != '\0' && strcmp(id_val, first_spine_id) == 0) {
+                    build_normalized_zip_path(opf_dir ? opf_dir : "", href_val, resolved_first_spine, sizeof(resolved_first_spine));
+                }
+
+                if (is_manifest_raster_image(media_val, href_val)) {
+                    bool is_epub3_cover = (props_val[0] != '\0' && str_has_token(props_val, "cover-image"));
+                    bool is_epub2_cover = (cover_meta_id[0] != '\0' &&
+                                           (strcmp(id_val, cover_meta_id) == 0 ||
+                                            href_matches_cover_meta(href_val, cover_meta_id)));
+                    if (is_epub3_cover || (is_epub2_cover && !cover_is_canonical)) {
+                        build_normalized_zip_path(opf_dir ? opf_dir : "", href_val, out_cover_href, max_len);
+                        if (is_epub3_cover) cover_is_canonical = true;
+                    } else if (out_cover_href[0] == '\0' &&
+                               (str_ifind(id_val, "cover") != NULL || str_ifind(href_val, "cover") != NULL)) {
+                        build_normalized_zip_path(opf_dir ? opf_dir : "", href_val, out_cover_href, max_len);
+                    }
+                } else if (cover_xhtml_href[0] == '\0' && cover_meta_id[0] != '\0' &&
+                           (strcmp(id_val, cover_meta_id) == 0 || href_matches_cover_meta(href_val, cover_meta_id))) {
+                    build_normalized_zip_path(opf_dir ? opf_dir : "", href_val, cover_xhtml_href, sizeof(cover_xhtml_href));
+                }
+            }
+            p = end + 1;
+        } else {
+            p += 4;
+        }
+    }
+
+    if (out_cover_href[0] != '\0') return;
+
+    /* Tier 4a: OPF `<guide><reference type="cover" href="..."/>` */
+    p = opf_xml;
+    while ((p = str_ifind(p, "reference")) != NULL) {
+        bool is_open_tag = (p > opf_xml && (p[-1] == '<' || p[-1] == ':'));
+        char next_c = p[9];
+        if (is_open_tag && (next_c == ' ' || next_c == '\t' || next_c == '\r' || next_c == '\n')) {
+            const char* end = strchr(p, '>');
+            if (!end) break;
+            char type_val[64] = {0};
+            char href_val[MAX_PATH_LEN] = {0};
+            if (extract_xml_attr(p, end, "type", type_val, sizeof(type_val)) &&
+                str_iequals(type_val, "cover") &&
+                extract_xml_attr(p, end, "href", href_val, sizeof(href_val)) &&
+                href_val[0] != '\0') {
+                char* hash = strchr(href_val, '#');
+                if (hash) *hash = '\0';
+                char* qmark = strchr(href_val, '?');
+                if (qmark) *qmark = '\0';
+                if (is_manifest_raster_image("", href_val)) {
+                    build_normalized_zip_path(opf_dir ? opf_dir : "", href_val, out_cover_href, max_len);
+                    return;
+                } else if (cover_xhtml_href[0] == '\0') {
+                    build_normalized_zip_path(opf_dir ? opf_dir : "", href_val, cover_xhtml_href, sizeof(cover_xhtml_href));
+                }
+                break;
+            }
+            p = end + 1;
+        } else {
+            p += 9;
+        }
+    }
+
+    /* Tier 4b: Extract cover image from cover wrapper XHTML or first spine document */
+    if (cover_xhtml_href[0] != '\0' &&
+        extract_cover_img_from_xhtml(zip, cover_xhtml_href, out_cover_href, max_len)) {
+        return;
+    }
+    if (resolved_first_spine[0] != '\0' &&
+        strcmp(resolved_first_spine, cover_xhtml_href) != 0 &&
+        extract_cover_img_from_xhtml(zip, resolved_first_spine, out_cover_href, max_len)) {
+        return;
+    }
+
+    /* Tier 5: ZIP central directory fallback for raster file named *cover* */
+    mz_uint num_files = mz_zip_reader_get_num_files(zip);
+    for (mz_uint i = 0; i < num_files; i++) {
+        char fname[MAX_PATH_LEN] = {0};
+        mz_zip_reader_get_filename(zip, i, fname, sizeof(fname));
+        if (is_manifest_raster_image("", fname) && str_ifind(fname, "cover") != NULL) {
+            buf_append_str(out_cover_href, 0, max_len, fname);
+            return;
+        }
+    }
+}
+
 /* Two-pass OPF parser: builds a filtered temporary heap table of readable/TOC
  * `<manifest><item id href>`, locates EPUB3 `nav` (`properties="...nav..."`),
  * EPUB2 `toc.ncx` (`media-type` or `<spine toc="...">`), and cover artwork
@@ -1496,6 +1717,10 @@ static bool parse_opf_spine(EpubJob* job, const char* opf_xml) {
     }
 
     if (manifest) pd_free(manifest);
+    if (job->cover_href[0] == '\0') {
+        const char* first_spine = (job->spine_count > 0) ? job->spine[0].href : NULL;
+        find_epub_cover_href(&job->zip, job->opf_dir, opf_xml, first_spine, job->cover_href, MAX_PATH_LEN);
+    }
     return (job->spine_count > 0);
 }
 
@@ -3653,10 +3878,11 @@ static FOLIO_NOINLINE void step_encode_book_image(EpubJob* job) {
  * (80x114). Applies 2%-98% histogram contrast normalization so dark, moody
  * book jackets remain legible on Playdate's reflective 1-bit Sharp LCD. */
 static FOLIO_NOINLINE bool encode_gray_alpha_cover_to_1bit_b64(
-    const uint8_t* ga_pixels, int src_w, int src_h,
+    const uint8_t* pixels, int src_w, int src_h, int src_ch,
     uint16_t* out_w, uint16_t* out_h,
     char** out_b64, size_t* out_b64_len) {
-    if (!ga_pixels || src_w <= 0 || src_h <= 0 || !out_w || !out_h || !out_b64 || !out_b64_len) {
+    if (!pixels || src_w <= 0 || src_h <= 0 || (src_ch != 1 && src_ch != 2) ||
+        !out_w || !out_h || !out_b64 || !out_b64_len) {
         return false;
     }
 
@@ -3699,10 +3925,18 @@ static FOLIO_NOINLINE bool encode_gray_alpha_cover_to_1bit_b64(
             uint32_t sum = 0;
             uint32_t cnt = 0;
             for (int sy = sy0; sy < sy1; sy++) {
-                const uint8_t* srow = ga_pixels + (size_t)sy * (size_t)src_w * 2;
-                for (int sx = sx0; sx < sx1; sx++) {
-                    sum += composite_ga_over_white(srow[sx * 2], srow[sx * 2 + 1]);
-                    cnt++;
+                if (src_ch == 1) {
+                    const uint8_t* srow = pixels + (size_t)sy * (size_t)src_w;
+                    for (int sx = sx0; sx < sx1; sx++) {
+                        sum += srow[sx];
+                        cnt++;
+                    }
+                } else {
+                    const uint8_t* srow = pixels + (size_t)sy * (size_t)src_w * 2;
+                    for (int sx = sx0; sx < sx1; sx++) {
+                        sum += composite_ga_over_white(srow[sx * 2], srow[sx * 2 + 1]);
+                        cnt++;
+                    }
                 }
             }
             uint8_t v = (cnt > 0) ? (uint8_t)(sum / cnt) : 255;
@@ -3824,23 +4058,117 @@ static FOLIO_NOINLINE bool encode_gray_alpha_cover_to_1bit_b64(
     return true;
 }
 
+static void inspect_jpeg_cover_layout(
+    const uint8_t* buf, int len,
+    bool* out_is_jpeg, bool* out_is_progressive, bool* out_is_420) {
+    *out_is_jpeg = false;
+    *out_is_progressive = false;
+    *out_is_420 = false;
+    if (!buf || len < 4 || buf[0] != 0xFF || buf[1] != 0xD8) return;
+    *out_is_jpeg = true;
+
+    int pos = 2;
+    while (pos + 3 < len) {
+        while (pos < len && buf[pos] != 0xFF) pos++;
+        while (pos < len && buf[pos] == 0xFF) pos++;
+        if (pos >= len) break;
+        uint8_t marker = buf[pos++];
+        if (marker == 0xD9 || marker == 0xDA) break; /* EOI or SOS */
+        if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) continue;
+        if (pos + 1 >= len) break;
+        int seg_len = ((int)buf[pos] << 8) | (int)buf[pos + 1];
+        if (seg_len < 2 || pos + seg_len > len) break;
+        if (marker == 0xC2 || marker == 0xC6 || marker == 0xCA || marker == 0xCE) {
+            *out_is_progressive = true;
+            return;
+        }
+        if (marker == 0xC0 || marker == 0xC1) {
+            if (seg_len >= 8) {
+                int nf = buf[pos + 7];
+                if (nf == 1) {
+                    *out_is_420 = true;
+                } else if (nf == 3 && seg_len >= 8 + 9) {
+                    uint8_t hv0 = buf[pos + 8 + 1];
+                    uint8_t hv1 = buf[pos + 8 + 4];
+                    uint8_t hv2 = buf[pos + 8 + 7];
+                    if (hv0 == 0x22 && hv1 == 0x11 && hv2 == 0x11) {
+                        *out_is_420 = true;
+                    }
+                }
+            }
+            return;
+        }
+        pos += seg_len;
+    }
+}
+
 static FOLIO_NOINLINE uint8_t* decode_epub_cover_ga(
-    const uint8_t* src_buf, int src_len, int* out_w, int* out_h) {
+    const uint8_t* src_buf, int src_len, int* out_w, int* out_h, int* out_ch) {
     int img_w = 0, img_h = 0, img_comp = 0;
     if (!stbi_info_from_memory(src_buf, src_len, &img_w, &img_h, &img_comp) ||
         img_w <= 0 || img_h <= 0 ||
-        img_w > MAX_COVER_SRC_DIM || img_h > MAX_COVER_SRC_DIM ||
-        (uint64_t)img_w * (uint64_t)img_h > MAX_COVER_SRC_PIXELS) {
+        img_w > MAX_COVER_SRC_DIM || img_h > MAX_COVER_SRC_DIM) {
         return NULL;
     }
-    uint8_t* ga = stbi_load_from_memory(src_buf, src_len, &img_w, &img_h, &img_comp, 2);
-    if (!ga) return NULL;
+    int req_comp = (img_comp == 2 || img_comp == 4) ? 2 : 1;
+    bool is_jpeg = false, is_prog = false, is_420 = false;
+    inspect_jpeg_cover_layout(src_buf, src_len, &is_jpeg, &is_prog, &is_420);
+
+    uint64_t max_pixels = MAX_COVER_SRC_PX_STD;
+    if (req_comp == 2) {
+        max_pixels = MAX_COVER_SRC_PX_ALPHA;
+    } else if (is_jpeg && is_prog) {
+        max_pixels = MAX_COVER_SRC_PX_PROG;
+    } else if (is_jpeg && is_420) {
+        max_pixels = MAX_COVER_SRC_PX_420;
+    }
+    if ((uint64_t)img_w * (uint64_t)img_h > max_pixels) {
+        return NULL;
+    }
+    uint8_t* pixels = stbi_load_from_memory(src_buf, src_len, &img_w, &img_h, &img_comp, req_comp);
+    if (!pixels) return NULL;
     *out_w = img_w;
     *out_h = img_h;
-    return ga;
+    *out_ch = req_comp;
+    return pixels;
 }
 
 static bool pd_write_all(SDFile* f, const void* buf, size_t len);
+
+static FOLIO_NOINLINE bool write_cover_sidecar_file(
+    const char* cov_path, uint16_t out_w, uint16_t out_h,
+    const char* b64_buf, size_t b64_len) {
+    if (!cov_path || cov_path[0] == '\0' || !b64_buf || b64_len == 0) return false;
+    SDFile* cf = pd->file->open(cov_path, kFileWrite);
+    if (!cf) return false;
+    char head[64];
+    size_t hn = 0;
+    hn = buf_append_str(head, hn, sizeof(head), "{\"w\":");
+    hn = buf_append_uint(head, hn, sizeof(head), out_w);
+    hn = buf_append_str(head, hn, sizeof(head), ",\"h\":");
+    hn = buf_append_uint(head, hn, sizeof(head), out_h);
+    hn = buf_append_str(head, hn, sizeof(head), ",\"b\":\"");
+    bool w_ok = pd_write_all(cf, head, hn) &&
+                pd_write_all(cf, b64_buf, b64_len) &&
+                pd_write_all(cf, "\"}", 2);
+    pd->file->close(cf);
+    if (!w_ok) pd->file->unlink(cov_path, 0);
+    return w_ok;
+}
+
+static FOLIO_NOINLINE bool encode_cover_bytes_to_1bit(
+    const uint8_t* src_buf, int src_len,
+    uint16_t* out_w, uint16_t* out_h,
+    char** out_b64, size_t* out_b64_len) {
+    if (!src_buf || src_len <= 0) return false;
+    int img_w = 0, img_h = 0, img_ch = 1;
+    uint8_t* pixels = decode_epub_cover_ga(src_buf, src_len, &img_w, &img_h, &img_ch);
+    if (!pixels) return false;
+    bool ok = encode_gray_alpha_cover_to_1bit_b64(
+        pixels, img_w, img_h, img_ch, out_w, out_h, out_b64, out_b64_len);
+    stbi_image_free(pixels);
+    return ok && *out_b64 != NULL && *out_b64_len > 0;
+}
 
 /* Extracts the EPUB cover thumbnail (if present and not skipped), stores it on
  * `job`, and writes a compact ~1 KB sidecar `cache/<slug>.cov` next to the
@@ -3893,16 +4221,11 @@ static FOLIO_NOINLINE void step_encode_book_cover(EpubJob* job) {
         return;
     }
 
-    int img_w = 0, img_h = 0;
-    uint8_t* ga = decode_epub_cover_ga(src_buf, (int)got_total, &img_w, &img_h);
-    pd_free(src_buf);
-    if (!ga) return;
-
     uint16_t out_w = 0, out_h = 0;
     char* b64_buf = NULL;
     size_t b64_len = 0;
-    bool ok = encode_gray_alpha_cover_to_1bit_b64(ga, img_w, img_h, &out_w, &out_h, &b64_buf, &b64_len);
-    stbi_image_free(ga);
+    bool ok = encode_cover_bytes_to_1bit(src_buf, (int)got_total, &out_w, &out_h, &b64_buf, &b64_len);
+    pd_free(src_buf);
 
     if (!ok || !b64_buf || b64_len == 0) {
         if (b64_buf) pd_free(b64_buf);
@@ -3922,21 +4245,221 @@ static FOLIO_NOINLINE void step_encode_book_cover(EpubJob* job) {
         plen -= 4;
     }
     buf_append_str(cov_path, plen, sizeof(cov_path), ".cov");
-    SDFile* cf = pd->file->open(cov_path, kFileWrite);
-    if (cf) {
-        char head[64];
-        size_t hn = 0;
-        hn = buf_append_str(head, hn, sizeof(head), "{\"w\":");
-        hn = buf_append_uint(head, hn, sizeof(head), out_w);
-        hn = buf_append_str(head, hn, sizeof(head), ",\"h\":");
-        hn = buf_append_uint(head, hn, sizeof(head), out_h);
-        hn = buf_append_str(head, hn, sizeof(head), ",\"b\":\"");
-        bool w_ok = pd_write_all(cf, head, hn) &&
-                    pd_write_all(cf, b64_buf, b64_len) &&
-                    pd_write_all(cf, "\"}", 2);
-        pd->file->close(cf);
-        if (!w_ok) pd->file->unlink(cov_path, 0);
+    write_cover_sidecar_file(cov_path, out_w, out_h, b64_buf, b64_len);
+}
+
+/* Standalone lightweight EPUB cover extractor for the Library Cover Shelf:
+ * reads ONLY container.xml, OPF, optional cover wrapper XHTML, and the single
+ * cover image without indexing any book chapters.
+ * Lua signature: local ok = folio_c.extractEpubCover(epubPath, outCovPath) */
+static FOLIO_NOINLINE int l_extract_epub_cover(lua_State* L) {
+    (void)L;
+    if (pd->lua->getArgCount() < 2 || pd->lua->argIsNil(1) || pd->lua->argIsNil(2)) {
+        pd->lua->pushBool(0);
+        return 1;
     }
+    const char* epub_path = pd->lua->getArgString(1);
+    const char* out_cov_path = pd->lua->getArgString(2);
+    if (!epub_path || !out_cov_path || epub_path[0] == '\0' || out_cov_path[0] == '\0') {
+        pd->lua->pushBool(0);
+        return 1;
+    }
+
+    SDFile* ef = pd->file->open(epub_path, kFileRead | kFileReadData);
+    if (!ef) {
+        pd->lua->pushBool(0);
+        return 1;
+    }
+    pd->file->seek(ef, 0, SEEK_END);
+    int epub_size = pd->file->tell(ef);
+    pd->file->seek(ef, 0, SEEK_SET);
+    if (epub_size <= 0) {
+        pd->file->close(ef);
+        pd->lua->pushBool(0);
+        return 1;
+    }
+
+    mz_zip_archive* zip = (mz_zip_archive*)pd_calloc(1, sizeof(mz_zip_archive));
+    if (!zip) {
+        pd->file->close(ef);
+        pd->lua->pushBool(0);
+        return 1;
+    }
+    zip->m_pAlloc = miniz_alloc_cb;
+    zip->m_pFree = miniz_free_cb;
+    zip->m_pRealloc = miniz_realloc_cb;
+    zip->m_pRead = miniz_pd_read_cb;
+    zip->m_pIO_opaque = ef;
+
+    bool written = false;
+    if (mz_zip_reader_init(zip, (mz_uint64)epub_size, 0)) {
+        if (!check_epub_drm(zip)) {
+            char raw_opf_path[MAX_PATH_LEN] = {0};
+            char* container_xml = extract_zip_file_str(zip, "META-INF/container.xml", NULL);
+            if (container_xml) {
+                const char* rf = container_xml;
+                while ((rf = str_ifind(rf, "rootfile")) != NULL) {
+                    bool is_open = (rf > container_xml && (rf[-1] == '<' || rf[-1] == ':'));
+                    char nc = rf[8];
+                    if (is_open && (nc == ' ' || nc == '\t' || nc == '\r' || nc == '\n')) {
+                        const char* rf_end = strchr(rf, '>');
+                        if (!rf_end) break;
+                        if (extract_xml_attr(rf, rf_end, "full-path", raw_opf_path, sizeof(raw_opf_path)) &&
+                            raw_opf_path[0] != '\0') {
+                            break;
+                        }
+                        rf = rf_end + 1;
+                    } else {
+                        rf += 8;
+                    }
+                }
+                pd_free(container_xml);
+            }
+            if (raw_opf_path[0] == '\0') {
+                mz_uint num_files = mz_zip_reader_get_num_files(zip);
+                for (mz_uint i = 0; i < num_files; i++) {
+                    char fname[MAX_PATH_LEN] = {0};
+                    mz_zip_reader_get_filename(zip, i, fname, sizeof(fname));
+                    if (str_iends_with(fname, ".opf")) {
+                        buf_append_str(raw_opf_path, 0, sizeof(raw_opf_path), fname);
+                        break;
+                    }
+                }
+            }
+
+            char cover_href[MAX_PATH_LEN] = {0};
+            if (raw_opf_path[0] != '\0') {
+                char opf_path[MAX_PATH_LEN] = {0};
+                char opf_dir[MAX_PATH_LEN] = {0};
+                build_normalized_zip_path("", raw_opf_path, opf_path, sizeof(opf_path));
+                const char* last_slash = strrchr(opf_path, '/');
+                if (last_slash) {
+                    size_t dlen = (size_t)(last_slash - opf_path + 1);
+                    if (dlen < sizeof(opf_dir)) {
+                        memcpy(opf_dir, opf_path, dlen);
+                        opf_dir[dlen] = '\0';
+                    }
+                }
+                char* opf_xml = extract_zip_file_str(zip, opf_path, NULL);
+                if (opf_xml) {
+                    find_epub_cover_href(zip, opf_dir, opf_xml, NULL, cover_href, sizeof(cover_href));
+                    pd_free(opf_xml);
+                }
+            }
+
+            if (cover_href[0] != '\0') {
+                int file_idx = mz_zip_reader_locate_file(zip, cover_href, NULL, MZ_ZIP_FLAG_CASE_SENSITIVE);
+                if (file_idx < 0) file_idx = mz_zip_reader_locate_file(zip, cover_href, NULL, 0);
+                if (file_idx >= 0) {
+                    mz_zip_archive_file_stat* fstat = (mz_zip_archive_file_stat*)pd_malloc(sizeof(mz_zip_archive_file_stat));
+                    if (fstat) {
+                        bool stat_ok = mz_zip_reader_file_stat(zip, (mz_uint)file_idx, fstat) &&
+                                       fstat->m_uncomp_size > 0 &&
+                                       fstat->m_uncomp_size <= MAX_COVER_SRC_BYTES;
+                        size_t src_size = stat_ok ? (size_t)fstat->m_uncomp_size : 0;
+                        pd_free(fstat);
+
+                        if (src_size > 0) {
+                            uint8_t* src_buf = (uint8_t*)pd_malloc(src_size);
+                            if (src_buf) {
+                                mz_zip_reader_extract_iter_state* iter =
+                                    mz_zip_reader_extract_iter_new(zip, (mz_uint)file_idx, 0);
+                                size_t got_total = 0;
+                                if (iter) {
+                                    while (got_total < src_size) {
+                                        size_t got = mz_zip_reader_extract_iter_read(
+                                            iter, src_buf + got_total, src_size - got_total);
+                                        if (got == 0) break;
+                                        got_total += got;
+                                    }
+                                    mz_zip_reader_extract_iter_free(iter);
+                                }
+                                /* Close ZIP reader before decoding JPEG/PNG to maximize free Playdate heap */
+                                mz_zip_reader_end(zip);
+                                pd_free(zip);
+                                zip = NULL;
+                                pd->file->close(ef);
+                                ef = NULL;
+
+                                if (got_total > 0) {
+                                    uint16_t out_w = 0, out_h = 0;
+                                    char* b64_buf = NULL;
+                                    size_t b64_len = 0;
+                                    if (encode_cover_bytes_to_1bit(
+                                            src_buf, (int)got_total, &out_w, &out_h, &b64_buf, &b64_len)) {
+                                        written = write_cover_sidecar_file(out_cov_path, out_w, out_h, b64_buf, b64_len);
+                                    }
+                                    if (b64_buf) pd_free(b64_buf);
+                                }
+                                pd_free(src_buf);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (zip) mz_zip_reader_end(zip);
+    }
+    if (zip) pd_free(zip);
+    if (ef) pd->file->close(ef);
+
+    pd->lua->pushBool(written ? 1 : 0);
+    return 1;
+}
+
+/* Encodes a standalone sibling cover image (e.g. Calibre `cover.jpg` / `cover.png`)
+ * into a 1-bit Folio `.cov` sidecar.
+ * Lua signature: local ok = folio_c.encodeCoverFile(imgPath, outCovPath) */
+static FOLIO_NOINLINE int l_encode_cover_file(lua_State* L) {
+    (void)L;
+    if (pd->lua->getArgCount() < 2 || pd->lua->argIsNil(1) || pd->lua->argIsNil(2)) {
+        pd->lua->pushBool(0);
+        return 1;
+    }
+    const char* img_path = pd->lua->getArgString(1);
+    const char* out_cov_path = pd->lua->getArgString(2);
+    if (!img_path || !out_cov_path || img_path[0] == '\0' || out_cov_path[0] == '\0') {
+        pd->lua->pushBool(0);
+        return 1;
+    }
+
+    SDFile* f = pd->file->open(img_path, kFileRead | kFileReadData);
+    if (!f) {
+        pd->lua->pushBool(0);
+        return 1;
+    }
+    pd->file->seek(f, 0, SEEK_END);
+    int fsize = pd->file->tell(f);
+    pd->file->seek(f, 0, SEEK_SET);
+    if (fsize <= 0 || (size_t)fsize > MAX_COVER_SRC_BYTES) {
+        pd->file->close(f);
+        pd->lua->pushBool(0);
+        return 1;
+    }
+
+    uint8_t* src_buf = (uint8_t*)pd_malloc((size_t)fsize);
+    if (!src_buf) {
+        pd->file->close(f);
+        pd->lua->pushBool(0);
+        return 1;
+    }
+    int got = pd->file->read(f, src_buf, (unsigned int)fsize);
+    pd->file->close(f);
+
+    bool written = false;
+    if (got > 0) {
+        uint16_t out_w = 0, out_h = 0;
+        char* b64_buf = NULL;
+        size_t b64_len = 0;
+        if (encode_cover_bytes_to_1bit(src_buf, got, &out_w, &out_h, &b64_buf, &b64_len)) {
+            written = write_cover_sidecar_file(out_cov_path, out_w, out_h, b64_buf, b64_len);
+        }
+        if (b64_buf) pd_free(b64_buf);
+    }
+    pd_free(src_buf);
+
+    pd->lua->pushBool(written ? 1 : 0);
+    return 1;
 }
 
 static bool pd_write_all(SDFile* f, const void* buf, size_t len) {
@@ -4485,6 +5008,12 @@ int eventHandler(PlaydateAPI* playdate, PDSystemEvent event, uint32_t arg) {
         }
         if (!pd->lua->addFunction(l_blit_pdb_image, "folio_c.blitPdbImage", &err) && err) {
             pd->system->logToConsole("folio_c.blitPdbImage failed: %s", err);
+        }
+        if (!pd->lua->addFunction(l_extract_epub_cover, "folio_c.extractEpubCover", &err) && err) {
+            pd->system->logToConsole("folio_c.extractEpubCover failed: %s", err);
+        }
+        if (!pd->lua->addFunction(l_encode_cover_file, "folio_c.encodeCoverFile", &err) && err) {
+            pd->system->logToConsole("folio_c.encodeCoverFile failed: %s", err);
         }
     } else if (event == kEventTerminate) {
         cleanup_active_job();

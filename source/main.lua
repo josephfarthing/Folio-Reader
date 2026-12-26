@@ -91,7 +91,7 @@ local MODAL_TUTORIAL <const> = 5
 local MODAL_FOOTNOTE <const> = 6
 local MODAL_RECOVERY <const> = 7
 local TUTORIAL_STEP_COUNT <const> = 6
-local EPUB_CACHE_VERSION <const> = 5
+local EPUB_CACHE_VERSION <const> = 6
 local LIB_SORT_AZ <const> = 1
 local LIB_SORT_RECENT <const> = 2
 
@@ -3477,6 +3477,14 @@ local function openBook(book, forceReindex, skipImages)
         if pd.file.exists(cachePath) then
             pd.file.delete(cachePath)
         end
+        if forceReindex and ui.getBookCoverPath then
+            local covPath = ui.getBookCoverPath(book)
+            if covPath and pd.file.exists(covPath) then
+                pd.file.delete(covPath)
+            end
+            ui.invalidateBookCover(book.path)
+            ui.cover.scanDone = false
+        end
         if folio_c and folio_c.beginEpubIndex then
             state.pendingIndex = {
                 path = book.path,
@@ -3851,7 +3859,9 @@ end
 ui.cover = {
     lru = {},
     order = {},
-    maxItems = 8,
+    maxItems = 20,
+    scanDone = false,
+    lastScanMs = 0,
 }
 
 -- Off-screen 1-bit bitmap cache for procedural covers (eliminates 50fps text/shape redraws)
@@ -4060,13 +4070,184 @@ function ui.materializeCoverSidecar(book, coverObj)
     if not book or not coverObj or not coverObj.b or #coverObj.b == 0 then return end
     if not pd.file.isdir("cache") then pd.file.mkdir("cache") end
     local covPath = ui.getBookCoverPath(book)
-    if not covPath or pd.file.exists(covPath) then return end
-    local f = pd.file.open(covPath, pd.file.kFileWrite)
-    if not f then return end
-    local payload = format('{"w":%d,"h":%d,"b":"%s"}', coverObj.w, coverObj.h, coverObj.b)
-    f:write(payload)
-    f:close()
+    if not covPath then return end
+    local existingSize = pd.file.exists(covPath) and (pd.file.getSize(covPath) or 0) or 0
+    if existingSize <= 32 then
+        local f = pd.file.open(covPath, pd.file.kFileWrite)
+        if f then
+            local payload = format('{"w":%d,"h":%d,"b":"%s"}', coverObj.w, coverObj.h, coverObj.b)
+            f:write(payload)
+            f:close()
+        end
+    end
     ui.invalidateBookCover(book.path)
+end
+
+function ui.writeEmptyCoverSentinel(covPath)
+    if not covPath then return end
+    if not pd.file.isdir("cache") then pd.file.mkdir("cache") end
+    local f = pd.file.open(covPath, pd.file.kFileWrite)
+    if f then
+        f:write('{"w":0,"h":0,"b":""}')
+        f:close()
+    end
+end
+
+function ui.probePdbCoverHeader(pdbPath)
+    if not pdbPath or not pd.file.exists(pdbPath) then return nil end
+    local f = pd.file.open(pdbPath)
+    if not f then return nil end
+    local chunks = {}
+    local prevTail = ""
+    local totalRead = 0
+    local sepPos = nil
+    while totalRead < 256 * 1024 do
+        local c = f:read(32 * 1024)
+        if not c or #c == 0 then break end
+        local chunkStart = totalRead + 1
+        totalRead = totalRead + #c
+        local scanStr = (#prevTail > 0) and (prevTail .. c) or c
+        local s = find(scanStr, "\n%-%-%-PDB%-%-%-\n")
+        if s then
+            sepPos = (chunkStart - #prevTail) + s - 1
+            local keepLen = sepPos - (chunkStart - 1)
+            if keepLen > 0 then insert(chunks, sub(c, 1, keepLen)) end
+            break
+        else
+            insert(chunks, c)
+        end
+        prevTail = sub(c, -16)
+    end
+    f:close()
+    if #chunks == 0 then return nil end
+    local probe = table.concat(chunks)
+    chunks = nil
+    local cs, ce = find(probe, '"cover"%s*:%s*{')
+    if cs and ce then
+        local closeBrace = find(probe, "}", ce, true)
+        if closeBrace then
+            local ok, parsed = pcall(json.decode, sub(probe, ce, closeBrace))
+            if ok and type(parsed) == "table" and tonumber(parsed.w) and tonumber(parsed.h) and type(parsed.b) == "string" and #parsed.b > 0 then
+                return { w = floor(tonumber(parsed.w)), h = floor(tonumber(parsed.h)), b = parsed.b }
+            end
+        end
+    end
+    return nil
+end
+
+function ui.extractCoverForBook(book)
+    if not book or not book.path then return false end
+    local covPath = ui.getBookCoverPath(book)
+    if not covPath or pd.file.exists(covPath) then return false end
+    if not pd.file.isdir("cache") then pd.file.mkdir("cache") end
+
+    local ext = lower(book.ext or "")
+    local gotCover = false
+
+    -- 1. Embedded cover in a .pdb file (or already-cached EPUB .pdb)
+    if ext == ".pdb" then
+        local covObj = ui.probePdbCoverHeader("books/" .. book.path)
+        if covObj then
+            ui.materializeCoverSidecar(book, covObj)
+            gotCover = true
+        end
+    elseif ext == ".epub" then
+        local cachePdb = "cache/" .. calibre.buildCacheSlug(book.path) .. ".pdb"
+        if pd.file.exists(cachePdb) then
+            local covObj = ui.probePdbCoverHeader(cachePdb)
+            if covObj then
+                ui.materializeCoverSidecar(book, covObj)
+                gotCover = true
+            end
+        end
+    end
+
+    -- 2. Calibre sibling cover.jpg / cover.jpeg / cover.png inside book subfolder
+    if not gotCover and folio_c and folio_c.encodeCoverFile then
+        local slashPos = nil
+        for i = #book.path, 1, -1 do
+            if sub(book.path, i, i) == "/" then
+                slashPos = i
+                break
+            end
+        end
+        if slashPos then
+            local dirPrefix = "books/" .. sub(book.path, 1, slashPos)
+            local sibNames = { "cover.jpg", "cover.jpeg", "cover.png", "Cover.jpg", "Cover.png" }
+            for i = 1, #sibNames do
+                local sibPath = dirPrefix .. sibNames[i]
+                if pd.file.exists(sibPath) then
+                    collectgarbage("collect")
+                    if folio_c.encodeCoverFile(sibPath, covPath) then
+                        gotCover = true
+                        break
+                    end
+                end
+            end
+        end
+    end
+
+    -- 3. Standalone lightweight EPUB cover extraction (OPF + cover image only, no chapter indexing)
+    if not gotCover and ext == ".epub" and folio_c and folio_c.extractEpubCover then
+        collectgarbage("collect")
+        if folio_c.extractEpubCover("books/" .. book.path, covPath) then
+            gotCover = true
+        end
+    end
+
+    if gotCover then
+        ui.invalidateBookCover(book.path)
+        return true
+    end
+
+    ui.writeEmptyCoverSentinel(covPath)
+    ui.cover.lru[book.path] = false
+    return false
+end
+
+function ui.stepShelfCoverScan(now)
+    if ui.cover.scanDone then return end
+    if now - (ui.cover.lastScanMs or 0) < 90 then return end
+    if anim.shelfScrollX.active or anim.shelfRowY.active or anim.shelfIdx.active then return end
+    ui.cover.lastScanMs = now
+
+    -- Prioritize currently visible books around the focused card first
+    local target = nil
+    if visibleBooks and #visibleBooks > 0 then
+        local totalVis = #visibleBooks
+        local startI = max(1, (selectedBookIdx or 1) - 2)
+        local endI = min(totalVis, (selectedBookIdx or 1) + 4)
+        for i = startI, endI do
+            local b = visibleBooks[i]
+            local covPath = b and ui.getBookCoverPath(b)
+            if covPath and not pd.file.exists(covPath) then
+                target = b
+                break
+            end
+        end
+    end
+
+    if not target and masterLibrary then
+        for i = 1, #masterLibrary do
+            local b = masterLibrary[i]
+            local covPath = b and ui.getBookCoverPath(b)
+            if covPath and not pd.file.exists(covPath) then
+                target = b
+                break
+            end
+        end
+    end
+
+    if not target then
+        ui.cover.scanDone = true
+        return
+    end
+
+    local extracted = ui.extractCoverForBook(target)
+    if extracted then
+        isDirty = true
+        wakeDisplay()
+    end
 end
 
 function ui.getCoverImage(book)
@@ -4079,13 +4260,15 @@ function ui.getCoverImage(book)
     local entry = false
     local covPath = ui.getBookCoverPath(book)
     if covPath and pd.file.exists(covPath) and folio_c and folio_c.blitPdbImage then
-        local f = pd.file.open(covPath, pd.file.kFileRead)
+        local f = pd.file.open(covPath)
         if f then
             local raw = f:read(8192)
             f:close()
             if raw and #raw > 0 then
                 local ok, dec = pcall(json.decode, raw)
-                if ok and type(dec) == "table" and tonumber(dec.w) and tonumber(dec.h) and type(dec.b) == "string" and #dec.b > 0 then
+                if ok and type(dec) == "table" and tonumber(dec.w) and tonumber(dec.h)
+                    and tonumber(dec.w) > 0 and tonumber(dec.h) > 0
+                    and type(dec.b) == "string" and #dec.b > 0 then
                     local cw = max(1, min(120, floor(tonumber(dec.w))))
                     local ch = max(1, min(160, floor(tonumber(dec.h))))
                     local img = gfx.image.new(cw, ch, gfx.kColorWhite)
@@ -6092,6 +6275,8 @@ function pd.update()
 
     if scene == SCENE_READER and pendingPreRender then
         executePendingPreRender()
+    elseif scene == SCENE_LIBRARY and activeModal == MODAL_NONE and not ui.openAnim.active and not isHoldingA then
+        ui.stepShelfCoverScan(now)
     end
 end
 
@@ -6637,7 +6822,8 @@ function pd.gameWillPause()
         end
         gfx.drawLine(18, 50, 182, 50)
         setUiMetaFont()
-        local countLabel = #masterBooks .. (#masterBooks == 1 and " book" or " books") .. " in library"
+        local bookCount = (masterLibrary and #masterLibrary) or 0
+        local countLabel = bookCount .. (bookCount == 1 and " book" or " books") .. " in library"
         gfx.drawTextInRect("Minimalist Playdate e-reader.\n" .. countLabel .. ".", 18, 60, 164, 96, 2)
         gfx.drawLine(18, 186, 182, 186)
         local bat = floor(pd.getBatteryPercentage()) .. "% Bat"

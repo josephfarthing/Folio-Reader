@@ -1536,7 +1536,7 @@ test('c_src/epub_bridge.c uses streaming XHTML extraction, chunked PDB finalizat
   assert.ok(cSrc.includes('blitPdbImage'), 'C EPUB bridge must expose folio_c.blitPdbImage to Lua');
 
   const luaSrc = fs.readFileSync(path.resolve(process.cwd(), 'source/main.lua'), 'utf-8');
-  assert.ok(luaSrc.includes('EPUB_CACHE_VERSION <const> = 5'), 'Lua reader must bump EPUB cache version to 5');
+  assert.ok(luaSrc.includes('EPUB_CACHE_VERSION <const> = 6'), 'Lua reader must bump EPUB cache version to 6 for cover sidecar support');
   assert.ok(luaSrc.includes('MODAL_FOOTNOTE <const> = 6'), 'Lua reader must define MODAL_FOOTNOTE');
   assert.ok(luaSrc.includes('ui.getPageFootnotes'), 'Lua reader must detect footnotes on current page');
   assert.ok(luaSrc.includes('ui.drawFootnoteModal'), 'Lua reader must render footnote popover card');
@@ -2281,6 +2281,40 @@ test('Library Pause Card version reads dynamically from source/pdxinfo and stays
     'Lua Library Pause Card must right-align the version number beside the Folio colophon'
   );
 });
+
+test('Playdate Home Screen pause safety and end-to-end shelf cover loading invariants', () => {
+  const luaSrc = fs.readFileSync(path.resolve(process.cwd(), 'source/main.lua'), 'utf-8');
+  const cSrc = fs.readFileSync(path.resolve(process.cwd(), 'c_src/epub_bridge.c'), 'utf-8');
+
+  // Home Screen pause card must never reference non-existent global masterBooks
+  assert.ok(!/\bmasterBooks\b/.test(luaSrc), 'source/main.lua must never reference nil global masterBooks');
+  assert.ok(
+    luaSrc.includes('local bookCount = (masterLibrary and #masterLibrary) or 0'),
+    'Library Pause Card must safely count masterLibrary'
+  );
+
+  // Playdate Lua SDK: pd.file.open(path, pd.file.kFileRead) ONLY reads .pdx bundle and returns nil for Data/ files!
+  assert.ok(
+    !/pd\.file\.open\([^)\n]+,\s*pd\.file\.kFileRead\s*\)/.test(luaSrc),
+    'source/main.lua must omit mode (not pass bare pd.file.kFileRead) so Data/ cache and sideloaded books open cleanly'
+  );
+
+  // Automatic background shelf cover extraction & sentinel caching
+  assert.ok(luaSrc.includes('function ui.probePdbCoverHeader('), 'Lua must support fast header-only PDB cover probing');
+  assert.ok(luaSrc.includes('function ui.extractCoverForBook('), 'Lua must extract covers from PDBs, Calibre sibling images, and EPUBs');
+  assert.ok(luaSrc.includes('function ui.stepShelfCoverScan('), 'Lua must step shelf cover extraction on idle Library frames');
+  assert.ok(luaSrc.includes('ui.stepShelfCoverScan(now)'), 'pd.update must invoke ui.stepShelfCoverScan on idle Library frames');
+  assert.ok(luaSrc.includes('function ui.writeEmptyCoverSentinel('), 'Lua must write empty cover sentinels so coverless books are not re-scanned');
+
+  // Upgraded C 5-tier cover discovery, 1-channel low-RAM JPEG/PNG decoding, and standalone Lua exports
+  assert.ok(cSrc.includes('find_epub_cover_href'), 'C bridge must implement 5-tier find_epub_cover_href');
+  assert.ok(cSrc.includes('extract_cover_img_from_xhtml'), 'C bridge must extract cover images from wrapper XHTML/SVG pages');
+  assert.ok(cSrc.includes('inspect_jpeg_cover_layout'), 'C bridge must inspect JPEG SOF markers for safe Playdate RAM caps');
+  assert.ok(cSrc.includes('int req_comp = (img_comp == 2 || img_comp == 4) ? 2 : 1;'), 'C cover decoder must use 1-channel grayscale for opaque covers');
+  assert.ok(cSrc.includes('folio_c.extractEpubCover'), 'C bridge must export folio_c.extractEpubCover');
+  assert.ok(cSrc.includes('folio_c.encodeCoverFile'), 'C bridge must export folio_c.encodeCoverFile');
+});
+
 
 
 

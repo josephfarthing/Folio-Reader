@@ -72,6 +72,7 @@ export interface ScreenModalsProps {
   onReturnToLibrary: () => void;
   onOpenNav: (tab?: NavTab) => void;
   onOpenSettings: () => void;
+  onOpenStore?: () => void;
   onOpenTutorial: () => void;
   onCompleteTutorial: () => void;
   onToggleLibSort: () => void;
@@ -245,6 +246,7 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
   onReturnToLibrary,
   onOpenNav,
   onOpenSettings,
+  onOpenStore,
   onOpenTutorial,
   onCompleteTutorial,
   onToggleLibSort,
@@ -1094,6 +1096,7 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
       | { kind: 'reindex'; label: string; testId: string }
       | { kind: 'shelf'; label: string; value: string | null; active: boolean; testId: string }
       | { kind: 'toggle-builtin'; label: string; testId: string }
+      | { kind: 'store'; label: string; testId: string }
       | { kind: 'tutorial'; label: string; testId: string };
 
     const options: BookOptRow[] = [
@@ -1128,6 +1131,11 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
         kind: 'toggle-builtin',
         label: hideBuiltInBooks ? 'Show Built-in Books' : 'Hide Built-in Books',
         testId: 'book-opt-toggle-builtin',
+      },
+      {
+        kind: 'store',
+        label: 'Gutenberg Store',
+        testId: 'book-opt-store',
       },
       {
         kind: 'tutorial',
@@ -1165,6 +1173,9 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
       } else if (opt.kind === 'toggle-builtin') {
         onToggleHideBuiltInBooks?.();
         onClose();
+      } else if (opt.kind === 'store') {
+        onClose();
+        onOpenStore?.();
       } else if (opt.kind === 'tutorial') {
         onOpenTutorial();
       } else {

@@ -77,6 +77,10 @@ import { ReaderScreen } from './components/ReaderScreen';
 import { ScreenModals, type ActiveModal } from './components/ScreenModals';
 import { WorkbenchPanel, type WorkbenchTab } from './components/WorkbenchPanel';
 import { BookOpenOverlay } from './components/BookOpenOverlay';
+import {
+  GutenbergStoreScreen,
+  type GutenbergStoreHandle,
+} from './components/GutenbergStoreScreen';
 import { SHELF_COVER_H, SHELF_COVER_W } from './components/BookCoverCard';
 
 const HOLD_BOOKMARK_MS = 500;
@@ -85,6 +89,8 @@ const HOLD_FOLDER_MS = 600;
 export function App() {
   const [persisted, setPersisted] = useState<PersistedState>(() => loadPersistedState());
   const [scene, setScene] = useState<Scene>('LIBRARY');
+  const [showGutenbergStore, setShowGutenbergStore] = useState<boolean>(false);
+  const storeRef = useRef<GutenbergStoreHandle | null>(null);
   const [activeModal, setActiveModal] = useState<ActiveModal>('none');
   const [modalSelectedIdx, setModalSelectedIdx] = useState<number>(0);
   const [navTab, setNavTab] = useState<NavTab>('bookmarks');
@@ -275,7 +281,7 @@ export function App() {
     return Boolean(st?.finished) || (st?.progress ?? 0) >= 0.995;
   }, [assignTargetBook, persisted.books]);
   const assignTargetBookIsEpub = assignTargetEntry?.ext === '.epub';
-  const bookOptionsCount = 2 + 1 + resolvedShelves.folders.length + 2;
+  const bookOptionsCount = 2 + 1 + resolvedShelves.folders.length + 3;
 
   const shelfRows = useMemo(
     () =>
@@ -916,6 +922,10 @@ export function App() {
   const handleCrankDelta = useCallback(
     (deltaDeg: number) => {
       setCrankAngle((a) => a + deltaDeg);
+      if (showGutenbergStore) {
+        storeRef.current?.crankDelta(deltaDeg);
+        return;
+      }
       if (activeModal === 'tutorial') {
         if ((crankAccumRef.current > 0 && deltaDeg < 0) || (crankAccumRef.current < 0 && deltaDeg > 0)) {
           crankAccumRef.current = 0;
@@ -1064,12 +1074,17 @@ export function App() {
       goToNextPage,
       goToPrevPage,
       handleFootnoteScrollDelta,
+      showGutenbergStore,
     ]
   );
 
   // Playdate hardware button handlers
   const handleUp = useCallback(() => {
     crankAccumRef.current = 0;
+    if (showGutenbergStore) {
+      storeRef.current?.up();
+      return;
+    }
     if (activeModal === 'footnote') {
       const step = effectiveLineHeight >= 38 ? effectiveLineHeight : effectiveLineHeight * 2;
       handleFootnoteScrollDelta(-step);
@@ -1124,10 +1139,15 @@ export function App() {
     selectShelfRow,
     visibleBooks.length,
     goToPrevPage,
+    showGutenbergStore,
   ]);
 
   const handleDown = useCallback(() => {
     crankAccumRef.current = 0;
+    if (showGutenbergStore) {
+      storeRef.current?.down();
+      return;
+    }
     if (activeModal === 'footnote') {
       const step = effectiveLineHeight >= 38 ? effectiveLineHeight : effectiveLineHeight * 2;
       handleFootnoteScrollDelta(step);
@@ -1182,9 +1202,14 @@ export function App() {
     selectShelfRow,
     visibleBooks.length,
     goToNextPage,
+    showGutenbergStore,
   ]);
 
   const handleLeftDown = useCallback(() => {
+    if (showGutenbergStore) {
+      storeRef.current?.left();
+      return;
+    }
     if (activeModal === 'footnote') {
       handleStepFootnote(-1);
       return;
@@ -1230,9 +1255,11 @@ export function App() {
     highlightedIdx,
     setActiveBookIndex,
     progress,
+    showGutenbergStore,
   ]);
 
   const handleLeftUp = useCallback(() => {
+    if (showGutenbergStore) return;
     if (scene === 'READER' && leftHeldRef.current) {
       leftHeldRef.current = false;
       if (skimmedDuringHoldRef.current && parsedBook) {
@@ -1244,9 +1271,13 @@ export function App() {
         setActiveModal('nav');
       }
     }
-  }, [scene, parsedBook, skimProgress, activeModal, jumpToCharIndex, focusNavTab]);
+  }, [showGutenbergStore, scene, parsedBook, skimProgress, activeModal, jumpToCharIndex, focusNavTab]);
 
   const handleRightDown = useCallback(() => {
+    if (showGutenbergStore) {
+      storeRef.current?.right();
+      return;
+    }
     if (activeModal === 'footnote') {
       handleStepFootnote(1);
       return;
@@ -1295,11 +1326,16 @@ export function App() {
     isSkimming,
     pageFootnotes.length,
     handleOpenFootnotes,
+    showGutenbergStore,
   ]);
 
   const handleRightUp = useCallback(() => {}, []);
 
   const handleADown = useCallback(() => {
+    if (showGutenbergStore) {
+      storeRef.current?.a();
+      return;
+    }
     if (activeModal === 'footnote') {
       setActiveModal('none');
       return;
@@ -1319,7 +1355,8 @@ export function App() {
     }
     if (activeModal === 'folder-assign' && assignTargetBook) {
       const toggleBuiltInRowIdx = 2 + 1 + resolvedShelves.folders.length;
-      const tutorialRowIdx = toggleBuiltInRowIdx + 1;
+      const storeRowIdx = toggleBuiltInRowIdx + 1;
+      const tutorialRowIdx = storeRowIdx + 1;
       if (modalSelectedIdx === 0) {
         handleToggleBookFinished(assignTargetBook);
         setActiveModal('none');
@@ -1329,6 +1366,9 @@ export function App() {
       } else if (modalSelectedIdx === toggleBuiltInRowIdx) {
         handleToggleHideBuiltInBooks();
         setActiveModal('none');
+      } else if (modalSelectedIdx === storeRowIdx) {
+        setActiveModal('none');
+        setShowGutenbergStore(true);
       } else if (modalSelectedIdx === tutorialRowIdx) {
         handleOpenTutorial();
       } else {
@@ -1437,6 +1477,7 @@ export function App() {
     isSkimming,
     goToNextPage,
     handleCompleteTutorial,
+    showGutenbergStore,
   ]);
 
   const handleAUp = useCallback(() => {
@@ -1446,7 +1487,7 @@ export function App() {
     }
     if (!aPressActiveRef.current) return;
     aPressActiveRef.current = false;
-    if (scene === 'LIBRARY' && activeModal === 'none' && !aHoldTriggeredRef.current) {
+    if (scene === 'LIBRARY' && !showGutenbergStore && activeModal === 'none' && !aHoldTriggeredRef.current) {
       const activeList =
         persisted.libViewMode !== 'list' ? activeShelfRow?.books ?? [] : visibleBooks;
       const target = activeList[highlightedIdx];
@@ -1456,6 +1497,7 @@ export function App() {
     }
   }, [
     scene,
+    showGutenbergStore,
     activeModal,
     persisted.libViewMode,
     activeShelfRow,
@@ -1465,6 +1507,10 @@ export function App() {
   ]);
 
   const handleBDown = useCallback(() => {
+    if (showGutenbergStore) {
+      storeRef.current?.b();
+      return;
+    }
     if (activeModal === 'tutorial') {
       handleCompleteTutorial();
       return;
@@ -1500,6 +1546,7 @@ export function App() {
     isSkimming,
     handleToggleBookmark,
     handleCompleteTutorial,
+    showGutenbergStore,
   ]);
 
   const handleBUp = useCallback(() => {
@@ -1551,7 +1598,11 @@ export function App() {
         handleMenu();
       } else if (e.key === 'Escape') {
         e.preventDefault();
-        setActiveModal((m) => (m === 'none' ? 'pause' : 'none'));
+        if (showGutenbergStore) {
+          storeRef.current?.b();
+        } else {
+          setActiveModal((m) => (m === 'none' ? 'pause' : 'none'));
+        }
       }
     };
 
@@ -1578,6 +1629,7 @@ export function App() {
     handleBDown,
     handleBUp,
     handleMenu,
+    showGutenbergStore,
   ]);
 
   // Import .epub / .pdb / .txt into library + open immediately
@@ -2030,7 +2082,17 @@ export function App() {
               onBUp={handleBUp}
               onMenu={handleMenu}
             >
-              {scene === 'LIBRARY' ? (
+              {showGutenbergStore ? (
+                <GutenbergStoreScreen
+                  ref={storeRef}
+                  installedBooks={masterLibrary}
+                  onClose={() => setShowGutenbergStore(false)}
+                  onOpenInstalledBook={(book) => {
+                    setShowGutenbergStore(false);
+                    launchBookFromShelf(book);
+                  }}
+                />
+              ) : scene === 'LIBRARY' ? (
                 <LibraryScreen
                   books={visibleBooks}
                   shelfRows={shelfRows}
@@ -2174,6 +2236,10 @@ export function App() {
                   setModalSelectedIdx(scene === 'READER' && settings.renderMode !== 'xtc2' ? 2 : 0);
                   setActiveModal('settings');
                 }}
+                onOpenStore={() => {
+                  setActiveModal('none');
+                  setShowGutenbergStore(true);
+                }}
                 onOpenTutorial={handleOpenTutorial}
                 onCompleteTutorial={handleCompleteTutorial}
                 onToggleLibSort={handleToggleLibSort}
@@ -2264,6 +2330,17 @@ export function App() {
                       className="px-3 py-1.5 rounded-md border border-[#D9D3C7] bg-white text-[#1C1917] font-medium hover:bg-[#F2EEE6] cursor-pointer whitespace-nowrap"
                     >
                       New Folder
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveModal('none');
+                        setShowGutenbergStore((open) => !open);
+                      }}
+                      data-testid="quick-store-btn"
+                      className="px-3 py-1.5 rounded-md border border-[#D9D3C7] bg-white text-[#1C1917] font-medium hover:bg-[#F2EEE6] cursor-pointer whitespace-nowrap"
+                    >
+                      {showGutenbergStore ? 'Back to Library' : 'Gutenberg Store'}
                     </button>
                     <button
                       type="button"

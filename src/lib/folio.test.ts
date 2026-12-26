@@ -6,6 +6,16 @@ import JSZip from 'jszip';
 import { deflate, inflate } from 'pako';
 import { formatVersionLabel, parsePdxInfoVersion } from './appVersion';
 import {
+  GUTENBERG_STORE_TABS,
+  buildGutenbergFilename,
+  buildGutenbergSearchPath,
+  formatGutenbergAuthor,
+  formatGutenbergCount,
+  isAllowedGutenbergHost,
+  parseGutendexCatalogResponse,
+  parseGutendexPath,
+} from './gutenbergStore';
+import {
   CONTENT_HEIGHT,
   CRANK_MODE_OPTIONS,
   DEFAULT_FONT_FAMILY_ID,
@@ -1546,8 +1556,8 @@ test('c_src/epub_bridge.c uses streaming XHTML extraction, chunked PDB finalizat
   );
 
   const pdxinfo = fs.readFileSync(path.resolve(process.cwd(), 'source/pdxinfo'), 'utf-8');
-  assert.match(pdxinfo, /version=1\.1\.6-a2/);
-  assert.match(pdxinfo, /buildNumber=38/);
+  assert.match(pdxinfo, /version=1\.1\.6-a3/);
+  assert.match(pdxinfo, /buildNumber=39/);
 });
 
 test('parseEpubArrayBuffer extracts EPUB2 (Discworld-style) and EPUB3 footnotes, skips back-links, and round-trips through parseBookContent', async () => {
@@ -2450,16 +2460,82 @@ test('Built-in books ship with embedded 68x96 1-bit covers and support Hide Buil
   assert.ok(luaSrc.includes('Built-in books are hidden.'), 'Lua must offer clear empty-library recovery when built-in books are hidden');
 });
 
-test('Alpha Network Test (1.1.6-a1) feature-gates Playdate OS 2.7+ HTTP, dispatches outside input callbacks, and validates EPUB downloads', () => {
+test('Project Gutenberg Storefront (1.1.6-a3) validates hosts/filenames/catalog parsing and wires Playdate SCENE_STORE safely', () => {
+  // 1. Pure TypeScript Storefront helpers
+  assert.equal(GUTENBERG_STORE_TABS.length, 6);
+  assert.equal(GUTENBERG_STORE_TABS[0].id, 'popular');
+  assert.equal(GUTENBERG_STORE_TABS[5].isSearch, true);
+
+  assert.equal(isAllowedGutenbergHost('gutendex.com'), true);
+  assert.equal(isAllowedGutenbergHost('www.gutenberg.org'), true);
+  assert.equal(isAllowedGutenbergHost('cdn.gutenberg.org'), true);
+  assert.equal(isAllowedGutenbergHost('evil.example.com'), false);
+  assert.equal(isAllowedGutenbergHost('gutendex.com.evil.org'), false);
+
+  assert.equal(formatGutenbergAuthor('Shelley, Mary Wollstonecraft'), 'Mary Wollstonecraft Shelley');
+  assert.equal(formatGutenbergAuthor('Austen, Jane'), 'Jane Austen');
+  assert.equal(formatGutenbergAuthor(''), 'Unknown Author');
+
+  assert.equal(formatGutenbergCount(842), '842');
+  assert.equal(formatGutenbergCount(12600), '12.6k');
+  assert.equal(formatGutenbergCount(134200), '134k');
+
+  const safeFile = buildGutenbergFilename('../Frankenstein: Or, The Modern Prometheus?', 'Mary Shelley', 84);
+  assert.ok(safeFile.startsWith('books/') && safeFile.endsWith('.epub'), 'Filename must stay inside books/*.epub');
+  assert.ok(!safeFile.includes('..') && !safeFile.includes(':') && !safeFile.includes('?'), 'Filename must strip traversal and illegal FAT32 characters');
+
+  assert.equal(parseGutendexPath('https://gutendex.com/books/?page=2&languages=en'), '/books/?page=2&languages=en');
+  assert.equal(parseGutendexPath('https://evil.example.com/books/?page=2'), null);
+  assert.ok(buildGutenbergSearchPath('moby dick').includes('search=moby%20dick'));
+
+  const catalog = parseGutendexCatalogResponse({
+    count: 2,
+    next: 'https://gutendex.com/books/?languages=en&page=2',
+    previous: null,
+    results: [
+      {
+        id: 84,
+        title: 'Frankenstein;\nOr, The Modern Prometheus',
+        authors: [{ name: 'Shelley, Mary Wollstonecraft' }],
+        languages: ['en'],
+        bookshelves: ['Browsing: Science-Fiction & Fantasy', 'Gothic Fiction -- Classics'],
+        download_count: 98500,
+        formats: { 'application/epub+zip': 'https://www.gutenberg.org/ebooks/84.epub3.images' },
+      },
+      {
+        id: 1342,
+        title: 'Pride and Prejudice',
+        authors: [{ name: 'Austen, Jane' }],
+        languages: ['en'],
+        subjects: ['Courtship -- Fiction'],
+        download_count: 72100,
+        formats: {},
+      },
+    ],
+  });
+  assert.ok(catalog, 'Valid Gutendex JSON must parse');
+  assert.equal(catalog.items.length, 2);
+  assert.equal(catalog.nextPath, '/books/?languages=en&page=2');
+  assert.equal(catalog.prevPath, null);
+  assert.equal(catalog.items[0].author, 'Mary Wollstonecraft Shelley');
+  assert.deepEqual(catalog.items[0].tags, ['Science-Fiction & Fantasy', 'Gothic Fiction']);
+  assert.equal(catalog.items[0].epubUrl, 'https://www.gutenberg.org/ebooks/84.epub3.images');
+  assert.equal(catalog.items[1].epubUrl, 'https://www.gutenberg.org/cache/epub/1342/pg1342-images.epub');
+
+  // 2. Playdate Lua SCENE_STORE architecture & safety invariants
   const luaSrc = fs.readFileSync(path.resolve(process.cwd(), 'source/main.lua'), 'utf-8');
-  assert.ok(luaSrc.includes('local MODAL_NETTEST <const>'), 'Lua must declare MODAL_NETTEST');
-  assert.ok(luaSrc.includes('kind = "netTest", label = "Network Test (Alpha)"'), 'Book Options must expose Network Test (Alpha)');
-  assert.ok(luaSrc.includes('function ui.netHasApi()'), 'Network test must feature-gate Playdate OS 2.7+ API');
-  assert.ok(luaSrc.includes('ui.stepNetTest(now)'), 'pd.update must dispatch pending network requests outside button callbacks');
-  assert.ok(luaSrc.includes('function ui.netParseUrl('), 'Network test must support manual redirect Location parsing');
-  assert.ok(luaSrc.includes('gutendex.com') && luaSrc.includes('www.gutenberg.org'), 'Network test must probe Gutendex JSON and Project Gutenberg EPUB');
-  assert.ok(luaSrc.includes('pd.network.setEnabled(false)'), 'Network test must support shutting down Wi-Fi for battery life');
-  assert.ok(luaSrc.includes('byte(head4, 1) == 80 and byte(head4, 2) == 75'), 'EPUB download test must verify ZIP magic header before renaming into books/');
+  assert.match(luaSrc, /local SCENE_STORE <const>\s*=\s*4/, 'Lua must define full-screen SCENE_STORE');
+  assert.ok(!luaSrc.includes('MODAL_NETTEST') && !luaSrc.includes('ui.netTest'), 'Legacy alpha MODAL_NETTEST must be replaced by SCENE_STORE');
+  assert.ok(luaSrc.includes('kind = "store", label = "Gutenberg Store"'), 'Book Options must expose Gutenberg Store');
+  assert.ok(luaSrc.includes('isStore = true') && luaSrc.includes('label = "Gutenberg Store"'), 'Library Cover Shelf must expose a dedicated Gutenberg Store shelf row');
+  assert.ok(luaSrc.includes('ui.storeTabs = {'), 'Lua must define category tabs for Project Gutenberg browsing');
+  assert.ok(luaSrc.includes('function ui.netHasApi()'), 'Storefront must feature-gate Playdate OS 2.7+ HTTP API');
+  assert.ok(luaSrc.includes('function ui.netIsAllowedHost('), 'Storefront must enforce host allowlist for Gutendex and Project Gutenberg');
+  assert.ok(luaSrc.includes('function ui.storeBuildFilename('), 'Storefront must sanitize EPUB filenames inside books/');
+  assert.ok(luaSrc.includes('function ui.storeParseCatalogJson('), 'Storefront must parse Gutendex catalog JSON');
+  assert.ok(luaSrc.includes('ui.stepStore(now)'), 'pd.update must dispatch pending store HTTP requests outside input callbacks');
+  assert.ok(luaSrc.includes('pd.network.setEnabled(false)'), 'Storefront must shut down Wi-Fi on exit, sleep, and terminate to preserve battery');
+  assert.ok(luaSrc.includes('byte(head4, 1) == 80 and byte(head4, 2) == 75'), 'EPUB downloader must verify ZIP magic header before renaming into books/');
 });
 
 test('Large-library (119+ books) Cover Shelf performance optimizations are wired cleanly in Playdate Lua', () => {
@@ -2474,7 +2550,7 @@ test('Large-library (119+ books) Cover Shelf performance optimizations are wired
   assert.ok(luaSrc.includes('ui.cover.scanCursor') && luaSrc.includes('ui.cover.scannedSet'), 'ui.stepShelfCoverScan must advance a monotonic cursor instead of O(N^2) Flash rescans');
 
   const pdxinfoRaw = fs.readFileSync(path.resolve(process.cwd(), 'source/pdxinfo'), 'utf-8');
-  assert.ok(pdxinfoRaw.includes('version=1.1.6-a2') && pdxinfoRaw.includes('buildNumber=38'), 'source/pdxinfo must be bumped to 1.1.6-a2 (build 38)');
+  assert.ok(pdxinfoRaw.includes('version=1.1.6-a3') && pdxinfoRaw.includes('buildNumber=39'), 'source/pdxinfo must be bumped to 1.1.6-a3 (build 39)');
 });
 
 

@@ -81,6 +81,7 @@ local CRANK_RESET_IDLE_MS <const> = 350  -- Clear partial crank twist after brie
 local SCENE_LIBRARY <const>  = 1
 local SCENE_READER <const>   = 2
 local SCENE_INDEXING <const> = 3
+local SCENE_STORE <const>    = 4
 
 local MODAL_NONE <const>     = 0
 local MODAL_NAV <const>      = 1
@@ -90,7 +91,6 @@ local MODAL_ALERT <const>    = 4
 local MODAL_TUTORIAL <const> = 5
 local MODAL_FOOTNOTE <const> = 6
 local MODAL_RECOVERY <const> = 7
-local MODAL_NETTEST <const>  = 8
 local TUTORIAL_STEP_COUNT <const> = 6
 local EPUB_CACHE_VERSION <const> = 6
 local LIB_SORT_AZ <const> = 1
@@ -912,7 +912,7 @@ local function updatePowerGovernor()
         isDirty = true
     end
 
-    if scene == SCENE_INDEXING or kbOpen or isHoldingB or isHoldingA or isSkimming or pendingPreRender or (ui.search and ui.search.scanning) or (ui.netTest and (ui.netTest.busy or ui.netTest.pendingRun or ui.netTest.pendingRedirect)) then
+    if scene == SCENE_INDEXING or kbOpen or isHoldingB or isHoldingA or isSkimming or pendingPreRender or (ui.search and ui.search.scanning) or (ui.store and (ui.store.busy or ui.store.pendingReq or ui.store.pendingRedirect)) then
         lastInputTime = now
         setRefreshHz(ACTIVE_REFRESH_HZ)
         if kbOpen then isDirty = true end
@@ -925,8 +925,8 @@ local function updatePowerGovernor()
         flushStateToDisk()
     end
 
-    -- Keep Library & open modals snappy while easing down on deep inactivity (50Hz -> 30Hz -> 10Hz, 0 SPI writes)
-    if scene == SCENE_LIBRARY or activeModal ~= MODAL_NONE then
+    -- Keep Library, Store & open modals snappy while easing down on deep inactivity (50Hz -> 30Hz -> 10Hz, 0 SPI writes)
+    if scene == SCENE_LIBRARY or scene == SCENE_STORE or activeModal ~= MODAL_NONE then
         if scene == SCENE_LIBRARY and activeModal == MODAL_NONE and ui and ui.cover and ui.cover.prewarmPending then
             setRefreshHz(ACTIVE_REFRESH_HZ)
             return
@@ -4121,6 +4121,10 @@ end
 
 function ui.toggleLibraryViewMode()
     state.libViewMode = (state.libViewMode == "list") and "shelf" or "list"
+    if state.libViewMode == "list" and currentTabIdx == -2 then
+        currentTabIdx = 0
+        refreshVisibleBooks()
+    end
     flushStateToDisk()
     syncLibrarySelection(false)
     ui.syncShelfRowScroll(false)
@@ -4692,6 +4696,8 @@ function ui.rebuildShelfRows()
     if #state.folders < MAX_CUSTOM_FOLDERS then
         insert(rows, { tabIdx = #state.folders + 1, label = "+ New Folder", books = {}, isNewFolder = true })
     end
+
+    insert(rows, { tabIdx = -2, label = "Gutenberg Store", books = {}, isStore = true })
 
     ui.shelfRowsCache = rows
 end
@@ -5471,7 +5477,7 @@ function ui.getBookOptionRows(targetBook)
         insert(rows, { kind = "shelf", folder = fName, label = ((curFolder == fName) and "> " or "  ") .. "Shelf: " .. fName })
     end
     insert(rows, { kind = "toggleBuiltIn", label = state.hideBuiltIn and "Show Built-in Books" or "Hide Built-in Books" })
-    insert(rows, { kind = "netTest", label = "Network Test (Alpha)" })
+    insert(rows, { kind = "store", label = "Gutenberg Store" })
     insert(rows, { kind = "tutorial", label = "Folio Tutorial" })
     return rows
 end
@@ -5530,26 +5536,47 @@ function ui.drawFolderModal(now)
 end
 
 ----------------------------------------------------------------------
--- 10A-NET. ALPHA NETWORK HARDWARE TEST (`MODAL_NETTEST`, OS 2.7+)
+-- 10A-STORE. PROJECT GUTENBERG STOREFRONT (`SCENE_STORE`, OS 2.7+)
 ----------------------------------------------------------------------
--- Isolated hardware test bench for `playdate.network.http`:
---   1. Gutendex JSON API probe (`gutendex.com/books/11/`)
---   2. Streaming EPUB download to flash (`www.gutenberg.org/cache/epub/11/pg11-images.epub`)
---   3. Manual Wi-Fi shutdown (`playdate.network.setEnabled(false)`)
--- All `http.new(...)` calls execute from `pd.update()` (never inside button callbacks)
--- because Playdate's OS network permission modal yields via coroutine.
-ui.netTest = {
-    selected = 1,
+-- Browse & search 70,000+ free public-domain EPUBs via Gutendex (`gutendex.com`)
+-- and stream `.epub` files directly from Project Gutenberg (`www.gutenberg.org`)
+-- into `books/` on flash. All `http.new(...)` calls execute from `pd.update()`
+-- via `ui.stepStore(now)` so Playdate's OS network permission modal can yield cleanly.
+ui.storeTabs = {
+    { id = "popular", label = "Popular", path = "/books/?languages=en&mime_type=application%2Fepub" },
+    { id = "fiction", label = "Fiction", path = "/books/?languages=en&topic=fiction&mime_type=application%2Fepub" },
+    { id = "scifi",   label = "Sci-Fi",  path = "/books/?languages=en&topic=science%20fiction&mime_type=application%2Fepub" },
+    { id = "mystery", label = "Mystery", path = "/books/?languages=en&topic=detective&mime_type=application%2Fepub" },
+    { id = "history", label = "History", path = "/books/?languages=en&topic=history&mime_type=application%2Fepub" },
+    { id = "search",  label = "Search",  isSearch = true },
+}
+
+ui.store = {
+    tabIdx = 1,
+    page = 1,
+    selectedRow = 1,
+    scrollTop = 1,
+    searchQuery = "",
+    items = {},
+    totalCount = 0,
+    nextPath = nil,
+    prevPath = nil,
+    cache = {},
+    cacheOrder = {},
+    detailBook = nil,
+    detailStatus = "",
+    detailError = nil,
     busy = false,
     mode = nil,
     conn = nil,
     dlFile = nil,
-    tmpPath = "books/.dl_test.tmp",
-    destPath = "books/Alice's Adventures in Wonderland - Lewis Carroll.epub",
-    pendingRun = nil,
+    tmpPath = "books/.gutenberg_dl.tmp",
+    destPath = nil,
+    pendingReq = nil,
     pendingRedirect = nil,
-    status = "Ready. Pick a test and press [A].",
-    detail = "Requires Playdate OS 2.7+ and Wi-Fi.",
+    status = "",
+    detail = "",
+    errorMsg = nil,
     httpStatus = 0,
     bytesReceived = 0,
     bytesTotal = 0,
@@ -5562,6 +5589,8 @@ ui.netTest = {
     curPort = nil,
     curSsl = true,
     curReason = "",
+    curCacheKey = nil,
+    returnTabIdx = 0,
 }
 
 function ui.netHasApi()
@@ -5580,6 +5609,25 @@ function ui.netWifiLabel()
         return "Unavailable"
     end
     return "Ready"
+end
+
+function ui.netUrlEncode(str)
+    if type(str) ~= "string" then return "" end
+    return (gsub(str, "([^%w%-_%.~])", function(c)
+        return format("%%%02X", byte(c))
+    end))
+end
+
+function ui.netIsAllowedHost(host)
+    if type(host) ~= "string" or #host == 0 then return false end
+    local h = lower(host)
+    if h == "gutendex.com" or h == "www.gutendex.com" or h == "gutenberg.org" or h == "www.gutenberg.org" then
+        return true
+    end
+    if sub(h, -14) == ".gutenberg.org" then
+        return true
+    end
+    return false
 end
 
 function ui.netParseUrl(loc, fallbackHost, fallbackPort, fallbackSsl)
@@ -5607,116 +5655,479 @@ function ui.netParseUrl(loc, fallbackHost, fallbackPort, fallbackSsl)
     return host, port, ssl, path
 end
 
-function ui.netCleanupConn(deleteTmp)
-    local nt = ui.netTest
-    if nt.conn then
-        pcall(function() nt.conn:setHeadersReadCallback(nil) end)
-        pcall(function() nt.conn:setRequestCallback(nil) end)
-        pcall(function() nt.conn:setRequestCompleteCallback(nil) end)
-        pcall(function() nt.conn:setConnectionClosedCallback(nil) end)
-        pcall(function() nt.conn:close() end)
-        nt.conn = nil
+function ui.storeFormatAuthor(rawName)
+    if type(rawName) ~= "string" or #rawName == 0 then return "Unknown Author" end
+    local s = gsub(rawName, "^%s*(.-)%s*$", "%1")
+    local last, first = match(s, "^([^,]+),%s*(.+)$")
+    if last and first and #first > 0 then
+        -- Strip secondary trailing dates or comma suffixes like "1812-1870"
+        local cleanFirst = match(first, "^([^,]+)") or first
+        cleanFirst = gsub(cleanFirst, "^%s*(.-)%s*$", "%1")
+        if #cleanFirst > 0 then
+            return sanitizeDisplayText(cleanFirst .. " " .. last)
+        end
     end
-    if nt.dlFile then
-        pcall(function() nt.dlFile:close() end)
-        nt.dlFile = nil
-    end
-    if deleteTmp and pd.file.exists(nt.tmpPath) then
-        pd.file.delete(nt.tmpPath)
-    end
-    nt.chunks = nil
-    nt.headProbe = ""
+    return sanitizeDisplayText(s)
 end
 
-function ui.cancelNetTest(turnOffWifi)
-    local nt = ui.netTest
-    ui.netCleanupConn(true)
-    nt.busy = false
-    nt.mode = nil
-    nt.pendingRun = nil
-    nt.pendingRedirect = nil
+function ui.storeFormatCount(n)
+    local num = tonumber(n) or 0
+    if num >= 100000 then
+        return format("%dk", floor(num / 1000 + 0.5))
+    elseif num >= 1000 then
+        return format("%.1fk", num / 1000)
+    end
+    return tostring(floor(num))
+end
+
+function ui.storeBuildFilename(title, author, id)
+    local function cleanSeg(s, maxLen)
+        local out = tostring(s or "")
+        out = gsub(out, "[/\\:%*%?\"<>|%c]+", " ")
+        out = gsub(out, "%s+", " ")
+        out = gsub(out, "^[%s%.]+", "")
+        out = gsub(out, "[%s%.]+$", "")
+        if #out > maxLen then
+            out = sub(out, 1, maxLen)
+            out = gsub(out, "[%s%.]+$", "")
+        end
+        return out
+    end
+    local tPart = cleanSeg(title, 46)
+    local aPart = (author and author ~= "Unknown Author") and cleanSeg(author, 22) or ""
+    local stem = tPart
+    if #stem > 0 and #aPart > 0 then
+        stem = stem .. " - " .. aPart
+    elseif #stem == 0 then
+        stem = "Gutenberg_" .. tostring(id or 0)
+    end
+    return "books/" .. stem .. ".epub"
+end
+
+function ui.storeFindInstalledBook(item)
+    if not item then return nil end
+    local destPath = item.destPath or ui.storeBuildFilename(item.title, item.author, item.id)
+    local relTarget = lower(sub(destPath, 7))
+    local normTitle = lower(gsub(item.title or "", "^%s*(.-)%s*$", "%1"))
+    if masterLibrary then
+        for i = 1, #masterLibrary do
+            local b = masterLibrary[i]
+            if b then
+                if lower(b.path or "") == relTarget then
+                    return b
+                end
+                if #normTitle >= 4 and lower(b.title or "") == normTitle then
+                    return b
+                end
+            end
+        end
+    end
+    return nil
+end
+
+function ui.storeCleanupConn(deleteTmp)
+    local st = ui.store
+    if st.conn then
+        pcall(function() st.conn:setHeadersReadCallback(nil) end)
+        pcall(function() st.conn:setRequestCallback(nil) end)
+        pcall(function() st.conn:setRequestCompleteCallback(nil) end)
+        pcall(function() st.conn:setConnectionClosedCallback(nil) end)
+        pcall(function() st.conn:close() end)
+        st.conn = nil
+    end
+    if st.dlFile then
+        pcall(function() st.dlFile:close() end)
+        st.dlFile = nil
+    end
+    if deleteTmp and pd.file.exists(st.tmpPath) then
+        pd.file.delete(st.tmpPath)
+    end
+    st.chunks = nil
+    st.headProbe = ""
+end
+
+function ui.storeCancelRequest(turnOffWifi)
+    local st = ui.store
+    ui.storeCleanupConn(true)
+    st.busy = false
+    st.mode = nil
+    st.pendingReq = nil
+    st.pendingRedirect = nil
     if turnOffWifi and pd.network and pd.network.setEnabled then
         pcall(function() pd.network.setEnabled(false) end)
     end
     isDirty = true
 end
 
-function ui.netLaunchRequest(host, port, ssl, path, reason, mode)
-    local nt = ui.netTest
-    ui.netCleanupConn(false)
-    nt.busy = true
-    nt.mode = mode
-    nt.httpStatus = 0
-    nt.bytesReceived = 0
-    nt.bytesTotal = 0
-    nt.chunks = (mode == "json") and {} or nil
-    nt.headProbe = ""
-    nt.curHost = host
-    nt.curPort = port
-    nt.curSsl = ssl
-    nt.curReason = reason
+function ui.storeClose(turnOffWifi)
+    ui.storeCancelRequest(turnOffWifi)
+    ui.store.detailBook = nil
+    ui.store.detailStatus = ""
+    ui.store.detailError = nil
+    if scene == SCENE_STORE then
+        scene = SCENE_LIBRARY
+        if currentTabIdx == -2 then
+            currentTabIdx = ui.store.returnTabIdx or 0
+        end
+        refreshVisibleBooks()
+    end
+    wakeDisplay()
+end
+
+function ui.storeQueueCatalog(path, pageNum, label, forceRefresh)
+    local st = ui.store
+    ui.storeCancelRequest(false)
+    st.errorMsg = nil
+    st.page = pageNum or 1
+    st.selectedRow = 1
+    st.scrollTop = 1
+    anim.listInit = false
+
+    local cacheKey = path
+    if (not forceRefresh) and st.cache[cacheKey] then
+        local cached = st.cache[cacheKey]
+        st.items = cached.items
+        st.totalCount = cached.totalCount
+        st.nextPath = cached.nextPath
+        st.prevPath = cached.prevPath
+        st.status = ""
+        st.detail = ""
+        isDirty = true
+        wakeDisplay()
+        return
+    end
+
+    st.items = {}
+    st.totalCount = 0
+    st.nextPath = nil
+    st.prevPath = nil
+    st.status = "Connecting to Project Gutenberg..."
+    st.detail = label or "Loading catalog"
+    st.pendingReq = {
+        host = "gutendex.com",
+        port = nil,
+        ssl = true,
+        path = path,
+        reason = "Browse Project Gutenberg catalog",
+        mode = "catalog",
+        cacheKey = cacheKey,
+    }
+    wakeDisplay()
+end
+
+function ui.storeSelectTab(idx, forceRefresh)
+    local st = ui.store
+    local total = #ui.storeTabs
+    local clamped = ((idx - 1) % total) + 1
+    st.tabIdx = clamped
+    st.detailBook = nil
+    st.detailError = nil
+    st.detailStatus = ""
+    local tab = ui.storeTabs[clamped]
+    if tab.isSearch then
+        if #st.searchQuery > 0 then
+            local qPath = "/books/?languages=en&mime_type=application%2Fepub&search=" .. ui.netUrlEncode(st.searchQuery)
+            ui.storeQueueCatalog(qPath, 1, 'Searching "' .. st.searchQuery .. '"', forceRefresh)
+        else
+            ui.storeCancelRequest(false)
+            st.items = {}
+            st.totalCount = 0
+            st.nextPath = nil
+            st.prevPath = nil
+            st.page = 1
+            st.selectedRow = 1
+            st.scrollTop = 1
+            st.errorMsg = nil
+            st.status = ""
+            st.detail = ""
+            anim.listInit = false
+            wakeDisplay()
+        end
+    else
+        ui.storeQueueCatalog(tab.path, 1, "Loading " .. tab.label .. "...", forceRefresh)
+    end
+end
+
+function ui.storePromptSearch()
+    keyboardPrompt.active = true
+    keyboardPrompt.title = "Search Gutenberg"
+    keyboardPrompt.hint = "Title or author (70,000+ books)"
+    pd.keyboard.textChangedCallback = function()
+        isDirty = true
+    end
+    pd.keyboard.keyboardWillHideCallback = function(pressedOK)
+        keyboardPrompt.active = false
+        pd.keyboard.textChangedCallback = nil
+        if pressedOK then
+            local q = gsub(pd.keyboard.text or "", "^%s*(.-)%s*$", "%1")
+            ui.store.searchQuery = q
+            ui.store.tabIdx = #ui.storeTabs
+            if #q > 0 then
+                local qPath = "/books/?languages=en&mime_type=application%2Fepub&search=" .. ui.netUrlEncode(q)
+                ui.storeQueueCatalog(qPath, 1, 'Searching "' .. q .. '"', true)
+            else
+                ui.storeSelectTab(#ui.storeTabs, false)
+            end
+        end
+        wakeDisplay()
+    end
+    pd.keyboard.show(ui.store.searchQuery or "")
+    wakeDisplay()
+end
+
+function ui.storeStartDownload(item)
+    if not item then return end
+    local st = ui.store
+    local epubUrl = item.epubUrl or ("https://www.gutenberg.org/cache/epub/" .. tostring(item.id) .. "/pg" .. tostring(item.id) .. "-images.epub")
+    local host, port, ssl, path = ui.netParseUrl(epubUrl, "www.gutenberg.org", nil, true)
+    if not host or not path or not ui.netIsAllowedHost(host) then
+        st.detailError = "Invalid EPUB download address."
+        isDirty = true
+        return
+    end
+    st.destPath = item.destPath or ui.storeBuildFilename(item.title, item.author, item.id)
+    st.detailError = nil
+    st.detailStatus = "Connecting to gutenberg.org..."
+    st.pendingReq = {
+        host = host,
+        port = port,
+        ssl = ssl,
+        path = path,
+        reason = "Download public-domain EPUB book",
+        mode = "epub",
+    }
+    wakeDisplay()
+end
+
+function ui.openStore()
+    clearHoldStates()
+    if ui.trimCoverCaches then ui.trimCoverCaches() end
+    ui.store.returnTabIdx = (currentTabIdx ~= -2) and currentTabIdx or 0
+    ui.store.detailBook = nil
+    ui.store.detailError = nil
+    ui.store.detailStatus = ""
+    scene = SCENE_STORE
+    activeModal = MODAL_NONE
+    setupMenus()
+    if not ui.netHasApi() then
+        ui.store.errorMsg = "Requires Playdate OS 2.7 or newer."
+        ui.store.items = {}
+        wakeDisplay()
+        return
+    end
+    ui.storeSelectTab(ui.store.tabIdx or 1, false)
+end
+
+function ui.storeGetRows()
+    local st = ui.store
+    local rows = {}
+    local tab = ui.storeTabs[st.tabIdx]
+    if tab and tab.isSearch then
+        local lbl = (#st.searchQuery > 0)
+            and ('Search: "' .. sanitizeDisplayText(st.searchQuery) .. '"')
+            or "Search by title or author..."
+        insert(rows, { kind = "searchPrompt", label = lbl })
+    end
+    if st.prevPath then
+        insert(rows, { kind = "prevPage", label = "<- Previous Page (Pg " .. max(1, st.page - 1) .. ")" })
+    end
+    for i = 1, #st.items do
+        insert(rows, { kind = "book", book = st.items[i] })
+    end
+    if st.nextPath then
+        insert(rows, { kind = "nextPage", label = "Next Page (Pg " .. (st.page + 1) .. ") ->" })
+    end
+    return rows
+end
+
+function ui.storeMoveSelection(nextRow)
+    local rows = ui.storeGetRows()
+    local total = #rows
+    if total == 0 then return end
+    local st = ui.store
+    local clamped = max(1, min(total, nextRow))
+    local prevScroll = st.scrollTop
+    st.selectedRow = clamped
+    local visRows = 4
+    if st.selectedRow < st.scrollTop then
+        st.scrollTop = st.selectedRow
+    elseif st.selectedRow > st.scrollTop + visRows - 1 then
+        st.scrollTop = st.selectedRow - visRows + 1
+    end
+    st.scrollTop = max(1, min(st.scrollTop, max(1, total - visRows + 1)))
+    local targetY = 40 + (st.selectedRow - st.scrollTop) * 44
+    if prevScroll == st.scrollTop then
+        startTween(anim.listSelY, evalTween(anim.listSelY, pd.getCurrentTimeMilliseconds()), targetY, 120)
+    else
+        snapTween(anim.listSelY, targetY)
+    end
+    wakeDisplay()
+end
+
+function ui.storeParseCatalogJson(body)
+    collectgarbage("collect")
+    local okDec, parsed = pcall(json.decode, body or "")
+    if not okDec or type(parsed) ~= "table" or type(parsed.results) ~= "table" then
+        return nil
+    end
+    local items = {}
+    for i = 1, #parsed.results do
+        local r = parsed.results[i]
+        if type(r) == "table" and tonumber(r.id) and type(r.title) == "string" then
+            local id = floor(tonumber(r.id))
+            local title = sanitizeDisplayText(gsub(r.title, "[\r\n]+", " "))
+            local rawAuthor = ""
+            if type(r.authors) == "table" and r.authors[1] and r.authors[1].name then
+                rawAuthor = tostring(r.authors[1].name)
+            end
+            local author = ui.storeFormatAuthor(rawAuthor)
+            local lang = "EN"
+            if type(r.languages) == "table" and r.languages[1] then
+                lang = string.upper(tostring(r.languages[1]))
+            end
+            local epubUrl = nil
+            if type(r.formats) == "table" then
+                epubUrl = r.formats["application/epub+zip"]
+            end
+            if type(epubUrl) ~= "string" or #epubUrl == 0 then
+                epubUrl = "https://www.gutenberg.org/cache/epub/" .. tostring(id) .. "/pg" .. tostring(id) .. "-images.epub"
+            end
+            local tags = {}
+            local srcList = (type(r.bookshelves) == "table" and #r.bookshelves > 0) and r.bookshelves or r.subjects
+            if type(srcList) == "table" then
+                for j = 1, min(3, #srcList) do
+                    local rawTag = tostring(srcList[j] or "")
+                    rawTag = gsub(rawTag, "^Browsing:%s*", "")
+                    rawTag = gsub(rawTag, "%s*%-%-%s*.*$", "")
+                    rawTag = gsub(rawTag, "^%s*(.-)%s*$", "%1")
+                    if #rawTag > 0 and #rawTag <= 34 then
+                        insert(tags, sanitizeDisplayText(rawTag))
+                    end
+                end
+            end
+            insert(items, {
+                id = id,
+                title = title,
+                author = author,
+                downloads = tonumber(r.download_count) or 0,
+                lang = lang,
+                tags = tags,
+                epubUrl = epubUrl,
+                destPath = ui.storeBuildFilename(title, author, id),
+            })
+        end
+    end
+
+    local nextPath, prevPath = nil, nil
+    if type(parsed.next) == "string" and #parsed.next > 0 then
+        local nh, _, _, np = ui.netParseUrl(parsed.next, "gutendex.com", nil, true)
+        if nh and np and ui.netIsAllowedHost(nh) then nextPath = np end
+    end
+    if type(parsed.previous) == "string" and #parsed.previous > 0 then
+        local ph, _, _, pp = ui.netParseUrl(parsed.previous, "gutendex.com", nil, true)
+        if ph and pp and ui.netIsAllowedHost(ph) then prevPath = pp end
+    end
+    local totalCount = tonumber(parsed.count) or #items
+    parsed = nil
+    collectgarbage("collect")
+    return {
+        items = items,
+        totalCount = totalCount,
+        nextPath = nextPath,
+        prevPath = prevPath,
+    }
+end
+
+function ui.storeLaunchRequest(host, port, ssl, path, reason, mode, cacheKey)
+    local st = ui.store
+    ui.storeCleanupConn(false)
+    if not ui.netIsAllowedHost(host) then
+        st.busy = false
+        st.mode = nil
+        if mode == "epub" then
+            st.detailError = "Blocked untrusted host."
+        else
+            st.errorMsg = "Blocked untrusted host."
+        end
+        isDirty = true
+        return
+    end
+
+    st.busy = true
+    st.mode = mode
+    st.httpStatus = 0
+    st.bytesReceived = 0
+    st.bytesTotal = 0
+    st.chunks = (mode == "catalog") and {} or nil
+    st.headProbe = ""
+    st.curHost = host
+    st.curPort = port
+    st.curSsl = ssl
+    st.curReason = reason
+    st.curCacheKey = cacheKey
 
     if not ui.netHasApi() then
-        nt.busy = false
-        nt.status = "Network API unavailable."
-        nt.detail = "Requires Playdate OS 2.7 or newer."
+        st.busy = false
+        st.mode = nil
+        st.errorMsg = "Requires Playdate OS 2.7 or newer."
         isDirty = true
         return
     end
 
     local okNew, connOrErr = pcall(pd.network.http.new, host, port, ssl, reason)
     if not okNew or not connOrErr then
-        nt.busy = false
-        nt.status = "Access denied or failed."
-        nt.detail = sanitizeDisplayText(tostring(connOrErr or "Allow access in Playdate prompt."))
+        st.busy = false
+        st.mode = nil
+        local msg = sanitizeDisplayText(tostring(connOrErr or "Allow Wi-Fi access in Playdate prompt."))
+        if mode == "epub" then st.detailError = msg else st.errorMsg = msg end
         isDirty = true
         return
     end
 
     local conn = connOrErr
-    nt.conn = conn
+    st.conn = conn
     if conn.setConnectTimeout then conn:setConnectTimeout(15) end
-    if conn.setReadTimeout then conn:setReadTimeout(20) end
+    if conn.setReadTimeout then conn:setReadTimeout(25) end
     if conn.setReadBufferSize then conn:setReadBufferSize(16 * 1024) end
     if conn.setKeepAlive then conn:setKeepAlive(false) end
 
     local function drainAvailable()
-        if not nt.conn or nt.conn ~= conn then return end
+        if not st.conn or st.conn ~= conn then return end
         local avail = (conn.getBytesAvailable and conn:getBytesAvailable()) or 0
         while avail > 0 do
             local toRead = min(avail, 8192)
             local data = conn:read(toRead)
             if not data or #data == 0 then break end
-            nt.bytesReceived = nt.bytesReceived + #data
-            if nt.httpStatus == 200 then
-                if nt.mode == "epub" then
-                    if #nt.headProbe < 4 then
-                        nt.headProbe = nt.headProbe .. sub(data, 1, 4 - #nt.headProbe)
+            st.bytesReceived = st.bytesReceived + #data
+            if st.httpStatus == 200 then
+                if st.mode == "epub" then
+                    if #st.headProbe < 4 then
+                        st.headProbe = st.headProbe .. sub(data, 1, 4 - #st.headProbe)
                     end
-                    if nt.dlFile then
-                        nt.dlFile:write(data)
+                    if st.dlFile then
+                        st.dlFile:write(data)
                     end
-                elseif nt.mode == "json" and nt.chunks and nt.bytesReceived <= 64 * 1024 then
-                    insert(nt.chunks, data)
+                elseif st.mode == "catalog" and st.chunks and st.bytesReceived <= 256 * 1024 then
+                    insert(st.chunks, data)
                 end
             end
             avail = (conn.getBytesAvailable and conn:getBytesAvailable()) or 0
         end
         if conn.getProgress then
             local rcv, tot = conn:getProgress()
-            if rcv and rcv > nt.bytesReceived then nt.bytesReceived = rcv end
-            if tot and tot > 0 then nt.bytesTotal = tot end
+            if rcv and rcv > st.bytesReceived then st.bytesReceived = rcv end
+            if tot and tot > 0 then st.bytesTotal = tot end
         end
     end
 
     conn:setHeadersReadCallback(function()
-        if nt.conn ~= conn then return end
-        nt.httpStatus = (conn.getResponseStatus and conn:getResponseStatus()) or 0
+        if st.conn ~= conn then return end
+        st.httpStatus = (conn.getResponseStatus and conn:getResponseStatus()) or 0
         if conn.getProgress then
             local _, tot = conn:getProgress()
-            if tot and tot > 0 then nt.bytesTotal = tot end
+            if tot and tot > 0 then st.bytesTotal = tot end
         end
-        if nt.httpStatus == 301 or nt.httpStatus == 302 or nt.httpStatus == 303 or nt.httpStatus == 307 or nt.httpStatus == 308 then
+        if st.httpStatus == 301 or st.httpStatus == 302 or st.httpStatus == 303 or st.httpStatus == 307 or st.httpStatus == 308 then
             local loc = nil
             local hdrs = conn.getResponseHeaders and conn:getResponseHeaders()
             if type(hdrs) == "table" then
@@ -5727,123 +6138,137 @@ function ui.netLaunchRequest(host, port, ssl, path, reason, mode)
                     end
                 end
             end
-            if loc and nt.redirects < 3 then
-                local rHost, rPort, rSsl, rPath = ui.netParseUrl(loc, nt.curHost, nt.curPort, nt.curSsl)
-                if rHost and rPath then
-                    nt.redirects = nt.redirects + 1
-                    nt.status = format("Redirect %d -> %s", nt.httpStatus, rHost)
-                    nt.detail = "Following redirect..."
-                    nt.pendingRedirect = {
+            if loc and st.redirects < 5 then
+                local rHost, rPort, rSsl, rPath = ui.netParseUrl(loc, st.curHost, st.curPort, st.curSsl)
+                if rHost and rPath and ui.netIsAllowedHost(rHost) then
+                    st.redirects = st.redirects + 1
+                    if st.mode == "epub" then
+                        st.detailStatus = "Following mirror redirect..."
+                    else
+                        st.detail = "Following redirect..."
+                    end
+                    st.pendingRedirect = {
                         host = rHost,
                         port = rPort,
                         ssl = rSsl,
                         path = rPath,
-                        reason = nt.curReason,
-                        mode = nt.mode,
+                        reason = st.curReason,
+                        mode = st.mode,
+                        cacheKey = st.curCacheKey,
                     }
-                    ui.netCleanupConn(false)
+                    ui.storeCleanupConn(false)
                     isDirty = true
                     return
                 end
             end
-        elseif nt.httpStatus == 200 and nt.mode == "epub" then
+        elseif st.httpStatus == 200 and st.mode == "epub" then
             if not pd.file.isdir("books") then pd.file.mkdir("books") end
-            if pd.file.exists(nt.tmpPath) then pd.file.delete(nt.tmpPath) end
-            nt.dlFile = pd.file.open(nt.tmpPath, pd.file.kFileWrite)
-            if not nt.dlFile then
-                ui.cancelNetTest(false)
-                nt.status = "Disk write failed."
-                nt.detail = "Could not open books/.dl_test.tmp"
+            if pd.file.exists(st.tmpPath) then pd.file.delete(st.tmpPath) end
+            st.dlFile = pd.file.open(st.tmpPath, pd.file.kFileWrite)
+            if not st.dlFile then
+                ui.storeCancelRequest(false)
+                st.detailError = "Disk write failed (books/)."
                 isDirty = true
                 return
             end
-            nt.status = "Downloading Alice EPUB..."
-            if nt.bytesTotal > 0 then
-                nt.detail = format("0 / %d KB", max(1, floor((nt.bytesTotal + 512) / 1024)))
+            if st.bytesTotal > 0 then
+                st.detailStatus = format("Downloading 0 / %d KB...", max(1, floor((st.bytesTotal + 512) / 1024)))
             else
-                nt.detail = "Streaming to flash..."
+                st.detailStatus = "Streaming EPUB to flash..."
             end
-        else
-            nt.status = format("HTTP %d from %s", nt.httpStatus, host)
+        elseif st.httpStatus == 200 and st.mode == "catalog" then
+            st.status = "Receiving catalog..."
         end
         isDirty = true
     end)
 
     conn:setRequestCallback(function()
-        if nt.conn ~= conn then return end
+        if st.conn ~= conn then return end
         drainAvailable()
         local nowMs = pd.getCurrentTimeMilliseconds()
-        if nowMs - nt.lastPaintMs >= 120 then
-            nt.lastPaintMs = nowMs
-            local sec = (nowMs - nt.startedMs) / 1000
-            if nt.mode == "epub" and nt.httpStatus == 200 then
-                local kb = floor(nt.bytesReceived / 1024)
-                if nt.bytesTotal > 0 then
-                    local totKb = max(1, floor((nt.bytesTotal + 512) / 1024))
-                    nt.detail = format("%d / %d KB · %.1fs", kb, totKb, sec)
+        if nowMs - st.lastPaintMs >= 120 then
+            st.lastPaintMs = nowMs
+            local sec = (nowMs - st.startedMs) / 1000
+            local kb = floor(st.bytesReceived / 1024)
+            if st.mode == "epub" and st.httpStatus == 200 then
+                if st.bytesTotal > 0 then
+                    local totKb = max(1, floor((st.bytesTotal + 512) / 1024))
+                    st.detailStatus = format("Downloading %d / %d KB · %.1fs", kb, totKb, sec)
                 else
-                    nt.detail = format("%d KB received · %.1fs", kb, sec)
+                    st.detailStatus = format("Downloading %d KB · %.1fs", kb, sec)
                 end
+            elseif st.mode == "catalog" then
+                st.detail = format("%d KB received · %.1fs", kb, sec)
             end
             isDirty = true
         end
     end)
 
     conn:setRequestCompleteCallback(function()
-        if nt.conn ~= conn then return end
+        if st.conn ~= conn then return end
         drainAvailable()
         local errStr = conn.getError and conn:getError()
-        local statusCode = nt.httpStatus
-        local received = nt.bytesReceived
-        local elapsed = (pd.getCurrentTimeMilliseconds() - nt.startedMs) / 1000
-        local modeDone = nt.mode
-        local body = (modeDone == "json" and nt.chunks) and table.concat(nt.chunks) or nil
-        local head4 = nt.headProbe
+        local statusCode = st.httpStatus
+        local received = st.bytesReceived
+        local elapsed = (pd.getCurrentTimeMilliseconds() - st.startedMs) / 1000
+        local modeDone = st.mode
+        local cKey = st.curCacheKey
+        local body = (modeDone == "catalog" and st.chunks) and table.concat(st.chunks) or nil
+        local head4 = st.headProbe
 
-        ui.netCleanupConn(false)
-        nt.busy = false
-        nt.mode = nil
+        ui.storeCleanupConn(false)
+        st.busy = false
+        st.mode = nil
 
         if errStr and #tostring(errStr) > 0 then
-            if modeDone == "epub" and pd.file.exists(nt.tmpPath) then pd.file.delete(nt.tmpPath) end
-            nt.status = format("Error (HTTP %d, %.1fs)", statusCode, elapsed)
-            nt.detail = sanitizeDisplayText(tostring(errStr))
+            if modeDone == "epub" and pd.file.exists(st.tmpPath) then pd.file.delete(st.tmpPath) end
+            local msg = sanitizeDisplayText(tostring(errStr))
+            if modeDone == "epub" then st.detailError = msg else st.errorMsg = msg end
         elseif statusCode ~= 200 then
-            if modeDone == "epub" and pd.file.exists(nt.tmpPath) then pd.file.delete(nt.tmpPath) end
-            nt.status = format("Unexpected HTTP %d", statusCode)
-            nt.detail = format("%d bytes in %.1fs", received, elapsed)
-        elseif modeDone == "json" then
-            local okDec, parsed = pcall(json.decode, body or "")
-            if okDec and type(parsed) == "table" and parsed.title then
-                local auth = "Unknown"
-                if type(parsed.authors) == "table" and parsed.authors[1] and parsed.authors[1].name then
-                    auth = tostring(parsed.authors[1].name)
+            if modeDone == "epub" and pd.file.exists(st.tmpPath) then pd.file.delete(st.tmpPath) end
+            local msg = format("Server returned HTTP %d.", statusCode)
+            if modeDone == "epub" then st.detailError = msg else st.errorMsg = msg end
+        elseif modeDone == "catalog" then
+            local parsed = ui.storeParseCatalogJson(body)
+            body = nil
+            if parsed then
+                st.items = parsed.items
+                st.totalCount = parsed.totalCount
+                st.nextPath = parsed.nextPath
+                st.prevPath = parsed.prevPath
+                st.selectedRow = 1
+                st.scrollTop = 1
+                anim.listInit = false
+                st.errorMsg = nil
+                if cKey then
+                    if not st.cache[cKey] then
+                        insert(st.cacheOrder, cKey)
+                        while #st.cacheOrder > 8 do
+                            local oldK = remove(st.cacheOrder, 1)
+                            if oldK then st.cache[oldK] = nil end
+                        end
+                    end
+                    st.cache[cKey] = parsed
                 end
-                nt.status = format("OK! 200 · %d B · %.1fs", received, elapsed)
-                nt.detail = sanitizeDisplayText(tostring(parsed.title) .. " — " .. auth)
             else
-                nt.status = format("HTTP 200 (%d B), JSON failed", received)
-                nt.detail = format("Elapsed %.1fs", elapsed)
+                st.errorMsg = "Could not parse catalog response."
             end
         elseif modeDone == "epub" then
             local isZip = (#head4 >= 4 and byte(head4, 1) == 80 and byte(head4, 2) == 75 and byte(head4, 3) == 3 and byte(head4, 4) == 4)
-            if isZip and received > 1024 and pd.file.exists(nt.tmpPath) then
-                if pd.file.exists(nt.destPath) then pd.file.delete(nt.destPath) end
-                local renamed = pd.file.rename(nt.tmpPath, nt.destPath)
+            if isZip and received > 1024 and pd.file.exists(st.tmpPath) and st.destPath then
+                if pd.file.exists(st.destPath) then pd.file.delete(st.destPath) end
+                local renamed = pd.file.rename(st.tmpPath, st.destPath)
                 if renamed then
-                    ui.cover.scanDone = false
                     scanBooks()
-                    nt.status = format("Saved EPUB (%d KB · %.1fs)", max(1, floor(received / 1024)), elapsed)
-                    nt.detail = "Alice added! Press [B] to view shelf."
+                    st.detailError = nil
+                    st.detailStatus = format("Saved (%d KB · %.1fs)! Press [A] to Read.", max(1, floor(received / 1024)), elapsed)
                 else
-                    pd.file.delete(nt.tmpPath)
-                    nt.status = "Rename failed."
-                    nt.detail = "Downloaded OK but could not move file."
+                    pd.file.delete(st.tmpPath)
+                    st.detailError = "Could not save EPUB to books/."
                 end
             else
-                if pd.file.exists(nt.tmpPath) then pd.file.delete(nt.tmpPath) end
-                nt.status = "Invalid EPUB payload."
-                nt.detail = format("Got %d bytes (not a ZIP/EPUB).", received)
+                if pd.file.exists(st.tmpPath) then pd.file.delete(st.tmpPath) end
+                st.detailError = "Download was not a valid EPUB file."
             end
         end
         isDirty = true
@@ -5852,104 +6277,231 @@ function ui.netLaunchRequest(host, port, ssl, path, reason, mode)
 
     local okGet, getErr = conn:get(path)
     if not okGet then
-        ui.netCleanupConn(true)
-        nt.busy = false
-        nt.mode = nil
-        nt.status = "Request failed to start."
-        nt.detail = sanitizeDisplayText(tostring(getErr or "Check Wi-Fi connection."))
+        ui.storeCleanupConn(true)
+        st.busy = false
+        st.mode = nil
+        local msg = sanitizeDisplayText(tostring(getErr or "Check Wi-Fi connection."))
+        if mode == "epub" then st.detailError = msg else st.errorMsg = msg end
     end
     isDirty = true
 end
 
-function ui.stepNetTest(now)
-    local nt = ui.netTest
-    if nt.pendingRedirect then
-        local r = nt.pendingRedirect
-        nt.pendingRedirect = nil
-        ui.netLaunchRequest(r.host, r.port, r.ssl, r.path, r.reason, r.mode)
+function ui.stepStore(now)
+    local st = ui.store
+    if st.pendingRedirect then
+        local r = st.pendingRedirect
+        st.pendingRedirect = nil
+        ui.storeLaunchRequest(r.host, r.port, r.ssl, r.path, r.reason, r.mode, r.cacheKey)
         return
     end
-    if not nt.pendingRun then return end
-    local choice = nt.pendingRun
-    nt.pendingRun = nil
-    nt.startedMs = now
-    nt.lastPaintMs = now
-    nt.redirects = 0
-
-    if choice == 1 then
-        nt.status = "Connecting to gutendex.com..."
-        nt.detail = "Fetching Book #11 JSON metadata"
-        isDirty = true
-        ui.netLaunchRequest("gutendex.com", nil, true, "/books/11/", "Test Project Gutenberg catalog API", "json")
-    elseif choice == 2 then
-        nt.status = "Connecting to gutenberg.org..."
-        nt.detail = "Streaming Alice EPUB to flash"
-        isDirty = true
-        ui.netLaunchRequest("www.gutenberg.org", nil, true, "/cache/epub/11/pg11-images.epub", "Download public-domain EPUB book", "epub")
-    elseif choice == 3 then
-        ui.cancelNetTest(true)
-        nt.status = "Wi-Fi shutdown requested."
-        nt.detail = "Status: " .. ui.netWifiLabel()
-        isDirty = true
+    if st.pendingReq then
+        local r = st.pendingReq
+        st.pendingReq = nil
+        st.startedMs = now
+        st.lastPaintMs = now
+        st.redirects = 0
+        ui.storeLaunchRequest(r.host, r.port, r.ssl, r.path, r.reason, r.mode, r.cacheKey)
     end
 end
 
-function ui.drawNetTestModal(now)
-    local nt = ui.netTest
-    local my = floor(evalTween(anim.modalY, now))
-    ui.drawCard(22, 14 + my, 356, 212)
+function ui.drawStoreDetailCard(now)
+    local st = ui.store
+    local item = st.detailBook
+    if not item then return end
 
-    setUiFont()
-    gfx.drawText("*Network Test (Alpha)*", 34, 22 + my)
-    setUiMetaFont()
-    gfx.drawTextAligned("Wi-Fi: " .. ui.netWifiLabel(), 366, 24 + my, kTextAlignment.right)
-    gfx.drawLine(34, 45 + my, 366, 45 + my)
-
-    local options = {
-        "1. Test Gutendex API (JSON)",
-        "2. Download Alice EPUB (~180 KB)",
-        "3. Turn Wi-Fi Off",
-    }
-    local yStart = 52
-    local rowPitch = 25
-    local rowH = 23
     gfx.setColor(gfx.kColorBlack)
-    for i = 1, #options do
-        local ry = yStart + (i - 1) * rowPitch + my
-        local lbl = (i == nt.selected) and ("*" .. options[i] .. "*") or options[i]
-        ui.drawRowText(lbl, 40, ry, rowH)
-        if i == nt.selected then
-            gfx.setColor(gfx.kColorXOR)
-            gfx.fillRoundRect(34, ry, 332, rowH, 4)
-            gfx.setColor(gfx.kColorBlack)
-        end
-    end
+    gfx.setDitherPattern(0.55, gfx.image.kDitherTypeBayer4x4)
+    gfx.fillRect(0, 0, SCREEN_W, SCREEN_H)
+    gfx.setColor(gfx.kColorBlack)
 
-    -- Status readout box + optional progress bar
-    local boxY = 132 + my
-    gfx.drawRoundRect(34, boxY, 332, 62, 4)
+    local my = floor(evalTween(anim.modalY, now))
+    ui.drawCard(20, 14 + my, 360, 212)
+
+    -- Book Title & Author
+    setUiFont()
+    gfx.drawTextInRect("*" .. item.title .. "*", 32, 22 + my, 336, 40, nil, "...")
     setUiMetaFont()
-    gfx.drawTextInRect(sanitizeDisplayText(nt.status or ""), 42, boxY + 6, 316, 18, nil, "...")
-    gfx.drawTextInRect(sanitizeDisplayText(nt.detail or ""), 42, boxY + 24, 316, 18, nil, "...")
+    gfx.drawTextInRect(item.author or "Unknown Author", 32, 62 + my, 336, 18, nil, "...")
+    gfx.drawLine(32, 82 + my, 368, 82 + my)
 
-    if nt.busy and nt.mode == "epub" then
-        local barX = 42
-        local barY = boxY + 46
-        local barW = 316
-        gfx.drawRect(barX, barY, barW, 8)
-        if nt.bytesTotal > 0 then
-            local pct = max(0, min(1, nt.bytesReceived / nt.bytesTotal))
+    -- Catalog metadata + subjects/bookshelves
+    local metaLine = format("PG #%d · %s · %s downloads", item.id, item.lang or "EN", ui.storeFormatCount(item.downloads))
+    gfx.drawTextInRect(metaLine, 32, 88 + my, 336, 18, nil, "...")
+    local tagStr = (item.tags and #item.tags > 0) and table.concat(item.tags, " · ") or "Public Domain Classic"
+    gfx.drawTextInRect(tagStr, 32, 108 + my, 336, 32, nil, "...")
+
+    -- Action / Download progress box
+    local boxY = 144 + my
+    gfx.drawRoundRect(32, boxY, 336, 52, 4)
+    local installed = ui.storeFindInstalledBook(item)
+    local isDownloading = st.busy and st.mode == "epub"
+    if isDownloading then
+        gfx.drawTextInRect(sanitizeDisplayText(st.detailStatus or "Downloading EPUB..."), 40, boxY + 6, 320, 18, nil, "...")
+        local barX, barY, barW = 40, boxY + 30, 320
+        gfx.drawRect(barX, barY, barW, 10)
+        if st.bytesTotal > 0 then
+            local pct = max(0, min(1, st.bytesReceived / st.bytesTotal))
             local fw = floor((barW - 2) * pct)
-            if fw > 0 then gfx.fillRect(barX + 1, barY + 1, fw, 6) end
+            if fw > 0 then gfx.fillRect(barX + 1, barY + 1, fw, 8) end
         else
             local pulse = floor(((now / 16) % max(1, barW - 44)))
-            gfx.fillRect(barX + 1 + pulse, barY + 1, 40, 6)
+            gfx.fillRect(barX + 1 + pulse, barY + 1, 40, 8)
         end
+    elseif st.detailError then
+        gfx.drawTextInRect("Error: " .. sanitizeDisplayText(st.detailError), 40, boxY + 8, 320, 18, nil, "...")
+        ui.drawRichText("Press [A] to retry download.", 40, boxY + 28, kTextAlignment.left)
+    elseif installed then
+        local msg = (#(st.detailStatus or "") > 0) and st.detailStatus or "In your Folio library."
+        gfx.drawTextInRect(sanitizeDisplayText(msg), 40, boxY + 8, 320, 18, nil, "...")
+        ui.drawRichText("Press [A] to open & start reading.", 40, boxY + 28, kTextAlignment.left)
+    else
+        gfx.drawTextInRect("Free Public-Domain EPUB", 40, boxY + 8, 320, 18, nil, "...")
+        gfx.drawTextInRect("Saves to books/ for offline reading.", 40, boxY + 28, 320, 18, nil, "...")
     end
 
-    local hint = nt.busy and "[B] Cancel Download" or "[U/D] Pick · [A] Run · [B] Close"
-    ui.drawRichText(hint, SCREEN_W / 2, 202 + my, kTextAlignment.center)
+    local hint = isDownloading and "[B] Cancel Download"
+        or (installed and "[A] Read Now · [B] Back" or "[A] Download EPUB · [B] Back")
+    ui.drawRichText(hint, SCREEN_W / 2, 203 + my, kTextAlignment.center)
     setUiFont()
+end
+
+function ui.drawStore(now)
+    local st = ui.store
+    gfx.clear(gfx.kColorWhite)
+    gfx.setColor(gfx.kColorBlack)
+
+    -- Top Header (18px): Title + Wi-Fi/Page status
+    setUiMetaFont()
+    gfx.drawText("*Gutenberg Store*", 12, 2)
+    local rightStatus
+    if st.totalCount > 0 and not st.busy then
+        rightStatus = format("Pg %d · %s", st.page, ui.netWifiLabel())
+    else
+        rightStatus = "Wi-Fi: " .. ui.netWifiLabel()
+    end
+    gfx.drawTextAligned(rightStatus, SCREEN_W - 12, 2, kTextAlignment.right)
+
+    -- Category Tab Strip (y = 19..37)
+    local tx = 10
+    for i = 1, #ui.storeTabs do
+        local tab = ui.storeTabs[i]
+        local isSel = (i == st.tabIdx)
+        local lbl = isSel and ("*" .. tab.label .. "*") or tab.label
+        local tw = uiMetaFont:getTextWidth(tab.label) + 12
+        if isSel then
+            gfx.fillRoundRect(tx, 19, tw, 17, 3)
+            gfx.setImageDrawMode(gfx.kDrawModeFillWhite)
+            gfx.drawText(lbl, tx + 6, 19)
+            gfx.setImageDrawMode(gfx.kDrawModeCopy)
+        else
+            gfx.drawText(lbl, tx + 6, 19)
+        end
+        tx = tx + tw + 3
+    end
+    gfx.drawLine(0, 38, SCREEN_W, 38)
+
+    local rows = ui.storeGetRows()
+    local activeTab = ui.storeTabs[st.tabIdx]
+
+    -- Main Body (y = 40..216)
+    if st.busy and st.mode == "catalog" then
+        setUiFont()
+        gfx.drawTextAligned("*" .. sanitizeDisplayText(st.status or "Loading...") .. "*", SCREEN_W / 2, 92, kTextAlignment.center)
+        setUiMetaFont()
+        gfx.drawTextAligned(sanitizeDisplayText(st.detail or ""), SCREEN_W / 2, 116, kTextAlignment.center)
+        local barX, barY, barW = 76, 142, 248
+        gfx.drawRoundRect(barX, barY, barW, 10, 3)
+        local pulse = floor(((now / 14) % max(1, barW - 48)))
+        gfx.fillRoundRect(barX + 2 + pulse, barY + 2, 44, 6, 2)
+    elseif st.errorMsg then
+        setUiFont()
+        gfx.drawTextAligned("*Could Not Reach Store*", SCREEN_W / 2, 86, kTextAlignment.center)
+        setUiMetaFont()
+        gfx.drawTextInRect(sanitizeDisplayText(st.errorMsg), 28, 112, 344, 40, nil, "...", kTextAlignment.center)
+        ui.drawRichText("Press [A] to retry · [B] Exit", SCREEN_W / 2, 160, kTextAlignment.center)
+    elseif #rows == 0 or (activeTab and activeTab.isSearch and #st.searchQuery == 0) then
+        if activeTab and activeTab.isSearch and #st.searchQuery == 0 then
+            setUiFont()
+            gfx.drawTextAligned("*Search Project Gutenberg*", SCREEN_W / 2, 84, kTextAlignment.center)
+            setUiMetaFont()
+            gfx.drawTextAligned("Browse 70,000+ free public-domain EPUBs.", SCREEN_W / 2, 110, kTextAlignment.center)
+            ui.drawRichText("Press [A] to type a title or author.", SCREEN_W / 2, 134, kTextAlignment.center)
+        else
+            setUiFont()
+            gfx.drawTextAligned("*No Books Found*", SCREEN_W / 2, 94, kTextAlignment.center)
+            setUiMetaFont()
+            ui.drawRichText("Try another category or press [A] to search.", SCREEN_W / 2, 122, kTextAlignment.center)
+        end
+    else
+        local visRows = 4
+        st.selectedRow = max(1, min(#rows, st.selectedRow))
+        if st.selectedRow < st.scrollTop then
+            st.scrollTop = st.selectedRow
+        elseif st.selectedRow > st.scrollTop + visRows - 1 then
+            st.scrollTop = st.selectedRow - visRows + 1
+        end
+        st.scrollTop = max(1, min(st.scrollTop, max(1, #rows - visRows + 1)))
+
+        local yStart = 40
+        local rowPitch = 44
+        local rowH = 40
+        local targetSelY = yStart + (st.selectedRow - st.scrollTop) * rowPitch
+        if not anim.listInit then
+            anim.listInit = true
+            snapTween(anim.listSelY, targetSelY)
+        end
+
+        for vis = 0, visRows - 1 do
+            local ri = st.scrollTop + vis
+            local r = rows[ri]
+            if r then
+                local y = yStart + vis * rowPitch
+                local isSel = (ri == st.selectedRow)
+                if r.kind == "book" then
+                    local b = r.book
+                    local installed = ui.storeFindInstalledBook(b) ~= nil
+                    local badge = installed and "Saved" or ui.storeFormatCount(b.downloads)
+                    local bw = uiMetaFont:getTextWidth(badge)
+                    setUiFont()
+                    gfx.drawTextInRect(isSel and ("*" .. b.title .. "*") or b.title, 16, y + 2, SCREEN_W - 44 - bw, UI_FONT_H + 2, nil, "...")
+                    setUiMetaFont()
+                    gfx.drawTextAligned(badge, SCREEN_W - 22, y + 4, kTextAlignment.right)
+                    local subTxt = b.author or "Unknown Author"
+                    if b.tags and b.tags[1] then
+                        subTxt = subTxt .. " · " .. b.tags[1]
+                    end
+                    gfx.drawTextInRect(subTxt, 16, y + 21, SCREEN_W - 42, UI_META_H + 2, nil, "...")
+                else
+                    setUiFont()
+                    local lbl = isSel and ("*" .. r.label .. "*") or r.label
+                    ui.drawRowText(lbl, 16, y, rowH)
+                end
+            end
+        end
+
+        local selY = floor(evalTween(anim.listSelY, now))
+        gfx.setColor(gfx.kColorXOR)
+        gfx.fillRoundRect(10, selY, SCREEN_W - 26, rowH, 4)
+        gfx.setColor(gfx.kColorBlack)
+
+        ui.drawScrollBar(SCREEN_W - 9, 42, 170, #rows, visRows, st.scrollTop)
+    end
+
+    -- Bottom Control Strip (20px)
+    gfx.drawLine(0, 219, SCREEN_W, 219)
+    setUiMetaFont()
+    local footerHint = (st.busy and st.mode == "catalog")
+        and "[B] Cancel"
+        or "[U/D] Browse · [L/R] Genre · [A] Open · [B] Library"
+    ui.drawRichText(footerHint, SCREEN_W / 2, 222, kTextAlignment.center)
+    setUiFont()
+
+    if st.detailBook then
+        ui.drawStoreDetailCard(now)
+    end
+    if keyboardPrompt.active then
+        ui.drawKeyboardOverlay()
+    end
 end
 
 -- Stores an in-memory jump-back anchor before any Chapter, Bookmark, or Fast Skim jump.
@@ -6382,7 +6934,7 @@ function ui.drawLibrary(now)
                 -- Row Editorial Header (20px)
                 setUiMetaFont()
                 local hdrLabel = isActiveRow and ("*" .. sanitizeDisplayText(row.label) .. "*") or sanitizeDisplayText(row.label)
-                if not row.isNewFolder then
+                if not row.isNewFolder and not row.isStore then
                     hdrLabel = hdrLabel .. " (" .. #rowBooks .. ")"
                 end
                 local hdrMaxW = (ri == 1 and not hasFilter) and 144 or 280
@@ -6411,6 +6963,38 @@ function ui.drawLibrary(now)
                     gfx.drawText("*Create a Custom Shelf*", fx + cardW + 14, fy + 22)
                     setUiMetaFont()
                     ui.drawRichText("Press [A] to name a new shelf.", fx + cardW + 14, fy + 44, kTextAlignment.left)
+                elseif row.isStore then
+                    -- Project Gutenberg Storefront shelf card
+                    local fx, fy = padX, shelfLedgeY - cardH + 6
+                    gfx.setColor(gfx.kColorBlack)
+                    if isActiveRow then
+                        gfx.fillRoundRect(fx + 2, fy, cardW, cardH - 10, 3)
+                        gfx.setColor(gfx.kColorWhite)
+                        gfx.fillRoundRect(fx, fy - 3, cardW, cardH - 10, 3)
+                        gfx.setColor(gfx.kColorBlack)
+                        gfx.setLineWidth(2)
+                        gfx.drawRoundRect(fx, fy - 3, cardW, cardH - 10, 3)
+                        gfx.setLineWidth(1)
+                    else
+                        gfx.drawRect(fx, fy, cardW, cardH - 10)
+                    end
+                    -- Classic 1-bit open-book press emblem inside card
+                    local ey = isActiveRow and (fy + 16) or (fy + 19)
+                    gfx.drawRect(fx + 14, ey, 19, 26)
+                    gfx.drawRect(fx + 35, ey, 19, 26)
+                    gfx.drawLine(fx + 18, ey + 7, fx + 29, ey + 7)
+                    gfx.drawLine(fx + 18, ey + 13, fx + 29, ey + 13)
+                    gfx.drawLine(fx + 18, ey + 19, fx + 26, ey + 19)
+                    gfx.drawLine(fx + 39, ey + 7, fx + 50, ey + 7)
+                    gfx.drawLine(fx + 39, ey + 13, fx + 50, ey + 13)
+                    gfx.drawLine(fx + 39, ey + 19, fx + 47, ey + 19)
+                    setUiMetaFont()
+                    gfx.drawTextAligned("PG", fx + floor(cardW / 2), ey + 34, kTextAlignment.center)
+                    setUiFont()
+                    gfx.drawText("*Project Gutenberg Store*", fx + cardW + 14, fy + 16)
+                    setUiMetaFont()
+                    ui.drawRichText("Browse 70,000+ free EPUBs over Wi-Fi.", fx + cardW + 14, fy + 38, kTextAlignment.left)
+                    ui.drawRichText("Press [A] to open storefront.", fx + cardW + 14, fy + 56, kTextAlignment.left)
                 elseif #rowBooks == 0 then
                     local builtInEmpty = (not hasFilter) and state.hideBuiltIn and row.tabIdx == 0
                     gfx.drawRect(padX, shelfLedgeY - 68, cardW, 64)
@@ -6470,6 +7054,12 @@ function ui.drawLibrary(now)
             gfx.drawText("*+ New Custom Shelf*", 12, stageBottom + 4)
             setUiMetaFont()
             ui.drawRichText("Press [A] to create a new shelf row.", 12, stageBottom + 23, kTextAlignment.left)
+            setUiFont()
+        elseif activeRow and activeRow.isStore then
+            setUiFont()
+            gfx.drawText("*Project Gutenberg Store*", 12, stageBottom + 4)
+            setUiMetaFont()
+            ui.drawRichText("Press [A] to browse & download free EPUBs.", 12, stageBottom + 23, kTextAlignment.left)
             setUiFont()
         elseif visibleBooks[selectedBookIdx] then
             local selBook = visibleBooks[selectedBookIdx]
@@ -6673,8 +7263,6 @@ function ui.drawLibrary(now)
         ui.drawFolderModal(now)
     elseif activeModal == MODAL_SETTINGS then
         ui.drawSettingsModal(now)
-    elseif activeModal == MODAL_NETTEST then
-        ui.drawNetTestModal(now)
     elseif activeModal == MODAL_ALERT then
         ui.drawAlertModal(now)
     elseif activeModal == MODAL_RECOVERY then
@@ -7024,8 +7612,8 @@ function pd.update()
         ui.stepBookSearch()
     end
 
-    if activeModal == MODAL_NETTEST and ui.stepNetTest then
-        ui.stepNetTest(now)
+    if scene == SCENE_STORE and ui.stepStore then
+        ui.stepStore(now)
     end
 
     if scene == SCENE_INDEXING then
@@ -7119,6 +7707,8 @@ function pd.update()
             if ui.openAnim.active then
                 ui.drawBookOpenOverlay(now)
             end
+        elseif scene == SCENE_STORE then
+            ui.drawStore(now)
         elseif scene == SCENE_READER then
             ui.drawReader(now)
         end
@@ -7165,9 +7755,44 @@ function pd.AButtonDown()
         ui.adjustSettingOption(1)
         return
     end
-    if activeModal == MODAL_NETTEST then
-        if not ui.netTest.busy then
-            ui.netTest.pendingRun = ui.netTest.selected
+    if scene == SCENE_STORE then
+        local st = ui.store
+        if st.detailBook then
+            if st.busy and st.mode == "epub" then return end
+            local installed = ui.storeFindInstalledBook(st.detailBook)
+            if installed then
+                local bookToOpen = installed
+                ui.storeClose(true)
+                openBook(bookToOpen)
+            else
+                ui.storeStartDownload(st.detailBook)
+            end
+            return
+        end
+        if st.busy then return end
+        if st.errorMsg then
+            ui.storeSelectTab(st.tabIdx, true)
+            return
+        end
+        local activeTab = ui.storeTabs[st.tabIdx]
+        if activeTab and activeTab.isSearch and #st.searchQuery == 0 then
+            ui.storePromptSearch()
+            return
+        end
+        local rows = ui.storeGetRows()
+        local chosen = rows[st.selectedRow]
+        if not chosen then return end
+        if chosen.kind == "searchPrompt" then
+            ui.storePromptSearch()
+        elseif chosen.kind == "prevPage" and st.prevPath then
+            ui.storeQueueCatalog(st.prevPath, max(1, st.page - 1), "Loading previous page...", false)
+        elseif chosen.kind == "nextPage" and st.nextPath then
+            ui.storeQueueCatalog(st.nextPath, st.page + 1, "Loading next page...", false)
+        elseif chosen.kind == "book" and chosen.book then
+            st.detailBook = chosen.book
+            st.detailError = nil
+            st.detailStatus = ""
+            startTween(anim.modalY, 14, 0, 150)
             wakeDisplay()
         end
         return
@@ -7224,12 +7849,9 @@ function pd.AButtonDown()
                         flushStateToDisk()
                         refreshVisibleBooks()
                         closeModal()
-                    elseif chosen.kind == "netTest" then
+                    elseif chosen.kind == "store" then
                         closeModal()
-                        ui.netTest.selected = 1
-                        ui.netTest.status = ui.netHasApi() and "Ready. Pick a test and press [A]." or "Requires Playdate OS 2.7+"
-                        ui.netTest.detail = "Wi-Fi: " .. ui.netWifiLabel()
-                        openModal(MODAL_NETTEST)
+                        ui.openStore()
                     elseif chosen.kind == "tutorial" then
                         closeModal()
                         tutorialStep = 1
@@ -7239,6 +7861,10 @@ function pd.AButtonDown()
                 end
             end
             closeModal()
+            return
+        end
+        if currentTabIdx == -2 then
+            ui.openStore()
             return
         end
         if currentTabIdx == #state.folders + 1 then
@@ -7307,20 +7933,30 @@ function pd.BButtonDown()
         wakeDisplay()
         return
     end
-    if activeModal == MODAL_NETTEST then
-        if ui.netTest.busy then
-            ui.cancelNetTest(false)
-            ui.netTest.status = "Cancelled."
-            ui.netTest.detail = "Wi-Fi: " .. ui.netWifiLabel()
-            wakeDisplay()
-        else
-            ui.cancelNetTest(true)
-            closeModal()
-        end
-        return
-    end
     if activeModal ~= MODAL_NONE then
         closeModal()
+        return
+    end
+    if scene == SCENE_STORE then
+        local st = ui.store
+        if st.detailBook then
+            if st.busy and st.mode == "epub" then
+                ui.storeCancelRequest(false)
+                st.detailError = "Download cancelled."
+                wakeDisplay()
+            else
+                st.detailBook = nil
+                st.detailError = nil
+                st.detailStatus = ""
+                wakeDisplay()
+            end
+        elseif st.busy then
+            ui.storeCancelRequest(false)
+            st.errorMsg = "Request cancelled."
+            wakeDisplay()
+        else
+            ui.storeClose(true)
+        end
         return
     end
     if scene == SCENE_LIBRARY then
@@ -7367,9 +8003,13 @@ function pd.upButtonDown()
         ui.moveSettingsSelection(((settingsSelectedRow - 2) % SETTINGS_ROW_COUNT) + 1)
         return
     end
-    if activeModal == MODAL_NETTEST then
-        if not ui.netTest.busy then
-            ui.netTest.selected = ((ui.netTest.selected - 2) % 3) + 1
+    if scene == SCENE_STORE then
+        local st = ui.store
+        if not st.detailBook and not st.busy then
+            local rows = ui.storeGetRows()
+            if #rows > 0 then
+                ui.storeMoveSelection(((st.selectedRow - 2) % #rows) + 1)
+            end
         end
         return
     end
@@ -7415,9 +8055,13 @@ function pd.downButtonDown()
         ui.moveSettingsSelection((settingsSelectedRow % SETTINGS_ROW_COUNT) + 1)
         return
     end
-    if activeModal == MODAL_NETTEST then
-        if not ui.netTest.busy then
-            ui.netTest.selected = (ui.netTest.selected % 3) + 1
+    if scene == SCENE_STORE then
+        local st = ui.store
+        if not st.detailBook and not st.busy then
+            local rows = ui.storeGetRows()
+            if #rows > 0 then
+                ui.storeMoveSelection((st.selectedRow % #rows) + 1)
+            end
         end
         return
     end
@@ -7460,6 +8104,12 @@ function pd.leftButtonDown()
     end
     if activeModal == MODAL_SETTINGS then
         ui.adjustSettingOption(-1)
+        return
+    end
+    if scene == SCENE_STORE and activeModal == MODAL_NONE then
+        if not ui.store.detailBook then
+            ui.storeSelectTab(ui.store.tabIdx - 1, false)
+        end
         return
     end
     if scene == SCENE_LIBRARY and activeModal == MODAL_NONE then
@@ -7515,6 +8165,12 @@ function pd.rightButtonDown()
     end
     if activeModal == MODAL_SETTINGS then
         ui.adjustSettingOption(1)
+        return
+    end
+    if scene == SCENE_STORE and activeModal == MODAL_NONE then
+        if not ui.store.detailBook then
+            ui.storeSelectTab(ui.store.tabIdx + 1, false)
+        end
         return
     end
     if scene == SCENE_LIBRARY and activeModal == MODAL_NONE then
@@ -7585,6 +8241,17 @@ function pd.cranked(change, _)
             local targetRow = max(1, min(SETTINGS_ROW_COUNT, settingsSelectedRow + ticks))
             if targetRow ~= settingsSelectedRow then
                 ui.moveSettingsSelection(targetRow)
+            end
+        end
+        return
+    end
+    if scene == SCENE_STORE then
+        local st = ui.store
+        if not st.detailBook and not st.busy then
+            local ticks = consumeMenuCrankTicks(change)
+            if ticks ~= 0 then
+                wakeDisplay()
+                ui.storeMoveSelection(st.selectedRow + ticks)
             end
         end
         return
@@ -7753,6 +8420,22 @@ setupMenus = function()
     local sysMenu = pd.getSystemMenu()
     sysMenu:removeAllMenuItems()
 
+    if scene == SCENE_STORE then
+        sysMenu:addMenuItem("Library", function()
+            ui.storeClose(true)
+        end)
+        sysMenu:addMenuItem("Search", function()
+            ui.storeCancelRequest(false)
+            ui.store.detailBook = nil
+            ui.storePromptSearch()
+        end)
+        sysMenu:addMenuItem("Refresh", function()
+            ui.store.detailBook = nil
+            ui.storeSelectTab(ui.store.tabIdx, true)
+        end)
+        return
+    end
+
     if scene == SCENE_READER then
         sysMenu:addMenuItem("Library", function()
             flushStateToDisk()
@@ -7805,14 +8488,14 @@ setupMenus = function()
 end
 
 function pd.gameWillTerminate()
-    if ui and ui.cancelNetTest and ui.netTest and (ui.netTest.busy or activeModal == MODAL_NETTEST) then
-        ui.cancelNetTest(true)
+    if ui and ui.storeCancelRequest and ui.store and (ui.store.busy or scene == SCENE_STORE) then
+        ui.storeCancelRequest(true)
     end
     flushStateToDisk()
 end
 function pd.deviceWillSleep()
-    if ui and ui.cancelNetTest and ui.netTest and ui.netTest.busy then
-        ui.cancelNetTest(true)
+    if ui and ui.storeCancelRequest and ui.store and (ui.store.busy or scene == SCENE_STORE) then
+        ui.storeCancelRequest(true)
     end
     flushStateToDisk()
 end

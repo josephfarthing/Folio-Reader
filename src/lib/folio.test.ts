@@ -927,7 +927,6 @@ test('source/main.lua stays strictly under Playdate Lua 220-local chunk limit wi
     'load',
     'run',
     'kFileRead',
-    'kFileReadData',
     'kFileWrite',
     'kFileAppend',
     'kSeekSet',
@@ -1547,8 +1546,8 @@ test('c_src/epub_bridge.c uses streaming XHTML extraction, chunked PDB finalizat
   );
 
   const pdxinfo = fs.readFileSync(path.resolve(process.cwd(), 'source/pdxinfo'), 'utf-8');
-  assert.match(pdxinfo, /version=1\.1\.4/);
-  assert.match(pdxinfo, /buildNumber=35/);
+  assert.match(pdxinfo, /version=1\.1\.6-a1/);
+  assert.match(pdxinfo, /buildNumber=37/);
 });
 
 test('parseEpubArrayBuffer extracts EPUB2 (Discworld-style) and EPUB3 footnotes, skips back-links, and round-trips through parseBookContent', async () => {
@@ -2419,13 +2418,47 @@ test('Built-in books ship with embedded 68x96 1-bit covers and support Hide Buil
     assert.ok(decoded && decoded.length === Math.ceil(68 / 8) * 96, `Playdate cover in '${file}' must decode cleanly`);
   }
 
-  // 4. Playdate Lua wires hideBuiltIn, built-in cover sentinel refresh, Book Options & Settings toggle, and empty-shelf recovery
+  // 4. Every bundled Playdate .pdb also ships a native 68x96 1-bit PNG in source/images/covers/ (instant .pdi via pdc)
   const luaSrc = fs.readFileSync(path.resolve(process.cwd(), 'source/main.lua'), 'utf-8');
+  const builtinCoverMatches = Array.from(
+    luaSrc.matchAll(/\["([^"]+\.pdb)"\]\s*=\s*"(images\/covers\/[a-z0-9_]+)"/g)
+  );
+  assert.equal(builtinCoverMatches.length, 7, 'calibre.builtinCovers must map all 7 built-in Playdate books');
+  for (const [, normName, assetPath] of builtinCoverMatches) {
+    const pngPath = path.resolve(process.cwd(), 'source', `${assetPath}.png`);
+    assert.ok(fs.existsSync(pngPath), `Missing native Playdate cover PNG for '${normName}': ${pngPath}`);
+    const pngBytes = fs.readFileSync(pngPath);
+    assert.equal(pngBytes.subarray(0, 8).toString('hex'), '89504e470d0a1a0a', `${assetPath}.png must be a valid PNG`);
+    const pngW = pngBytes.readUInt32BE(16);
+    const pngH = pngBytes.readUInt32BE(20);
+    const bitDepth = pngBytes[24];
+    const colorType = pngBytes[25];
+    assert.equal(pngW, 68, `${assetPath}.png width must be 68`);
+    assert.equal(pngH, 96, `${assetPath}.png height must be 96`);
+    assert.equal(bitDepth, 1, `${assetPath}.png must be 1-bit for Playdate pdc`);
+    assert.equal(colorType, 0, `${assetPath}.png must be grayscale color type 0`);
+  }
+
+  // 5. Playdate Lua wires native cover loading, hideBuiltIn, stale sentinel refresh, Book Options & Settings toggle, and empty-shelf recovery
   assert.ok(luaSrc.includes('hideBuiltIn = false'), 'Lua state must declare hideBuiltIn preference');
-  assert.ok(luaSrc.includes('calibre.builtinPaths') && luaSrc.includes('function calibre.isBookVisible('), 'Lua must detect and filter built-in books');
-  assert.ok(luaSrc.includes('state.builtinCoversV1'), 'Lua must clear stale empty cover sentinels for built-in books on upgrade');
+  assert.ok(luaSrc.includes('calibre.builtinCovers') && luaSrc.includes('function calibre.getBuiltinCoverAsset('), 'Lua must map native bundled cover assets for built-in books');
+  assert.ok(luaSrc.includes('local img = gfx.image.new(builtinAsset)'), 'ui.getCoverImage must load native bundled Playdate cover bitmaps directly');
+  assert.ok(luaSrc.includes('function ui.needsCoverScan('), 'Lua must detect and refresh stale empty cover sentinels when a .pdb changes');
+  assert.ok(luaSrc.includes('function calibre.isBookVisible('), 'Lua must filter built-in books when hidden');
   assert.ok(luaSrc.includes('"Built-in Books"') && luaSrc.includes('kind = "toggleBuiltIn"'), 'Lua must expose Built-in Books toggle in Display bar and Book Options');
   assert.ok(luaSrc.includes('Built-in books are hidden.'), 'Lua must offer clear empty-library recovery when built-in books are hidden');
+});
+
+test('Alpha Network Test (1.1.6-a1) feature-gates Playdate OS 2.7+ HTTP, dispatches outside input callbacks, and validates EPUB downloads', () => {
+  const luaSrc = fs.readFileSync(path.resolve(process.cwd(), 'source/main.lua'), 'utf-8');
+  assert.ok(luaSrc.includes('local MODAL_NETTEST <const>'), 'Lua must declare MODAL_NETTEST');
+  assert.ok(luaSrc.includes('kind = "netTest", label = "Network Test (Alpha)"'), 'Book Options must expose Network Test (Alpha)');
+  assert.ok(luaSrc.includes('function ui.netHasApi()'), 'Network test must feature-gate Playdate OS 2.7+ API');
+  assert.ok(luaSrc.includes('ui.stepNetTest(now)'), 'pd.update must dispatch pending network requests outside button callbacks');
+  assert.ok(luaSrc.includes('function ui.netParseUrl('), 'Network test must support manual redirect Location parsing');
+  assert.ok(luaSrc.includes('gutendex.com') && luaSrc.includes('www.gutenberg.org'), 'Network test must probe Gutendex JSON and Project Gutenberg EPUB');
+  assert.ok(luaSrc.includes('pd.network.setEnabled(false)'), 'Network test must support shutting down Wi-Fi for battery life');
+  assert.ok(luaSrc.includes('byte(head4, 1) == 80 and byte(head4, 2) == 75'), 'EPUB download test must verify ZIP magic header before renaming into books/');
 });
 
 

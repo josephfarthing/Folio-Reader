@@ -90,6 +90,7 @@ local MODAL_ALERT <const>    = 4
 local MODAL_TUTORIAL <const> = 5
 local MODAL_FOOTNOTE <const> = 6
 local MODAL_RECOVERY <const> = 7
+local MODAL_NETTEST <const>  = 8
 local TUTORIAL_STEP_COUNT <const> = 6
 local EPUB_CACHE_VERSION <const> = 6
 local LIB_SORT_AZ <const> = 1
@@ -911,7 +912,7 @@ local function updatePowerGovernor()
         isDirty = true
     end
 
-    if scene == SCENE_INDEXING or kbOpen or isHoldingB or isHoldingA or isSkimming or pendingPreRender or (ui.search and ui.search.scanning) then
+    if scene == SCENE_INDEXING or kbOpen or isHoldingB or isHoldingA or isSkimming or pendingPreRender or (ui.search and ui.search.scanning) or (ui.netTest and (ui.netTest.busy or ui.netTest.pendingRun or ui.netTest.pendingRedirect)) then
         lastInputTime = now
         setRefreshHz(ACTIVE_REFRESH_HZ)
         if kbOpen then isDirty = true end
@@ -3104,15 +3105,24 @@ do
         return rec
     end
 
-    calibre.builtinPaths = {
-        ["dracula - bram stoker.pdb"] = true,
-        ["folio user guide.pdb"] = true,
-        ["frankenstein; or, the modern prometheus - mary wollstonecraft shelley.pdb"] = true,
-        ["grimms fairy tales - jacob grimm.pdb"] = true,
-        ["middlemarch - george eliot.pdb"] = true,
-        ["moby dick; or, the whale - herman melville.pdb"] = true,
-        ["the great gatsby  - f. scott fitzgerald .pdb"] = true,
+    -- Native 1-bit Playdate covers compiled by pdc from source/images/covers/*.png
+    calibre.builtinCovers = {
+        ["dracula - bram stoker.pdb"] = "images/covers/dracula",
+        ["folio user guide.pdb"] = "images/covers/folio_user_guide",
+        ["frankenstein; or, the modern prometheus - mary wollstonecraft shelley.pdb"] = "images/covers/frankenstein",
+        ["grimms fairy tales - jacob grimm.pdb"] = "images/covers/grimms_fairy_tales",
+        ["middlemarch - george eliot.pdb"] = "images/covers/middlemarch",
+        ["moby dick; or, the whale - herman melville.pdb"] = "images/covers/moby_dick",
+        ["the great gatsby  - f. scott fitzgerald .pdb"] = "images/covers/great_gatsby",
     }
+    calibre.builtinPaths = calibre.builtinCovers
+
+    function calibre.getBuiltinCoverAsset(book)
+        if not book or not book.path then return nil end
+        if book.builtinCover then return book.builtinCover end
+        local norm = calibre.normalizePath(book.path)
+        return calibre.builtinCovers[norm] or calibre.builtinCovers[calibre.basename(norm)]
+    end
 
     function calibre.isBookVisible(book)
         return not (state.hideBuiltIn and book and book.isBuiltIn)
@@ -3140,19 +3150,8 @@ do
                         if ext5 == ".epub" or ext4 == ".pdb" or ext4 == ".txt" or ext4 == ".xtc" then
                             local ext = (ext5 == ".epub") and ".epub" or ext4
                             local normRel = calibre.normalizePath(relPath)
-                            local isBuiltIn = false
-                            if calibre.builtinPaths[normRel] then
-                                if pd.file.kFileReadData then
-                                    local df = pd.file.open(fullPath, pd.file.kFileReadData)
-                                    if df then
-                                        df:close()
-                                    else
-                                        isBuiltIn = true
-                                    end
-                                else
-                                    isBuiltIn = true
-                                end
-                            end
+                            local builtinCover = calibre.builtinCovers[normRel] or calibre.builtinCovers[lower(cleanName)]
+                            local isBuiltIn = (builtinCover ~= nil)
                             local meta = manifest.byPath[normRel] or manifest.byBase[lower(cleanName)]
                             if not meta and #relDir > 0 then
                                 meta = calibre.readSiblingOpf(relDir, opfCache)
@@ -3182,6 +3181,7 @@ do
                                 tags = tags,
                                 ext = ext,
                                 isBuiltIn = isBuiltIn,
+                                builtinCover = builtinCover,
                             })
                         end
                     end
@@ -4119,11 +4119,12 @@ end
 
 function ui.materializeCoverSidecar(book, coverObj)
     if not book or not coverObj or not coverObj.b or #coverObj.b == 0 then return end
+    if calibre.getBuiltinCoverAsset(book) then return end
     if not pd.file.isdir("cache") then pd.file.mkdir("cache") end
     local covPath = ui.getBookCoverPath(book)
     if not covPath then return end
     local existingSize = pd.file.exists(covPath) and (pd.file.getSize(covPath) or 0) or 0
-    if existingSize <= 32 then
+    if existingSize <= 64 then
         local f = pd.file.open(covPath, pd.file.kFileWrite)
         if f then
             local payload = format('{"w":%d,"h":%d,"b":"%s"}', coverObj.w, coverObj.h, coverObj.b)
@@ -4134,14 +4135,45 @@ function ui.materializeCoverSidecar(book, coverObj)
     ui.invalidateBookCover(book.path)
 end
 
-function ui.writeEmptyCoverSentinel(covPath)
+function ui.writeEmptyCoverSentinel(covPath, srcSize)
     if not covPath then return end
     if not pd.file.isdir("cache") then pd.file.mkdir("cache") end
     local f = pd.file.open(covPath, pd.file.kFileWrite)
     if f then
-        f:write('{"w":0,"h":0,"b":""}')
+        if srcSize and srcSize > 0 then
+            f:write(format('{"w":0,"h":0,"b":"","s":%d}', floor(srcSize)))
+        else
+            f:write('{"w":0,"h":0,"b":""}')
+        end
         f:close()
     end
+end
+
+function ui.needsCoverScan(book)
+    if not book or not book.path then return false end
+    if calibre.getBuiltinCoverAsset(book) then return false end
+    local covPath = ui.getBookCoverPath(book)
+    if not covPath then return false end
+    if not pd.file.exists(covPath) then return true end
+    -- Re-probe stale empty sentinels when an updated .pdb file's size changed (or lacks a size stamp)
+    if lower(book.ext or "") == ".pdb" and (pd.file.getSize(covPath) or 0) <= 64 then
+        local f = pd.file.open(covPath)
+        if f then
+            local raw = f:read(128)
+            f:close()
+            if raw and #raw > 0 then
+                local ok, dec = pcall(json.decode, raw)
+                if ok and type(dec) == "table" and (tonumber(dec.w) or 0) == 0 then
+                    local curSize = pd.file.getSize("books/" .. book.path) or 0
+                    if curSize > 0 and tonumber(dec.s) ~= curSize then
+                        pd.file.delete(covPath)
+                        return true
+                    end
+                end
+            end
+        end
+    end
+    return false
 end
 
 function ui.probePdbCoverHeader(pdbPath)
@@ -4188,6 +4220,7 @@ end
 
 function ui.extractCoverForBook(book)
     if not book or not book.path then return false end
+    if calibre.getBuiltinCoverAsset(book) then return false end
     local covPath = ui.getBookCoverPath(book)
     if not covPath or pd.file.exists(covPath) then return false end
     if not pd.file.isdir("cache") then pd.file.mkdir("cache") end
@@ -4251,7 +4284,8 @@ function ui.extractCoverForBook(book)
         return true
     end
 
-    ui.writeEmptyCoverSentinel(covPath)
+    local srcSize = pd.file.getSize("books/" .. book.path) or 0
+    ui.writeEmptyCoverSentinel(covPath, srcSize)
     ui.cover.lru[book.path] = false
     return false
 end
@@ -4270,8 +4304,7 @@ function ui.stepShelfCoverScan(now)
         local endI = min(totalVis, (selectedBookIdx or 1) + 4)
         for i = startI, endI do
             local b = visibleBooks[i]
-            local covPath = b and ui.getBookCoverPath(b)
-            if covPath and not pd.file.exists(covPath) then
+            if b and ui.needsCoverScan(b) then
                 target = b
                 break
             end
@@ -4281,8 +4314,7 @@ function ui.stepShelfCoverScan(now)
     if not target and masterLibrary then
         for i = 1, #masterLibrary do
             local b = masterLibrary[i]
-            local covPath = b and ui.getBookCoverPath(b)
-            if covPath and not pd.file.exists(covPath) then
+            if b and ui.needsCoverScan(b) then
                 target = b
                 break
             end
@@ -4327,6 +4359,18 @@ function ui.getCoverImage(book)
                         entry = { img = img, w = cw, h = ch }
                     end
                 end
+            end
+        end
+    end
+
+    -- Native bundled Playdate cover artwork (.pdi compiled from source/images/covers/*.png)
+    if not entry then
+        local builtinAsset = calibre.getBuiltinCoverAsset(book)
+        if builtinAsset then
+            local img = gfx.image.new(builtinAsset)
+            if img then
+                local bw, bh = img:getSize()
+                entry = { img = img, w = bw or 68, h = bh or 96 }
             end
         end
     end
@@ -5190,6 +5234,7 @@ function ui.getBookOptionRows(targetBook)
         insert(rows, { kind = "shelf", folder = fName, label = ((curFolder == fName) and "> " or "  ") .. "Shelf: " .. fName })
     end
     insert(rows, { kind = "toggleBuiltIn", label = state.hideBuiltIn and "Show Built-in Books" or "Hide Built-in Books" })
+    insert(rows, { kind = "netTest", label = "Network Test (Alpha)" })
     insert(rows, { kind = "tutorial", label = "Folio Tutorial" })
     return rows
 end
@@ -5244,6 +5289,429 @@ function ui.drawFolderModal(now)
 
     setUiMetaFont()
     ui.drawRichText("[A] Select · [B] Cancel", SCREEN_W / 2, 198 + my, kTextAlignment.center)
+    setUiFont()
+end
+
+----------------------------------------------------------------------
+-- 10A-NET. ALPHA NETWORK HARDWARE TEST (`MODAL_NETTEST`, OS 2.7+)
+----------------------------------------------------------------------
+-- Isolated hardware test bench for `playdate.network.http`:
+--   1. Gutendex JSON API probe (`gutendex.com/books/11/`)
+--   2. Streaming EPUB download to flash (`www.gutenberg.org/cache/epub/11/pg11-images.epub`)
+--   3. Manual Wi-Fi shutdown (`playdate.network.setEnabled(false)`)
+-- All `http.new(...)` calls execute from `pd.update()` (never inside button callbacks)
+-- because Playdate's OS network permission modal yields via coroutine.
+ui.netTest = {
+    selected = 1,
+    busy = false,
+    mode = nil,
+    conn = nil,
+    dlFile = nil,
+    tmpPath = "books/.dl_test.tmp",
+    destPath = "books/Alice's Adventures in Wonderland - Lewis Carroll.epub",
+    pendingRun = nil,
+    pendingRedirect = nil,
+    status = "Ready. Pick a test and press [A].",
+    detail = "Requires Playdate OS 2.7+ and Wi-Fi.",
+    httpStatus = 0,
+    bytesReceived = 0,
+    bytesTotal = 0,
+    startedMs = 0,
+    lastPaintMs = 0,
+    redirects = 0,
+    chunks = nil,
+    headProbe = "",
+    curHost = "",
+    curPort = nil,
+    curSsl = true,
+    curReason = "",
+}
+
+function ui.netHasApi()
+    return (pd.network ~= nil) and (pd.network.http ~= nil) and (pd.network.http.new ~= nil)
+end
+
+function ui.netWifiLabel()
+    if not ui.netHasApi() then return "OS < 2.7" end
+    if not pd.network.getStatus then return "Available" end
+    local st = pd.network.getStatus()
+    if pd.network.kStatusConnected and st == pd.network.kStatusConnected then
+        return "Connected"
+    elseif pd.network.kStatusNotConnected and st == pd.network.kStatusNotConnected then
+        return "Idle"
+    elseif pd.network.kStatusNotAvailable and st == pd.network.kStatusNotAvailable then
+        return "Unavailable"
+    end
+    return "Ready"
+end
+
+function ui.netParseUrl(loc, fallbackHost, fallbackPort, fallbackSsl)
+    if type(loc) ~= "string" or #loc == 0 then return nil end
+    local trimmed = gsub(loc, "^%s*(.-)%s*$", "%1")
+    if sub(trimmed, 1, 1) == "/" then
+        return fallbackHost, fallbackPort, fallbackSsl, trimmed
+    end
+    local scheme, rest = match(trimmed, "^(https?)://(.+)$")
+    if not scheme or not rest then return nil end
+    local ssl = (lower(scheme) == "https")
+    local hostPort, path = match(rest, "^([^/]+)(/.*)$")
+    if not hostPort then
+        hostPort = rest
+        path = "/"
+    end
+    local host, portStr = match(hostPort, "^([^:]+):(%d+)$")
+    local port = nil
+    if host and portStr then
+        port = tonumber(portStr)
+    else
+        host = hostPort
+    end
+    if not host or #host == 0 then return nil end
+    return host, port, ssl, path
+end
+
+function ui.netCleanupConn(deleteTmp)
+    local nt = ui.netTest
+    if nt.conn then
+        pcall(function() nt.conn:setHeadersReadCallback(nil) end)
+        pcall(function() nt.conn:setRequestCallback(nil) end)
+        pcall(function() nt.conn:setRequestCompleteCallback(nil) end)
+        pcall(function() nt.conn:setConnectionClosedCallback(nil) end)
+        pcall(function() nt.conn:close() end)
+        nt.conn = nil
+    end
+    if nt.dlFile then
+        pcall(function() nt.dlFile:close() end)
+        nt.dlFile = nil
+    end
+    if deleteTmp and pd.file.exists(nt.tmpPath) then
+        pd.file.delete(nt.tmpPath)
+    end
+    nt.chunks = nil
+    nt.headProbe = ""
+end
+
+function ui.cancelNetTest(turnOffWifi)
+    local nt = ui.netTest
+    ui.netCleanupConn(true)
+    nt.busy = false
+    nt.mode = nil
+    nt.pendingRun = nil
+    nt.pendingRedirect = nil
+    if turnOffWifi and pd.network and pd.network.setEnabled then
+        pcall(function() pd.network.setEnabled(false) end)
+    end
+    isDirty = true
+end
+
+function ui.netLaunchRequest(host, port, ssl, path, reason, mode)
+    local nt = ui.netTest
+    ui.netCleanupConn(false)
+    nt.busy = true
+    nt.mode = mode
+    nt.httpStatus = 0
+    nt.bytesReceived = 0
+    nt.bytesTotal = 0
+    nt.chunks = (mode == "json") and {} or nil
+    nt.headProbe = ""
+    nt.curHost = host
+    nt.curPort = port
+    nt.curSsl = ssl
+    nt.curReason = reason
+
+    if not ui.netHasApi() then
+        nt.busy = false
+        nt.status = "Network API unavailable."
+        nt.detail = "Requires Playdate OS 2.7 or newer."
+        isDirty = true
+        return
+    end
+
+    local okNew, connOrErr = pcall(pd.network.http.new, host, port, ssl, reason)
+    if not okNew or not connOrErr then
+        nt.busy = false
+        nt.status = "Access denied or failed."
+        nt.detail = sanitizeDisplayText(tostring(connOrErr or "Allow access in Playdate prompt."))
+        isDirty = true
+        return
+    end
+
+    local conn = connOrErr
+    nt.conn = conn
+    if conn.setConnectTimeout then conn:setConnectTimeout(15) end
+    if conn.setReadTimeout then conn:setReadTimeout(20) end
+    if conn.setReadBufferSize then conn:setReadBufferSize(16 * 1024) end
+    if conn.setKeepAlive then conn:setKeepAlive(false) end
+
+    local function drainAvailable()
+        if not nt.conn or nt.conn ~= conn then return end
+        local avail = (conn.getBytesAvailable and conn:getBytesAvailable()) or 0
+        while avail > 0 do
+            local toRead = min(avail, 8192)
+            local data = conn:read(toRead)
+            if not data or #data == 0 then break end
+            nt.bytesReceived = nt.bytesReceived + #data
+            if nt.httpStatus == 200 then
+                if nt.mode == "epub" then
+                    if #nt.headProbe < 4 then
+                        nt.headProbe = nt.headProbe .. sub(data, 1, 4 - #nt.headProbe)
+                    end
+                    if nt.dlFile then
+                        nt.dlFile:write(data)
+                    end
+                elseif nt.mode == "json" and nt.chunks and nt.bytesReceived <= 64 * 1024 then
+                    insert(nt.chunks, data)
+                end
+            end
+            avail = (conn.getBytesAvailable and conn:getBytesAvailable()) or 0
+        end
+        if conn.getProgress then
+            local rcv, tot = conn:getProgress()
+            if rcv and rcv > nt.bytesReceived then nt.bytesReceived = rcv end
+            if tot and tot > 0 then nt.bytesTotal = tot end
+        end
+    end
+
+    conn:setHeadersReadCallback(function()
+        if nt.conn ~= conn then return end
+        nt.httpStatus = (conn.getResponseStatus and conn:getResponseStatus()) or 0
+        if conn.getProgress then
+            local _, tot = conn:getProgress()
+            if tot and tot > 0 then nt.bytesTotal = tot end
+        end
+        if nt.httpStatus == 301 or nt.httpStatus == 302 or nt.httpStatus == 303 or nt.httpStatus == 307 or nt.httpStatus == 308 then
+            local loc = nil
+            local hdrs = conn.getResponseHeaders and conn:getResponseHeaders()
+            if type(hdrs) == "table" then
+                for k, v in pairs(hdrs) do
+                    if lower(tostring(k)) == "location" then
+                        loc = tostring(v)
+                        break
+                    end
+                end
+            end
+            if loc and nt.redirects < 3 then
+                local rHost, rPort, rSsl, rPath = ui.netParseUrl(loc, nt.curHost, nt.curPort, nt.curSsl)
+                if rHost and rPath then
+                    nt.redirects = nt.redirects + 1
+                    nt.status = format("Redirect %d -> %s", nt.httpStatus, rHost)
+                    nt.detail = "Following redirect..."
+                    nt.pendingRedirect = {
+                        host = rHost,
+                        port = rPort,
+                        ssl = rSsl,
+                        path = rPath,
+                        reason = nt.curReason,
+                        mode = nt.mode,
+                    }
+                    ui.netCleanupConn(false)
+                    isDirty = true
+                    return
+                end
+            end
+        elseif nt.httpStatus == 200 and nt.mode == "epub" then
+            if not pd.file.isdir("books") then pd.file.mkdir("books") end
+            if pd.file.exists(nt.tmpPath) then pd.file.delete(nt.tmpPath) end
+            nt.dlFile = pd.file.open(nt.tmpPath, pd.file.kFileWrite)
+            if not nt.dlFile then
+                ui.cancelNetTest(false)
+                nt.status = "Disk write failed."
+                nt.detail = "Could not open books/.dl_test.tmp"
+                isDirty = true
+                return
+            end
+            nt.status = "Downloading Alice EPUB..."
+            if nt.bytesTotal > 0 then
+                nt.detail = format("0 / %d KB", max(1, floor((nt.bytesTotal + 512) / 1024)))
+            else
+                nt.detail = "Streaming to flash..."
+            end
+        else
+            nt.status = format("HTTP %d from %s", nt.httpStatus, host)
+        end
+        isDirty = true
+    end)
+
+    conn:setRequestCallback(function()
+        if nt.conn ~= conn then return end
+        drainAvailable()
+        local nowMs = pd.getCurrentTimeMilliseconds()
+        if nowMs - nt.lastPaintMs >= 120 then
+            nt.lastPaintMs = nowMs
+            local sec = (nowMs - nt.startedMs) / 1000
+            if nt.mode == "epub" and nt.httpStatus == 200 then
+                local kb = floor(nt.bytesReceived / 1024)
+                if nt.bytesTotal > 0 then
+                    local totKb = max(1, floor((nt.bytesTotal + 512) / 1024))
+                    nt.detail = format("%d / %d KB · %.1fs", kb, totKb, sec)
+                else
+                    nt.detail = format("%d KB received · %.1fs", kb, sec)
+                end
+            end
+            isDirty = true
+        end
+    end)
+
+    conn:setRequestCompleteCallback(function()
+        if nt.conn ~= conn then return end
+        drainAvailable()
+        local errStr = conn.getError and conn:getError()
+        local statusCode = nt.httpStatus
+        local received = nt.bytesReceived
+        local elapsed = (pd.getCurrentTimeMilliseconds() - nt.startedMs) / 1000
+        local modeDone = nt.mode
+        local body = (modeDone == "json" and nt.chunks) and table.concat(nt.chunks) or nil
+        local head4 = nt.headProbe
+
+        ui.netCleanupConn(false)
+        nt.busy = false
+        nt.mode = nil
+
+        if errStr and #tostring(errStr) > 0 then
+            if modeDone == "epub" and pd.file.exists(nt.tmpPath) then pd.file.delete(nt.tmpPath) end
+            nt.status = format("Error (HTTP %d, %.1fs)", statusCode, elapsed)
+            nt.detail = sanitizeDisplayText(tostring(errStr))
+        elseif statusCode ~= 200 then
+            if modeDone == "epub" and pd.file.exists(nt.tmpPath) then pd.file.delete(nt.tmpPath) end
+            nt.status = format("Unexpected HTTP %d", statusCode)
+            nt.detail = format("%d bytes in %.1fs", received, elapsed)
+        elseif modeDone == "json" then
+            local okDec, parsed = pcall(json.decode, body or "")
+            if okDec and type(parsed) == "table" and parsed.title then
+                local auth = "Unknown"
+                if type(parsed.authors) == "table" and parsed.authors[1] and parsed.authors[1].name then
+                    auth = tostring(parsed.authors[1].name)
+                end
+                nt.status = format("OK! 200 · %d B · %.1fs", received, elapsed)
+                nt.detail = sanitizeDisplayText(tostring(parsed.title) .. " — " .. auth)
+            else
+                nt.status = format("HTTP 200 (%d B), JSON failed", received)
+                nt.detail = format("Elapsed %.1fs", elapsed)
+            end
+        elseif modeDone == "epub" then
+            local isZip = (#head4 >= 4 and byte(head4, 1) == 80 and byte(head4, 2) == 75 and byte(head4, 3) == 3 and byte(head4, 4) == 4)
+            if isZip and received > 1024 and pd.file.exists(nt.tmpPath) then
+                if pd.file.exists(nt.destPath) then pd.file.delete(nt.destPath) end
+                local renamed = pd.file.rename(nt.tmpPath, nt.destPath)
+                if renamed then
+                    ui.cover.scanDone = false
+                    scanBooks()
+                    nt.status = format("Saved EPUB (%d KB · %.1fs)", max(1, floor(received / 1024)), elapsed)
+                    nt.detail = "Alice added! Press [B] to view shelf."
+                else
+                    pd.file.delete(nt.tmpPath)
+                    nt.status = "Rename failed."
+                    nt.detail = "Downloaded OK but could not move file."
+                end
+            else
+                if pd.file.exists(nt.tmpPath) then pd.file.delete(nt.tmpPath) end
+                nt.status = "Invalid EPUB payload."
+                nt.detail = format("Got %d bytes (not a ZIP/EPUB).", received)
+            end
+        end
+        isDirty = true
+        wakeDisplay()
+    end)
+
+    local okGet, getErr = conn:get(path)
+    if not okGet then
+        ui.netCleanupConn(true)
+        nt.busy = false
+        nt.mode = nil
+        nt.status = "Request failed to start."
+        nt.detail = sanitizeDisplayText(tostring(getErr or "Check Wi-Fi connection."))
+    end
+    isDirty = true
+end
+
+function ui.stepNetTest(now)
+    local nt = ui.netTest
+    if nt.pendingRedirect then
+        local r = nt.pendingRedirect
+        nt.pendingRedirect = nil
+        ui.netLaunchRequest(r.host, r.port, r.ssl, r.path, r.reason, r.mode)
+        return
+    end
+    if not nt.pendingRun then return end
+    local choice = nt.pendingRun
+    nt.pendingRun = nil
+    nt.startedMs = now
+    nt.lastPaintMs = now
+    nt.redirects = 0
+
+    if choice == 1 then
+        nt.status = "Connecting to gutendex.com..."
+        nt.detail = "Fetching Book #11 JSON metadata"
+        isDirty = true
+        ui.netLaunchRequest("gutendex.com", nil, true, "/books/11/", "Test Project Gutenberg catalog API", "json")
+    elseif choice == 2 then
+        nt.status = "Connecting to gutenberg.org..."
+        nt.detail = "Streaming Alice EPUB to flash"
+        isDirty = true
+        ui.netLaunchRequest("www.gutenberg.org", nil, true, "/cache/epub/11/pg11-images.epub", "Download public-domain EPUB book", "epub")
+    elseif choice == 3 then
+        ui.cancelNetTest(true)
+        nt.status = "Wi-Fi shutdown requested."
+        nt.detail = "Status: " .. ui.netWifiLabel()
+        isDirty = true
+    end
+end
+
+function ui.drawNetTestModal(now)
+    local nt = ui.netTest
+    local my = floor(evalTween(anim.modalY, now))
+    ui.drawCard(22, 14 + my, 356, 212)
+
+    setUiFont()
+    gfx.drawText("*Network Test (Alpha)*", 34, 22 + my)
+    setUiMetaFont()
+    gfx.drawTextAligned("Wi-Fi: " .. ui.netWifiLabel(), 366, 24 + my, kTextAlignment.right)
+    gfx.drawLine(34, 45 + my, 366, 45 + my)
+
+    local options = {
+        "1. Test Gutendex API (JSON)",
+        "2. Download Alice EPUB (~180 KB)",
+        "3. Turn Wi-Fi Off",
+    }
+    local yStart = 52
+    local rowPitch = 25
+    local rowH = 23
+    gfx.setColor(gfx.kColorBlack)
+    for i = 1, #options do
+        local ry = yStart + (i - 1) * rowPitch + my
+        local lbl = (i == nt.selected) and ("*" .. options[i] .. "*") or options[i]
+        ui.drawRowText(lbl, 40, ry, rowH)
+        if i == nt.selected then
+            gfx.setColor(gfx.kColorXOR)
+            gfx.fillRoundRect(34, ry, 332, rowH, 4)
+            gfx.setColor(gfx.kColorBlack)
+        end
+    end
+
+    -- Status readout box + optional progress bar
+    local boxY = 132 + my
+    gfx.drawRoundRect(34, boxY, 332, 62, 4)
+    setUiMetaFont()
+    gfx.drawTextInRect(sanitizeDisplayText(nt.status or ""), 42, boxY + 6, 316, 18, nil, "...")
+    gfx.drawTextInRect(sanitizeDisplayText(nt.detail or ""), 42, boxY + 24, 316, 18, nil, "...")
+
+    if nt.busy and nt.mode == "epub" then
+        local barX = 42
+        local barY = boxY + 46
+        local barW = 316
+        gfx.drawRect(barX, barY, barW, 8)
+        if nt.bytesTotal > 0 then
+            local pct = max(0, min(1, nt.bytesReceived / nt.bytesTotal))
+            local fw = floor((barW - 2) * pct)
+            if fw > 0 then gfx.fillRect(barX + 1, barY + 1, fw, 6) end
+        else
+            local pulse = floor(((now / 16) % max(1, barW - 44)))
+            gfx.fillRect(barX + 1 + pulse, barY + 1, 40, 6)
+        end
+    end
+
+    local hint = nt.busy and "[B] Cancel Download" or "[U/D] Pick · [A] Run · [B] Close"
+    ui.drawRichText(hint, SCREEN_W / 2, 202 + my, kTextAlignment.center)
     setUiFont()
 end
 
@@ -5965,6 +6433,8 @@ function ui.drawLibrary(now)
         ui.drawFolderModal(now)
     elseif activeModal == MODAL_SETTINGS then
         ui.drawSettingsModal(now)
+    elseif activeModal == MODAL_NETTEST then
+        ui.drawNetTestModal(now)
     elseif activeModal == MODAL_ALERT then
         ui.drawAlertModal(now)
     elseif activeModal == MODAL_RECOVERY then
@@ -6314,6 +6784,10 @@ function pd.update()
         ui.stepBookSearch()
     end
 
+    if activeModal == MODAL_NETTEST and ui.stepNetTest then
+        ui.stepNetTest(now)
+    end
+
     if scene == SCENE_INDEXING then
         lastActivityMs = now
         local done, curr, total, phase = folio_c.stepEpubIndex()
@@ -6449,6 +6923,13 @@ function pd.AButtonDown()
         ui.adjustSettingOption(1)
         return
     end
+    if activeModal == MODAL_NETTEST then
+        if not ui.netTest.busy then
+            ui.netTest.pendingRun = ui.netTest.selected
+            wakeDisplay()
+        end
+        return
+    end
     if scene == SCENE_LIBRARY then
         if activeModal == MODAL_FOLDER then
             local targetBook = visibleBooks[selectedBookIdx]
@@ -6501,6 +6982,12 @@ function pd.AButtonDown()
                         flushStateToDisk()
                         refreshVisibleBooks()
                         closeModal()
+                    elseif chosen.kind == "netTest" then
+                        closeModal()
+                        ui.netTest.selected = 1
+                        ui.netTest.status = ui.netHasApi() and "Ready. Pick a test and press [A]." or "Requires Playdate OS 2.7+"
+                        ui.netTest.detail = "Wi-Fi: " .. ui.netWifiLabel()
+                        openModal(MODAL_NETTEST)
                     elseif chosen.kind == "tutorial" then
                         closeModal()
                         tutorialStep = 1
@@ -6578,6 +7065,18 @@ function pd.BButtonDown()
         wakeDisplay()
         return
     end
+    if activeModal == MODAL_NETTEST then
+        if ui.netTest.busy then
+            ui.cancelNetTest(false)
+            ui.netTest.status = "Cancelled."
+            ui.netTest.detail = "Wi-Fi: " .. ui.netWifiLabel()
+            wakeDisplay()
+        else
+            ui.cancelNetTest(true)
+            closeModal()
+        end
+        return
+    end
     if activeModal ~= MODAL_NONE then
         closeModal()
         return
@@ -6626,6 +7125,12 @@ function pd.upButtonDown()
         ui.moveSettingsSelection(((settingsSelectedRow - 2) % SETTINGS_ROW_COUNT) + 1)
         return
     end
+    if activeModal == MODAL_NETTEST then
+        if not ui.netTest.busy then
+            ui.netTest.selected = ((ui.netTest.selected - 2) % 3) + 1
+        end
+        return
+    end
     if scene == SCENE_LIBRARY then
         if activeModal == MODAL_FOLDER then
             local totalRows = #ui.getBookOptionRows(visibleBooks[selectedBookIdx])
@@ -6666,6 +7171,12 @@ function pd.downButtonDown()
     end
     if activeModal == MODAL_SETTINGS then
         ui.moveSettingsSelection((settingsSelectedRow % SETTINGS_ROW_COUNT) + 1)
+        return
+    end
+    if activeModal == MODAL_NETTEST then
+        if not ui.netTest.busy then
+            ui.netTest.selected = (ui.netTest.selected % 3) + 1
+        end
         return
     end
     if scene == SCENE_LIBRARY then
@@ -7051,8 +7562,18 @@ setupMenus = function()
     end)
 end
 
-function pd.gameWillTerminate() flushStateToDisk() end
-function pd.deviceWillSleep() flushStateToDisk() end
+function pd.gameWillTerminate()
+    if ui and ui.cancelNetTest and ui.netTest and (ui.netTest.busy or activeModal == MODAL_NETTEST) then
+        ui.cancelNetTest(true)
+    end
+    flushStateToDisk()
+end
+function pd.deviceWillSleep()
+    if ui and ui.cancelNetTest and ui.netTest and ui.netTest.busy then
+        ui.cancelNetTest(true)
+    end
+    flushStateToDisk()
+end
 function pd.deviceWillLock() flushStateToDisk() end
 
 loadState()

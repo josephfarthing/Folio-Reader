@@ -4999,6 +4999,41 @@ function ui.drawTypographySampleCard(barIsTop)
     setUiFont()
 end
 
+function ui.drawTypoArrowBox(x, y, w, h, dir, disabled)
+    if disabled then
+        gfx.setDitherPattern(0.5, gfx.image.kDitherTypeBayer2x2)
+    else
+        gfx.setColor(gfx.kColorBlack)
+    end
+    gfx.drawRoundRect(x, y, w, h, 3)
+    local cx = x + floor(w / 2)
+    local cy = y + floor(h / 2)
+    if dir == "up" then
+        gfx.fillRect(cx,     cy - 2, 1, 1)
+        gfx.fillRect(cx - 1, cy - 1, 3, 1)
+        gfx.fillRect(cx - 2, cy,     5, 1)
+        gfx.fillRect(cx - 3, cy + 1, 7, 1)
+    elseif dir == "down" then
+        gfx.fillRect(cx - 3, cy - 1, 7, 1)
+        gfx.fillRect(cx - 2, cy,     5, 1)
+        gfx.fillRect(cx - 1, cy + 1, 3, 1)
+        gfx.fillRect(cx,     cy + 2, 1, 1)
+    elseif dir == "left" then
+        gfx.fillRect(cx - 2, cy,     1, 1)
+        gfx.fillRect(cx - 1, cy - 1, 1, 3)
+        gfx.fillRect(cx,     cy - 2, 1, 5)
+        gfx.fillRect(cx + 1, cy - 3, 1, 7)
+    elseif dir == "right" then
+        gfx.fillRect(cx - 1, cy - 3, 1, 7)
+        gfx.fillRect(cx,     cy - 2, 1, 5)
+        gfx.fillRect(cx + 1, cy - 1, 1, 3)
+        gfx.fillRect(cx + 2, cy,     1, 1)
+    end
+    if disabled then
+        gfx.setColor(gfx.kColorBlack)
+    end
+end
+
 function ui.drawSettingsModal(now)
     local targetBarY = ui.getTypoDockTargetY(settingsSelectedRow)
     if not anim.listInit then
@@ -5028,26 +5063,53 @@ function ui.drawSettingsModal(now)
     }
     local cur = rows[settingsSelectedRow] or rows[1]
 
-    -- Sleek 56px docked control bar leaving ~75% of the live book page unobstructed
+    -- Sleek 56px 2-row docked control bar (1:1 parity with Web Simulator)
     ui.drawCard(8, barY, 384, 56)
-    setUiFont()
+
+    -- Row 1 (Left): [▲] [▼] Setting Label
+    ui.drawTypoArrowBox(16, barY + 8, 15, 17, "up", false)
+    ui.drawTypoArrowBox(34, barY + 8, 15, 17, "down", false)
     gfx.setColor(gfx.kColorBlack)
-    gfx.drawText("*" .. cur.label .. "*", 18, barY + 5)
+    uiBoldFont:drawText(cur.label, 54, barY + 7)
 
+    -- Row 1 (Right): [◀] [ Value ] [▶] [B]
+    local closeSprite = ui.getButtonSprite("B")
+    if closeSprite then
+        closeSprite:draw(373, barY + 11)
+    end
+    local rightArrowX = 353
+    ui.drawTypoArrowBox(rightArrowX, barY + 8, 15, 17, "right", cur.disabled)
+
+    local valW = uiBoldFont:getTextWidth(cur.val)
+    local pillW = max(56, min(148, valW + 14))
+    local pillX = rightArrowX - 4 - pillW
+    local pillY = barY + 7
+    local pillH = 19
+    if cur.disabled then
+        gfx.setColor(gfx.kColorBlack)
+        gfx.drawRoundRect(pillX, pillY, pillW, pillH, 3)
+        uiBoldFont:drawText(cur.val, pillX + floor((pillW - valW) / 2), pillY)
+    else
+        gfx.setColor(gfx.kColorBlack)
+        gfx.fillRoundRect(pillX, pillY, pillW, pillH, 3)
+        gfx.setImageDrawMode(gfx.kDrawModeFillWhite)
+        uiBoldFont:drawText(cur.val, pillX + floor((pillW - valW) / 2), pillY)
+        gfx.setImageDrawMode(gfx.kDrawModeCopy)
+    end
+
+    local leftArrowX = pillX - 4 - 15
+    ui.drawTypoArrowBox(leftArrowX, barY + 8, 15, 17, "left", cur.disabled)
+
+    -- Subtle 1px dithered divider separating controls from status + button guide
+    gfx.setDitherPattern(0.5, gfx.image.kDitherTypeBayer2x2)
+    gfx.drawLine(16, barY + 31, 384, barY + 31)
+    gfx.setColor(gfx.kColorBlack)
+
+    -- Row 2: Step counter & live preview hint on left, pixel button guide on right (4px bottom margin)
     setUiMetaFont()
-    local stepText = format("▲ %d / %d ▼", settingsSelectedRow, SETTINGS_ROW_COUNT)
-    gfx.drawTextAligned(stepText, 382, barY + 6, kTextAlignment.right)
-
-    -- Inverted high-contrast value selector band
-    local valStr = cur.disabled and cur.val or ("<  " .. cur.val .. "  >")
-    gfx.fillRoundRect(16, barY + 23, 368, 19, 3)
-    setUiFont()
-    gfx.setImageDrawMode(gfx.kDrawModeFillWhite)
-    gfx.drawTextAligned("*" .. valStr .. "*", SCREEN_W / 2, barY + 24, kTextAlignment.center)
-    gfx.setImageDrawMode(gfx.kDrawModeCopy)
-
-    setUiMetaFont()
-    ui.drawRichText("[U/D] Setting · [L/R] Adjust · [B] Done", SCREEN_W / 2, barY + 43, kTextAlignment.center)
+    local previewLabel = barIsTop and "Previewing footer" or "Live page preview"
+    uiMetaFont:drawText(format("%d/%d · %s", settingsSelectedRow, SETTINGS_ROW_COUNT, previewLabel), 16, barY + 35)
+    ui.drawRichText("[U/D] Option · [L/R] Change · [B] Done", 384, barY + 35, kTextAlignment.right)
     setUiFont()
 end
 

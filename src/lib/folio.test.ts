@@ -1546,8 +1546,8 @@ test('c_src/epub_bridge.c uses streaming XHTML extraction, chunked PDB finalizat
   );
 
   const pdxinfo = fs.readFileSync(path.resolve(process.cwd(), 'source/pdxinfo'), 'utf-8');
-  assert.match(pdxinfo, /version=1\.1\.2/);
-  assert.match(pdxinfo, /buildNumber=33/);
+  assert.match(pdxinfo, /version=1\.1\.3/);
+  assert.match(pdxinfo, /buildNumber=34/);
 });
 
 test('parseEpubArrayBuffer extracts EPUB2 (Discworld-style) and EPUB3 footnotes, skips back-links, and round-trips through parseBookContent', async () => {
@@ -2334,6 +2334,45 @@ test('Playdate Home Screen pause safety and end-to-end shelf cover loading invar
       luaSrc.includes('refreshVisibleBooks(true)'),
     'ui.selectShelfRow must pass keepShelfScrollY=true so vertical shelf glide animates cleanly at 50fps'
   );
+
+  // Typography dock must match Web Simulator 2-row horizontal layout with pixel-art arrows and safe vertical clearance
+  assert.ok(luaSrc.includes('function ui.drawTypoArrowBox('), 'Lua must draw 1-bit pixel-art arrow boxes instead of unsupported Unicode triangles');
+  assert.ok(
+    luaSrc.includes('"Previewing footer"') &&
+      luaSrc.includes('"Live page preview"') &&
+      luaSrc.includes('"[U/D] Option · [L/R] Change · [B] Done"'),
+    'Lua Typography dock must mirror the Web Simulator 2-row status & control prompt layout'
+  );
+  assert.ok(
+    luaSrc.includes('barY + 35') && !luaSrc.includes('barY + 43'),
+    'Lua Typography dock bottom row must sit at barY + 35 so 17px uiMetaFont never clips the bottom border'
+  );
+
+  // Every non-ASCII glyph used in Lua code lines must exist in Folio-UI-Meta.fnt (prevents missing-glyph ? diamonds)
+  const metaFnt = fs.readFileSync(path.resolve(process.cwd(), 'source/fonts/folio/Folio-UI-Meta.fnt'), 'utf-8');
+  const supportedMetaGlyphs = new Set<string>();
+  for (const line of metaFnt.split('\n')) {
+    const tabIdx = line.indexOf('\t');
+    if (tabIdx > 0) {
+      const ch = line.slice(0, tabIdx);
+      if (ch === 'space') supportedMetaGlyphs.add(' ');
+      else if ([...ch].length === 1) supportedMetaGlyphs.add(ch);
+    }
+  }
+  const luaLines = luaSrc.split('\n');
+  for (let i = 0; i < luaLines.length; i++) {
+    const trimmed = luaLines[i].trimStart();
+    if (trimmed.startsWith('--')) continue;
+    const codePart = luaLines[i].split('--')[0];
+    for (const ch of codePart) {
+      if ((ch.codePointAt(0) ?? 0) > 127) {
+        assert.ok(
+          supportedMetaGlyphs.has(ch),
+          `Unsupported non-ASCII glyph '${ch}' (U+${(ch.codePointAt(0) ?? 0).toString(16).toUpperCase()}) on source/main.lua:${i + 1}`
+        );
+      }
+    }
+  }
 });
 
 

@@ -22,6 +22,7 @@ import {
   XTC_PAGE_H,
   XTC_SCREEN_W,
 } from '../lib/xtcAndEpub';
+import { ControlPrompt } from './PlaydateButtonIcon';
 
 const InlinePdbImageCanvas: React.FC<{
   image: BookImage;
@@ -579,7 +580,9 @@ export const ReaderScreen: React.FC<ReaderScreenProps> = ({
                 style={{ width: `${Math.round(Math.min(1, Math.max(0, skimProgress)) * 100)}%` }}
               />
             </div>
-            <p className="mt-2.5 text-[11.5px] font-semibold opacity-80">Release [Left] to jump</p>
+            <p className="mt-2.5 text-[11.5px] font-semibold opacity-80">
+              <ControlPrompt text="Release [Left] to jump" glyphSize={11} />
+            </p>
           </div>
         </div>
       )}

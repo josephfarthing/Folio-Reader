@@ -15,26 +15,26 @@ export const TUTORIAL_STEPS: TutorialStep[] = [
   {
     id: 'pages',
     title: 'Turning Pages',
-    body: 'Press [A] or [Down] for the next page, and [B] or [Up] to go back. Rotate the Crank for smooth, gapless scrolling between pages.',
-    controlNote: '[A]/[Down] Next · Crank Scroll',
+    body: 'Press [A] or [Down] for the next page, and [B] or [Up] to go back. Rotate [Crank] for smooth, gapless scrolling between pages.',
+    controlNote: '[A]/[Down] Next · [Crank] Scroll',
   },
   {
     id: 'bookmarks',
     title: 'Bookmarks & Notes',
-    body: 'Hold [B] to toggle a bookmark ribbon. Tap [Left] for Chapters, hold [Left]+Crank to Skim, or tap [Right] to read page footnotes.',
+    body: 'Hold [B] to toggle a bookmark ribbon. Tap [Left] for Chapters, hold [Left]+[Crank] to Skim, or tap [Right] to read page footnotes.',
     controlNote: 'Hold [B] Mark · [Right] Notes',
   },
   {
     id: 'shelves',
     title: 'Library & Options',
-    body: 'Press [L/R] in the Library to switch Reading, All Books, and folders. Hold [A] on any title for Options (Finished, Reset, Shelf), or Menu to Sort.',
-    controlNote: '[L/R] Tabs · Hold [A] Options',
+    body: 'Press [L/R] in the Library to switch books, [U/D] for shelves, Hold [A] for Options, or [Menu] to Sort.',
+    controlNote: '[L/R] Books · [U/D] Shelves · Hold [A] Options',
   },
   {
     id: 'typography',
     title: 'Fonts & Display',
-    body: 'Press Menu and choose Typography for 12 built-in fonts (24–46 px), margins, line spacing, hyphenation, Large HUD, and Dark Mode.',
-    controlNote: 'Menu -> Typography',
+    body: 'Press [Menu] and choose Typography for 12 built-in fonts (24–46 px), margins, line spacing, hyphenation, Large HUD, and Dark Mode.',
+    controlNote: '[Menu] -> Typography',
   },
   {
     id: 'books',

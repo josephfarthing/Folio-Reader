@@ -4,43 +4,76 @@ import {
   DEVICE_WIDTH,
   type BookEntry,
   type BookProgressState,
+  type LibraryViewMode,
 } from '../types';
 import { MAX_CUSTOM_FOLDERS, TAB_ALL_BOOKS, TAB_READING } from '../lib/libraryLogic';
 import { formatAuthorSubtitle } from '../lib/calibreMetadata';
+import { computeShelfScrollX, type LibraryShelfRow } from '../lib/folioV11';
+import { BookCoverCard, SHELF_COVER_H, SHELF_COVER_W } from './BookCoverCard';
+import { ControlPrompt, FolioColophon, PlaydateButtonGlyph } from './PlaydateButtonIcon';
 
 export interface LibraryScreenProps {
   books: BookEntry[];
+  shelfRows: LibraryShelfRow[];
+  activeShelfRowIndex: number;
+  shelfBookIndices: Record<number, number>;
   highlightedIndex: number;
   currentTabIndex: number;
   folders: string[];
   folderMap: Record<string, string>;
   booksState: Record<string, BookProgressState>;
+  viewMode: LibraryViewMode;
+  filterQuery: string;
+  darkMode: boolean;
+  launchingBookName?: string | null;
   onSelectTab: (tabIdx: number) => void;
   onHighlightBook: (idx: number) => void;
+  onSelectShelfBook: (rowIdx: number, bookIdx: number) => void;
+  onSelectShelfRow: (rowIdx: number) => void;
   onOpenBook: (book: BookEntry) => void;
   onAssignFolderForBook: (book: BookEntry) => void;
   onRequestNewFolder: () => void;
+  onToggleViewMode: () => void;
+  onClearFilter: () => void;
 }
 
 const LIB_VISIBLE_ROWS = 4;
 const ROW_H = 40;
 const ROW_PITCH = 44;
 
+// Uniform-height stacked bookshelf row geometry (400x240 LCD)
+const SHELF_CARD_GAP = 12;
+const SHELF_PAD_X = 16;
+const SHELF_ROW_PITCH_Y = 132;
+
 export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   books,
+  shelfRows,
+  activeShelfRowIndex,
+  shelfBookIndices,
   highlightedIndex,
   currentTabIndex,
   folders,
   folderMap,
   booksState,
+  viewMode,
+  filterQuery,
+  darkMode,
+  launchingBookName = null,
   onSelectTab,
   onHighlightBook,
+  onSelectShelfBook,
+  onSelectShelfRow,
   onOpenBook,
   onAssignFolderForBook,
   onRequestNewFolder,
+  onToggleViewMode,
+  onClearFilter,
 }) => {
   const isNewFolderTab =
     currentTabIndex === folders.length + 1 && folders.length < MAX_CUSTOM_FOLDERS;
+  const hasFilter = filterQuery.trim().length > 0;
+  const isShelfMode = viewMode !== 'list';
 
   const tabs: Array<{ idx: number; label: string }> = [
     { idx: TAB_READING, label: 'Reading' },
@@ -51,7 +84,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
       : []),
   ];
 
-  // Gliding shelf tab highlight measurement
+  // Gliding shelf tab highlight measurement (Compact List mode)
   const tabBarRef = useRef<HTMLDivElement | null>(null);
   const tabBtnRefs = useRef<Record<number, HTMLButtonElement | null>>({});
   const [tabPill, setTabPill] = useState<{ x: number; w: number; ready: boolean }>({
@@ -61,32 +94,82 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   });
 
   useLayoutEffect(() => {
-    const btn = tabBtnRefs.current[currentTabIndex];
-    const bar = tabBarRef.current;
-    if (!btn || !bar) return;
-    // Keep active tab scrolled smoothly into view if custom folders overflow
-    if (btn.offsetLeft + btn.offsetWidth > bar.scrollLeft + bar.clientWidth - 6) {
-      bar.scrollLeft = btn.offsetLeft + btn.offsetWidth - bar.clientWidth + 8;
-    } else if (btn.offsetLeft < bar.scrollLeft + 6) {
-      bar.scrollLeft = Math.max(0, btn.offsetLeft - 8);
+    if (isShelfMode) return;
+    const measure = () => {
+      const btn = tabBtnRefs.current[currentTabIndex];
+      const bar = tabBarRef.current;
+      if (!btn || !bar) return;
+      if (btn.offsetLeft + btn.offsetWidth > bar.scrollLeft + bar.clientWidth - 6) {
+        bar.scrollLeft = btn.offsetLeft + btn.offsetWidth - bar.clientWidth + 8;
+      } else if (btn.offsetLeft < bar.scrollLeft + 6) {
+        bar.scrollLeft = Math.max(0, btn.offsetLeft - 8);
+      }
+      setTabPill({ x: btn.offsetLeft, w: btn.offsetWidth, ready: true });
+    };
+    measure();
+    let active = true;
+    if (typeof document !== 'undefined' && document.fonts?.ready) {
+      document.fonts.ready.then(() => {
+        if (active) measure();
+      });
     }
-    setTabPill({ x: btn.offsetLeft, w: btn.offsetWidth, ready: true });
-  }, [currentTabIndex, folders.length]);
+    const btn = tabBtnRefs.current[currentTabIndex];
+    const ro =
+      typeof ResizeObserver !== 'undefined' && btn
+        ? new ResizeObserver(() => {
+            if (active) measure();
+          })
+        : null;
+    if (ro && btn) ro.observe(btn);
+    return () => {
+      active = false;
+      ro?.disconnect();
+    };
+  }, [currentTabIndex, folders.length, isShelfMode]);
 
-  // 4-row scrolling window matching source/main.lua drawLibrary
+  const safeSelIdx = Math.max(0, Math.min(Math.max(0, books.length - 1), highlightedIndex));
+  const safeShelfRowIdx = Math.max(
+    0,
+    Math.min(Math.max(0, shelfRows.length - 1), activeShelfRowIndex)
+  );
+  const activeShelfRow = shelfRows[safeShelfRowIdx] ?? null;
+  const activeShelfBooks = activeShelfRow?.books ?? [];
+  const activeShelfBookIdx = Math.max(
+    0,
+    Math.min(Math.max(0, activeShelfBooks.length - 1), safeSelIdx)
+  );
+  const selectedShelfBook = activeShelfBooks[activeShelfBookIdx] ?? null;
+
+  // 4-row scrolling window for Compact List mode
   const startIdx = Math.max(
     0,
-    Math.min(highlightedIndex - 1, Math.max(0, books.length - LIB_VISIBLE_ROWS))
+    Math.min(safeSelIdx - 1, Math.max(0, books.length - LIB_VISIBLE_ROWS))
   );
   const visibleSlice = books.slice(startIdx, startIdx + LIB_VISIBLE_ROWS);
-  const localSelectedIdx = Math.max(0, Math.min(visibleSlice.length - 1, highlightedIndex - startIdx));
+  const localSelectedIdx = Math.max(0, Math.min(visibleSlice.length - 1, safeSelIdx - startIdx));
 
-  // Scrollbar geometry when > 4 books
-  const showScrollbar = books.length > LIB_VISIBLE_ROWS && !isNewFolderTab;
-  const trackH = 170;
+  const listRowH = hasFilter ? 36 : ROW_H;
+  const listRowPitch = hasFilter ? 40 : ROW_PITCH;
+  const showScrollbar = !isShelfMode && books.length > LIB_VISIBLE_ROWS && !isNewFolderTab;
+  const trackH = hasFilter ? 154 : 170;
   const thumbH = Math.max(18, Math.floor((LIB_VISIBLE_ROWS / Math.max(1, books.length)) * trackH));
   const maxScroll = Math.max(1, books.length - LIB_VISIBLE_ROWS);
   const thumbY = Math.floor((startIdx / maxScroll) * (trackH - thumbH));
+
+  const getBookMeta = (book: BookEntry, tabIdxForContext: number) => {
+    const bookState = booksState[book.name];
+    const pctRatio = Math.max(0, Math.min(1, bookState?.progress ?? 0));
+    const isFinished = Boolean(bookState?.finished) || pctRatio >= 0.995;
+    const pct = isFinished ? 100 : Math.floor(pctRatio * 100);
+    const hasProgress = isFinished || pct > 0;
+    const assignedFolder = folderMap[book.name];
+    const subtitle = formatAuthorSubtitle(book.author, book.series, book.seriesIndex);
+    const formatLabel = book.ext.replace('.', '');
+    const statusTag = isFinished ? 'Done' : hasProgress ? `${pct}%` : formatLabel;
+    const rightLabel =
+      assignedFolder && tabIdxForContext <= 0 ? `${assignedFolder} · ${statusTag}` : statusTag;
+    return { pctRatio, isFinished, pct, hasProgress, subtitle, rightLabel };
+  };
 
   return (
     <div
@@ -97,238 +180,605 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
         fontFamily: "'PT Sans', system-ui, sans-serif",
       }}
       data-testid="folio-library"
+      data-view-mode={isShelfMode ? 'shelf' : 'list'}
     >
-      {/* 30px Minimalist Editorial Tab Bar with Smooth Gliding Highlight */}
-      <div
-        ref={tabBarRef}
-        className="relative h-[30px] border-b border-current flex items-center gap-1 px-2 overflow-x-hidden shrink-0"
-        role="tablist"
-        aria-label="Library Shelves"
-      >
-        {tabPill.ready && (
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute top-[4px] left-0 h-[22px] rounded-[4px] bg-current folio-glide"
-            style={{
-              width: `${tabPill.w}px`,
-              transform: `translateX(${tabPill.x}px)`,
-            }}
-          />
-        )}
-        {tabs.map((tab) => {
-          const active = tab.idx === currentTabIndex;
-          return (
-            <button
-              key={tab.idx}
-              ref={(el) => {
-                tabBtnRefs.current[tab.idx] = el;
-              }}
-              type="button"
-              role="tab"
-              aria-selected={active}
-              onClick={() => onSelectTab(tab.idx)}
-              className={`relative z-10 px-2 h-[22px] flex items-center text-[13px] leading-none rounded-[4px] whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 ${
-                active
-                  ? 'font-bold text-[#B7B5AD] [.playdate-lcd-inverted_&]:text-[#1A1918]'
-                  : 'font-medium opacity-90 hover:opacity-100'
-              }`}
-            >
-              {tab.label}
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Main 4-Row Roomy Book List Area (186px) */}
-      <div className="relative flex-1 px-[10px] py-[5px] overflow-hidden">
-        {isNewFolderTab ? (
-          <div className="h-full flex flex-col items-center justify-center text-center gap-2.5 px-6">
-            <p className="text-[15px] font-bold">Create a Custom Shelf</p>
-            <p className="text-[12.5px] opacity-85">
-              Press [A] or click below to name a new folder (up to {MAX_CUSTOM_FOLDERS}).
-            </p>
-            <button
-              type="button"
-              onClick={onRequestNewFolder}
-              className="mt-1 px-3.5 py-1.5 rounded-[4px] border-2 border-current text-[12.5px] font-bold cursor-pointer hover:opacity-80"
-            >
-              Name New Folder
-            </button>
-          </div>
-        ) : books.length === 0 ? (
-          <div className="h-full flex flex-col items-center justify-center text-center gap-1.5 px-6">
-            <p className="text-[14.5px] font-bold">
-              {currentTabIndex === TAB_READING
-                ? 'No books in progress yet.'
-                : 'No books in this shelf yet.'}
-            </p>
-            <p className="text-[12px] opacity-80">
-              {currentTabIndex === TAB_READING
-                ? 'Open a book from All Books to begin reading.'
-                : 'Hold [A] on any book in All Books to assign it here.'}
-            </p>
-          </div>
-        ) : (
-          <div
-            className="relative pr-[6px]"
-            role="listbox"
-            aria-label="Books in shelf"
-            data-visible-rows={visibleSlice.length}
-          >
-            {/* Gliding 40px Inverted Selection Highlight Pill */}
+      {/* Top Tab Bar: shown only in Compact List mode; Shelf mode uses stacked shelf rows */}
+      {!isShelfMode && (
+        <div
+          ref={tabBarRef}
+          className="relative h-[30px] border-b border-current flex items-center gap-1 px-2 overflow-x-hidden shrink-0"
+          role="tablist"
+          aria-label="Library Shelves"
+        >
+          {tabPill.ready && (
             <div
               aria-hidden="true"
-              className="pointer-events-none absolute top-0 left-0 right-[6px] h-[40px] rounded-[5px] bg-current folio-glide"
+              className="pointer-events-none absolute top-[4px] left-0 h-[22px] rounded-[4px] bg-current folio-glide"
               style={{
-                transform: `translateY(${localSelectedIdx * ROW_PITCH}px)`,
+                width: `${tabPill.w}px`,
+                transform: `translateX(${tabPill.x}px)`,
               }}
-              data-testid="library-selection-pill"
             />
+          )}
+          {tabs.map((tab) => {
+            const active = tab.idx === currentTabIndex;
+            return (
+              <button
+                key={tab.idx}
+                ref={(el) => {
+                  tabBtnRefs.current[tab.idx] = el;
+                }}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => onSelectTab(tab.idx)}
+                className={`relative z-10 px-2 h-[22px] flex items-center text-[13px] leading-none rounded-[4px] whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 ${
+                  active
+                    ? 'font-bold text-[#B7B5AD] [.playdate-lcd-inverted_&]:text-[#1A1918]'
+                    : 'font-medium opacity-90 hover:opacity-100'
+                }`}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+      )}
 
-            {visibleSlice.map((book, localIdx) => {
-              const absIdx = startIdx + localIdx;
-              const isSelected = absIdx === highlightedIndex;
-              const bookState = booksState[book.name];
-              const pctRatio = Math.max(0, Math.min(1, bookState?.progress ?? 0));
-              const isFinished = Boolean(bookState?.finished) || pctRatio >= 0.995;
-              const pct = isFinished ? 100 : Math.floor(pctRatio * 100);
-              const hasProgress = isFinished || pct > 0;
-              const assignedFolder = folderMap[book.name];
-              const subtitle = formatAuthorSubtitle(book.author, book.series, book.seriesIndex);
-              const formatLabel = book.ext.replace('.', '');
-              const statusTag = isFinished ? 'Done' : hasProgress ? `${pct}%` : formatLabel;
-              const rightLabel =
-                assignedFolder && currentTabIndex <= 0
-                  ? `${assignedFolder} · ${statusTag}`
-                  : statusTag;
+      {/* Active Search Filter Strip */}
+      {hasFilter && (
+        <div
+          className="h-[18px] px-2.5 border-b border-current/40 flex items-center justify-between text-[11px] font-semibold shrink-0"
+          data-testid="library-filter-banner"
+        >
+          <span className="truncate">
+            Search: &ldquo;{filterQuery.trim()}&rdquo; ·{' '}
+            {isShelfMode ? activeShelfBooks.length : books.length}{' '}
+            {(isShelfMode ? activeShelfBooks.length : books.length) === 1 ? 'book' : 'books'}
+          </span>
+          <button
+            type="button"
+            onClick={onClearFilter}
+            aria-label="Clear search filter"
+            className="ml-2 inline-flex items-center gap-1 underline font-bold cursor-pointer shrink-0"
+          >
+            <span>Clear</span>
+            <PlaydateButtonGlyph glyph="B" size={11} />
+          </button>
+        </div>
+      )}
 
-              return (
-                <div
-                  key={book.name}
-                  style={{ height: `${ROW_H}px`, marginBottom: localIdx < LIB_VISIBLE_ROWS - 1 ? '4px' : '0px' }}
-                  className="relative z-10 px-2.5 flex flex-col justify-center"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <button
-                      type="button"
-                      role="option"
-                      aria-selected={isSelected}
-                      onClick={() => {
-                        if (isSelected) {
-                          onOpenBook(book);
-                        } else {
-                          onHighlightBook(absIdx);
-                        }
-                      }}
-                      onDoubleClick={() => onOpenBook(book)}
-                      className={`flex-1 min-w-0 text-left ${
-                        subtitle ? 'text-[13.5px] leading-[1.15]' : 'text-[14px] leading-tight'
-                      } truncate cursor-pointer transition-colors duration-100 ${
-                        isSelected
-                          ? 'font-bold text-[#B7B5AD] [.playdate-lcd-inverted_&]:text-[#1A1918]'
-                          : 'font-medium'
-                      }`}
-                    >
-                      {book.name}
-                    </button>
+      {/* Main Content Area: Stacked Uniform-Height Cover Shelves ↔ Compact List */}
+      {isShelfMode ? (
+        <div
+          className="relative flex-1 flex flex-col justify-between overflow-hidden"
+          data-testid="cover-shelf-view"
+        >
+          {/* Vertically Scrolling Shelf Rows Viewport (~174px, revealing a 42px peek of the next shelf) */}
+          <div className="relative flex-1 overflow-hidden">
+            <div
+              className="absolute inset-x-0 top-0 transition-transform duration-[260ms] ease-[cubic-bezier(0.22,1,0.36,1)] will-change-transform"
+              style={{
+                transform: `translate3d(0, -${safeShelfRowIdx * SHELF_ROW_PITCH_Y}px, 0)`,
+              }}
+              data-testid="shelf-rows-track"
+            >
+              {shelfRows.map((row, rowIdx) => {
+                const isActiveRow = rowIdx === safeShelfRowIdx;
+                const rowSelIdx = isActiveRow
+                  ? activeShelfBookIdx
+                  : Math.max(
+                      0,
+                      Math.min(
+                        Math.max(0, row.books.length - 1),
+                        shelfBookIndices[row.tabIdx] ?? 0
+                      )
+                    );
+                const scrollX = computeShelfScrollX(
+                  rowSelIdx,
+                  row.books.length,
+                  SHELF_COVER_W,
+                  SHELF_CARD_GAP,
+                  DEVICE_WIDTH,
+                  SHELF_PAD_X
+                );
 
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <span
-                        className={`text-[11.5px] font-semibold font-mono-tabular whitespace-nowrap transition-colors duration-100 ${
-                          isSelected
-                            ? 'text-[#B7B5AD]/90 [.playdate-lcd-inverted_&]:text-[#1A1918]/90'
-                            : 'opacity-80'
-                        }`}
-                        data-testid={`book-status-${book.name}`}
+                return (
+                  <section
+                    key={`${row.tabIdx}-${row.label}`}
+                    aria-label={row.label}
+                    data-testid={isActiveRow ? 'active-shelf-row' : 'inactive-shelf-row'}
+                    data-shelf-label={row.label}
+                    style={{ height: `${SHELF_ROW_PITCH_Y}px` }}
+                    className={`relative flex flex-col justify-between pt-[4px] transition-opacity duration-200 ${
+                      isActiveRow ? 'opacity-100' : 'opacity-65'
+                    }`}
+                  >
+                    {/* Shelf Row Editorial Header (22px) */}
+                    <div className="relative h-[22px] px-[14px] flex items-center justify-between gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => onSelectShelfRow(rowIdx)}
+                        className="flex items-center gap-1.5 min-w-0 max-w-[150px] cursor-pointer text-left"
                       >
-                        {rightLabel}
-                      </span>
-                      {isSelected && (
+                        <span
+                          className={`text-[12.5px] leading-none truncate ${
+                            isActiveRow ? 'font-bold' : 'font-semibold'
+                          }`}
+                        >
+                          {row.label}
+                        </span>
+                        {!row.isNewFolder && (
+                          <span className="text-[10px] font-mono-tabular opacity-75 shrink-0">
+                            ({row.books.length})
+                          </span>
+                        )}
+                      </button>
+
+                      {/* Subtle Folio colophon centered quietly on the top shelf row */}
+                      {rowIdx === 0 && !hasFilter && (
+                        <div className="pointer-events-none absolute left-1/2 -translate-x-1/2 flex items-center opacity-75">
+                          <FolioColophon compact />
+                        </div>
+                      )}
+
+                      {/* Shelf position indicator + vertical scroll cues */}
+                      {shelfRows.length > 1 && (
+                        <div className="flex items-center gap-1 text-[10px] font-mono-tabular opacity-80 shrink-0">
+                          {isActiveRow && rowIdx > 0 && (
+                            <button
+                              type="button"
+                              aria-label="Previous shelf row"
+                              onClick={() => onSelectShelfRow(rowIdx - 1)}
+                              className="px-0.5 cursor-pointer hover:opacity-100"
+                            >
+                              ▲
+                            </button>
+                          )}
+                          <span>
+                            {rowIdx + 1}/{shelfRows.length}
+                          </span>
+                          {isActiveRow && rowIdx < shelfRows.length - 1 && (
+                            <button
+                              type="button"
+                              aria-label="Next shelf row"
+                              onClick={() => onSelectShelfRow(rowIdx + 1)}
+                              className="px-0.5 cursor-pointer hover:opacity-100"
+                            >
+                              ▼
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Shelf Content: Uniform-Height Horizontally Sliding Cover Strip */}
+                    <div className="relative flex-1 flex flex-col justify-end pb-[4px] overflow-hidden">
+                      {row.isNewFolder ? (
+                        <div className="px-[16px] pb-[6px] flex items-center gap-3">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onSelectShelfRow(rowIdx);
+                              onRequestNewFolder();
+                            }}
+                            style={{ width: `${SHELF_COVER_W}px`, height: `${SHELF_COVER_H - 12}px` }}
+                            className={`rounded-[3px] border-2 border-dashed border-current flex flex-col items-center justify-center gap-1 cursor-pointer transition-transform duration-200 ${
+                              isActiveRow ? '-translate-y-[3px] shadow-[2px_3px_0_currentColor]' : ''
+                            }`}
+                          >
+                            <span className="text-[20px] font-bold leading-none">+</span>
+                            <span className="text-[8.5px] font-bold uppercase tracking-wider">
+                              Folder
+                            </span>
+                          </button>
+                          <div className="text-left">
+                            <p className="text-[12.5px] font-bold">Create a Custom Shelf</p>
+                            <p className="text-[10.5px] opacity-80">
+                              <ControlPrompt
+                                text={`Press [A] to organize books into a new shelf (up to ${MAX_CUSTOM_FOLDERS}).`}
+                                glyphSize={11}
+                              />
+                            </p>
+                          </div>
+                        </div>
+                      ) : row.books.length === 0 ? (
+                        <div className="px-[16px] pb-[18px] flex items-center gap-2.5 opacity-80">
+                          <div
+                            style={{ width: `${SHELF_COVER_W}px`, height: `${SHELF_COVER_H - 24}px` }}
+                            className="rounded-[3px] border border-dashed border-current/70 flex items-center justify-center text-[10px] font-semibold"
+                          >
+                            Empty
+                          </div>
+                          <div className="text-[11px] leading-snug max-w-[260px]">
+                            <ControlPrompt
+                              text={
+                                hasFilter
+                                  ? `No matches for "${filterQuery.trim()}". Press [B] to clear.`
+                                  : 'Hold [A] on any book in All Books to place it on this shelf.'
+                              }
+                              glyphSize={11}
+                            />
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="relative w-full overflow-hidden pt-[8px] pb-[6px]">
+                          <div
+                            className="flex items-end transition-transform duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] will-change-transform"
+                            style={{
+                              paddingLeft: `${SHELF_PAD_X}px`,
+                              paddingRight: `${SHELF_PAD_X}px`,
+                              gap: `${SHELF_CARD_GAP}px`,
+                              transform: `translate3d(-${scrollX}px, 0, 0)`,
+                            }}
+                            data-testid={isActiveRow ? 'active-shelf-books-track' : undefined}
+                          >
+                            {row.books.map((book, bIdx) => {
+                              const bm = getBookMeta(book, row.tabIdx);
+                              const isBookSelected = isActiveRow && bIdx === rowSelIdx;
+                              return (
+                                <BookCoverCard
+                                  key={`${row.tabIdx}-${book.name}`}
+                                  title={book.name}
+                                  author={book.author}
+                                  cover={book.cover}
+                                  width={SHELF_COVER_W}
+                                  height={SHELF_COVER_H}
+                                  isSelected={isBookSelected}
+                                  isActiveRow={isActiveRow}
+                                  isLaunching={isBookSelected && launchingBookName === book.name}
+                                  progress={bm.pctRatio}
+                                  isStarted={bm.hasProgress}
+                                  isFinished={bm.isFinished}
+                                  darkMode={darkMode}
+                                  onClick={() => {
+                                    if (isBookSelected) {
+                                      onOpenBook(book);
+                                    } else {
+                                      onSelectShelfBook(rowIdx, bIdx);
+                                    }
+                                  }}
+                                  onDoubleClick={() => onOpenBook(book)}
+                                />
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Crisp Editorial Bookshelf Ledge */}
+                      <div className="px-[10px]">
+                        <div aria-hidden="true" className="w-full h-[2px] bg-current" />
+                        <div
+                          aria-hidden="true"
+                          className="w-[97%] mx-auto h-[1px] bg-current/35 mt-[1px]"
+                        />
+                      </div>
+                    </div>
+                  </section>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Focused Book Editorial Caption Bar (40px) */}
+          <div className="h-[40px] border-t border-current/45 px-3 py-[3px] flex flex-col justify-center shrink-0">
+            {activeShelfRow?.isNewFolder ? (
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[12.5px] font-bold leading-tight truncate">
+                    + New Custom Shelf
+                  </div>
+                  <div className="text-[10.5px] opacity-80 truncate">
+                    <ControlPrompt text="Press [A] to create a new shelf row" glyphSize={11} />
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={onRequestNewFolder}
+                  className="px-2 py-[2px] text-[10.5px] font-bold rounded-[3px] border border-current cursor-pointer hover:bg-[#1A1918] hover:text-[#B7B5AD] [.playdate-lcd-inverted_&]:hover:bg-[#B7B5AD] [.playdate-lcd-inverted_&]:hover:text-[#1A1918] shrink-0"
+                >
+                  Create
+                </button>
+              </div>
+            ) : selectedShelfBook && activeShelfRow ? (
+              (() => {
+                const meta = getBookMeta(selectedShelfBook, activeShelfRow.tabIdx);
+                return (
+                  <>
+                    <div className="flex items-center justify-between gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => onOpenBook(selectedShelfBook)}
+                        className="text-[12.5px] font-bold leading-tight truncate text-left cursor-pointer hover:underline min-w-0"
+                        data-testid="shelf-hero-title"
+                      >
+                        {selectedShelfBook.name}
+                      </button>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span className="text-[10px] font-mono-tabular opacity-80">
+                          {activeShelfBookIdx + 1}/{activeShelfBooks.length}
+                        </span>
                         <button
                           type="button"
-                          onClick={() => onAssignFolderForBook(book)}
-                          aria-label={`Book options for ${book.name}`}
-                          title="Book options (Hold A)"
+                          onClick={() => onAssignFolderForBook(selectedShelfBook)}
+                          aria-label={`Book options for ${selectedShelfBook.name}`}
                           data-testid="book-options-btn"
-                          className="px-1.5 py-[1px] text-[10.5px] font-bold rounded-[3px] border border-[#B7B5AD]/70 text-[#B7B5AD] [.playdate-lcd-inverted_&]:border-[#1A1918]/70 [.playdate-lcd-inverted_&]:text-[#1A1918] cursor-pointer hover:opacity-80"
+                          className="px-1.5 py-0 text-[10px] leading-[15px] font-bold rounded-[3px] border border-current cursor-pointer hover:bg-[#1A1918] hover:text-[#B7B5AD] [.playdate-lcd-inverted_&]:hover:bg-[#B7B5AD] [.playdate-lcd-inverted_&]:hover:text-[#1A1918] shrink-0"
                         >
                           Options
                         </button>
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 text-[10.5px] leading-tight mt-[1px]">
+                      <div className="flex items-center gap-1.5 min-w-0 opacity-85">
+                        {meta.subtitle && <span className="truncate">{meta.subtitle}</span>}
+                        {meta.subtitle && <span aria-hidden="true">·</span>}
+                        <span
+                          className="font-mono-tabular font-semibold shrink-0"
+                          data-testid={`book-status-${selectedShelfBook.name}`}
+                        >
+                          {meta.rightLabel}
+                        </span>
+                      </div>
+                      {meta.hasProgress && (
+                        <div
+                          className="relative h-[3px] w-[72px] flex items-center shrink-0"
+                          data-testid={`book-progress-${selectedShelfBook.name}`}
+                        >
+                          <div className="w-full h-[1px] bg-current/35" />
+                          <div
+                            className="absolute left-0 top-0 h-[3px] bg-current"
+                            style={{
+                              width: `${
+                                meta.isFinished
+                                  ? 100
+                                  : Math.max(4, Math.round(meta.pctRatio * 100))
+                              }%`,
+                            }}
+                          />
+                        </div>
                       )}
                     </div>
-                  </div>
-
-                  {/* Quiet Author / Series Subtitle Line (synced with Calibre metadata) */}
-                  {subtitle && (
-                    <div
-                      className={`text-[11px] leading-[1.15] truncate mt-[1px] transition-colors duration-100 ${
-                        isSelected
-                          ? 'text-[#B7B5AD]/85 [.playdate-lcd-inverted_&]:text-[#1A1918]/85'
-                          : 'opacity-75'
-                      }`}
-                      data-testid="book-author"
-                    >
-                      {subtitle}
-                    </div>
-                  )}
-
-                  {/* Inline 3px Editorial Reading Progress Bar for started/finished books */}
-                  {hasProgress && (
-                    <div
-                      className={`${subtitle ? 'mt-[3px]' : 'mt-[5px]'} relative h-[3px] w-full flex items-center`}
-                      aria-label={isFinished ? 'Finished' : `${pct}% read`}
-                      data-testid={`book-progress-${book.name}`}
-                    >
-                      <div
-                        className={`w-full h-[1px] ${
-                          isSelected
-                            ? 'bg-[#B7B5AD]/45 [.playdate-lcd-inverted_&]:bg-[#1A1918]/45'
-                            : 'bg-current/35'
-                        }`}
-                      />
-                      <div
-                        className={`absolute left-0 top-0 h-[3px] ${
-                          isSelected
-                            ? 'bg-[#B7B5AD] [.playdate-lcd-inverted_&]:bg-[#1A1918]'
-                            : 'bg-current'
-                        }`}
-                        style={{ width: `${isFinished ? 100 : Math.max(2, Math.round(pctRatio * 100))}%` }}
-                      />
-                    </div>
-                  )}
-
-                  {/* Row hairline in the 4px gutter between rows */}
-                  {localIdx < LIB_VISIBLE_ROWS - 1 && absIdx < books.length - 1 && !isSelected && (
-                    <div
-                      aria-hidden="true"
-                      className="pointer-events-none absolute -bottom-[2px] left-1 right-1 h-[1px] bg-current/30"
-                    />
-                  )}
-                </div>
-              );
-            })}
-
-            {/* Minimal Right-Edge Scrollbar when shelf exceeds 4 books */}
-            {showScrollbar && (
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute top-[2px] right-0 w-[3px]"
-                style={{ height: `${trackH}px` }}
-              >
-                <div className="absolute left-[1px] top-0 bottom-0 w-[1px] bg-current/35" />
-                <div
-                  className="absolute left-0 w-[3px] rounded-full bg-current folio-glide"
-                  style={{ height: `${thumbH}px`, transform: `translateY(${thumbY}px)` }}
-                />
+                  </>
+                );
+              })()
+            ) : (
+              <div className="text-[11.5px] opacity-80 truncate">
+                {activeShelfRow?.label ?? 'Library'} · Empty shelf
               </div>
             )}
           </div>
-        )}
-      </div>
+        </div>
+      ) : (
+        /* 4-Row Roomy Compact List View */
+        <div className="relative flex-1 overflow-hidden">
+          {isNewFolderTab ? (
+            <div className="h-full flex flex-col items-center justify-center text-center gap-2.5 px-6">
+              <p className="text-[15px] font-bold">Create a Custom Shelf</p>
+              <p className="text-[12.5px] opacity-85">
+                <ControlPrompt
+                  text={`Press [A] or click below to name a new folder (up to ${MAX_CUSTOM_FOLDERS}).`}
+                  glyphSize={11}
+                />
+              </p>
+              <button
+                type="button"
+                onClick={onRequestNewFolder}
+                className="mt-1 px-3.5 py-1.5 rounded-[4px] border-2 border-current text-[12.5px] font-bold cursor-pointer hover:opacity-80"
+              >
+                Name New Folder
+              </button>
+            </div>
+          ) : books.length === 0 ? (
+            <div className="h-full flex flex-col items-center justify-center text-center gap-1.5 px-6">
+              <p className="text-[14.5px] font-bold">
+                {hasFilter
+                  ? `No matches for "${filterQuery.trim()}"`
+                  : currentTabIndex === TAB_READING
+                    ? 'No books in progress yet.'
+                    : 'No books in this shelf yet.'}
+              </p>
+              <p className="text-[12px] opacity-80">
+                <ControlPrompt
+                  text={
+                    hasFilter
+                      ? 'Press [B] to clear the search filter.'
+                      : currentTabIndex === TAB_READING
+                        ? 'Open a book from All Books to begin reading.'
+                        : 'Hold [A] on any book in All Books to assign it here.'
+                  }
+                  glyphSize={11}
+                />
+              </p>
+            </div>
+          ) : (
+            <div
+              className="relative h-full px-[10px] py-[5px] overflow-hidden"
+              data-testid="compact-list-view"
+            >
+              <div
+                className="relative pr-[6px]"
+                role="listbox"
+                aria-label="Books in shelf"
+                data-visible-rows={visibleSlice.length}
+              >
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute top-0 left-0 right-[6px] rounded-[5px] bg-current folio-glide"
+                  style={{
+                    height: `${listRowH}px`,
+                    transform: `translateY(${localSelectedIdx * listRowPitch}px)`,
+                  }}
+                  data-testid="library-selection-pill"
+                />
 
-      {/* 24px Editorial Hint Strip */}
-      <div className="h-[24px] border-t border-current flex items-center justify-center px-2 text-[11.5px] font-semibold tracking-tight shrink-0">
-        [A] Open · Hold [A] Options · [L/R] Tab
+                {visibleSlice.map((book, localIdx) => {
+                  const absIdx = startIdx + localIdx;
+                  const isSelected = absIdx === safeSelIdx;
+                  const meta = getBookMeta(book, currentTabIndex);
+
+                  return (
+                    <div
+                      key={book.name}
+                      style={{
+                        height: `${listRowH}px`,
+                        marginBottom: localIdx < LIB_VISIBLE_ROWS - 1 ? '4px' : '0px',
+                      }}
+                      className="relative z-10 px-2.5 flex flex-col justify-center"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          role="option"
+                          aria-selected={isSelected}
+                          onClick={() => {
+                            if (isSelected) {
+                              onOpenBook(book);
+                            } else {
+                              onHighlightBook(absIdx);
+                            }
+                          }}
+                          onDoubleClick={() => onOpenBook(book)}
+                          className={`flex-1 min-w-0 text-left ${
+                            meta.subtitle
+                              ? 'text-[13px] leading-[1.12]'
+                              : 'text-[14px] leading-tight'
+                          } truncate cursor-pointer transition-colors duration-100 ${
+                            isSelected
+                              ? 'font-bold text-[#B7B5AD] [.playdate-lcd-inverted_&]:text-[#1A1918]'
+                              : 'font-medium'
+                          }`}
+                        >
+                          {book.name}
+                        </button>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span
+                            className={`text-[11px] font-semibold font-mono-tabular whitespace-nowrap transition-colors duration-100 ${
+                              isSelected
+                                ? 'text-[#B7B5AD]/90 [.playdate-lcd-inverted_&]:text-[#1A1918]/90'
+                                : 'opacity-80'
+                            }`}
+                            data-testid={`book-status-${book.name}`}
+                          >
+                            {meta.rightLabel}
+                          </span>
+                          {isSelected && (
+                            <button
+                              type="button"
+                              onClick={() => onAssignFolderForBook(book)}
+                              aria-label={`Book options for ${book.name}`}
+                              title="Book options (Hold A)"
+                              data-testid="book-options-btn"
+                              className="px-1.5 py-0 text-[10px] leading-[14px] font-bold rounded-[3px] border border-[#B7B5AD]/70 text-[#B7B5AD] [.playdate-lcd-inverted_&]:border-[#1A1918]/70 [.playdate-lcd-inverted_&]:text-[#1A1918] cursor-pointer hover:opacity-80"
+                            >
+                              Options
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {meta.subtitle && (
+                        <div
+                          className={`text-[10.5px] leading-[1.1] truncate mt-[1px] transition-colors duration-100 ${
+                            isSelected
+                              ? 'text-[#B7B5AD]/85 [.playdate-lcd-inverted_&]:text-[#1A1918]/85'
+                              : 'opacity-75'
+                          }`}
+                          data-testid="book-author"
+                        >
+                          {meta.subtitle}
+                        </div>
+                      )}
+
+                      {meta.hasProgress && (
+                        <div
+                          className={`${
+                            meta.subtitle ? 'mt-[3px]' : 'mt-[5px]'
+                          } relative h-[3px] w-full flex items-center`}
+                          aria-label={meta.isFinished ? 'Finished' : `${meta.pct}% read`}
+                          data-testid={`book-progress-${book.name}`}
+                        >
+                          <div
+                            className={`w-full h-[1px] ${
+                              isSelected
+                                ? 'bg-[#B7B5AD]/45 [.playdate-lcd-inverted_&]:bg-[#1A1918]/45'
+                                : 'bg-current/35'
+                            }`}
+                          />
+                          <div
+                            className={`absolute left-0 top-0 h-[3px] ${
+                              isSelected
+                                ? 'bg-[#B7B5AD] [.playdate-lcd-inverted_&]:bg-[#1A1918]'
+                                : 'bg-current'
+                            }`}
+                            style={{
+                              width: `${
+                                meta.isFinished
+                                  ? 100
+                                  : Math.max(2, Math.round(meta.pctRatio * 100))
+                              }%`,
+                            }}
+                          />
+                        </div>
+                      )}
+
+                      {localIdx < LIB_VISIBLE_ROWS - 1 &&
+                        absIdx < books.length - 1 &&
+                        !isSelected && (
+                          <div
+                            aria-hidden="true"
+                            className="pointer-events-none absolute -bottom-[2px] left-1 right-1 h-[1px] bg-current/30"
+                          />
+                        )}
+                    </div>
+                  );
+                })}
+
+                {showScrollbar && (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute top-[2px] right-0 w-[3px]"
+                    style={{ height: `${trackH}px` }}
+                  >
+                    <div className="absolute left-[1px] top-0 bottom-0 w-[1px] bg-current/35" />
+                    <div
+                      className="absolute left-0 w-[3px] rounded-full bg-current folio-glide"
+                      style={{ height: `${thumbH}px`, transform: `translateY(${thumbY}px)` }}
+                    />
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 24px Editorial Hint Strip with Interactive View Toggle */}
+      <div className="h-[24px] border-t border-current flex items-center justify-between px-2.5 text-[11px] font-semibold tracking-tight shrink-0">
+        <span className="truncate">
+          <ControlPrompt
+            text={
+              hasFilter
+                ? '[A] Open · Hold [A] Options · [B] Clear'
+                : isShelfMode
+                  ? '[A] Open · [L/R] Books · [U/D] Shelves'
+                  : '[A] Open · Hold [A] Options · [L/R] Tab'
+            }
+            glyphSize={11}
+          />
+        </span>
+        <button
+          type="button"
+          onClick={hasFilter ? onClearFilter : onToggleViewMode}
+          data-testid="library-view-toggle"
+          aria-label={hasFilter ? 'Clear search filter' : isShelfMode ? 'Switch to List view' : 'Switch to Shelf view'}
+          className="ml-2 px-1.5 py-[1px] rounded-[3px] border border-current text-[10.5px] font-bold inline-flex items-center gap-1 cursor-pointer hover:bg-[#1A1918] hover:text-[#B7B5AD] [.playdate-lcd-inverted_&]:hover:bg-[#B7B5AD] [.playdate-lcd-inverted_&]:hover:text-[#1A1918] shrink-0"
+        >
+          <PlaydateButtonGlyph glyph="B" size={11} />
+          <span>{hasFilter ? 'Clear' : isShelfMode ? 'List' : 'Shelf'}</span>
+        </button>
       </div>
     </div>
   );

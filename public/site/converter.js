@@ -1026,6 +1026,108 @@
     return { w: dstW, h: dstH, b: b };
   }
 
+  async function encodeGrayAlphaCoverTo1BitBase64(gaPixels, srcW, srcH) {
+    const COVER_W = 80;
+    const COVER_H = 114;
+    if (srcW <= 0 || srcH <= 0 || !gaPixels || gaPixels.length < srcW * srcH * 2) return null;
+
+    let dstW = srcW;
+    let dstH = srcH;
+    if (dstW > COVER_W || dstH > COVER_H) {
+      if (srcW * COVER_H >= srcH * COVER_W) {
+        dstW = COVER_W;
+        dstH = Math.max(1, Math.round((srcH * COVER_W) / srcW));
+      } else {
+        dstH = COVER_H;
+        dstW = Math.max(1, Math.round((srcW * COVER_H) / srcH));
+      }
+    }
+    dstW = Math.max(1, Math.min(COVER_W, dstW));
+    dstH = Math.max(1, Math.min(COVER_H, dstH));
+
+    const totalPx = dstW * dstH;
+    const scaled = new Uint8Array(totalPx);
+    const hist = new Uint32Array(256);
+
+    for (let dy = 0; dy < dstH; dy++) {
+      const sy0 = Math.floor((dy * srcH) / dstH);
+      const sy1 = Math.min(srcH, Math.max(sy0 + 1, Math.floor(((dy + 1) * srcH) / dstH)));
+      for (let dx = 0; dx < dstW; dx++) {
+        const sx0 = Math.floor((dx * srcW) / dstW);
+        const sx1 = Math.min(srcW, Math.max(sx0 + 1, Math.floor(((dx + 1) * srcW) / dstW)));
+        let sum = 0;
+        let cnt = 0;
+        for (let sy = sy0; sy < sy1; sy++) {
+          const srow = sy * srcW * 2;
+          for (let sx = sx0; sx < sx1; sx++) {
+            sum += compositeGaOverWhite(gaPixels[srow + sx * 2], gaPixels[srow + sx * 2 + 1]);
+            cnt++;
+          }
+        }
+        const v = cnt > 0 ? Math.floor(sum / cnt) : 255;
+        scaled[dy * dstW + dx] = v;
+        hist[v]++;
+      }
+    }
+
+    const loTarget = Math.floor((totalPx * 2) / 100);
+    const hiTarget = Math.floor((totalPx * 98) / 100);
+    let acc = 0;
+    let loVal = 0;
+    let hiVal = 255;
+    for (let i = 0; i < 256; i++) {
+      acc += hist[i];
+      if (acc >= loTarget) { loVal = i; break; }
+    }
+    acc = 0;
+    for (let i = 0; i < 256; i++) {
+      acc += hist[i];
+      if (acc >= hiTarget) { hiVal = i; break; }
+    }
+    if (hiVal > loVal + 16) {
+      const span = hiVal - loVal;
+      for (let i = 0; i < totalPx; i++) {
+        const v = scaled[i];
+        if (v <= loVal) scaled[i] = 0;
+        else if (v >= hiVal) scaled[i] = 255;
+        else scaled[i] = Math.floor(((v - loVal) * 255) / span);
+      }
+    }
+
+    const rowBytes = Math.ceil(dstW / 8);
+    const raw = new Uint8Array(rowBytes * dstH);
+    raw.fill(0xff);
+    const errBuf = new Int16Array(totalPx);
+    for (let i = 0; i < totalPx; i++) errBuf[i] = scaled[i];
+
+    for (let y = 0; y < dstH; y++) {
+      const dOff = y * rowBytes;
+      for (let x = 0; x < dstW; x++) {
+        const idx = y * dstW + x;
+        const oldV = errBuf[idx];
+        const newV = oldV >= 128 ? 255 : 0;
+        if (newV === 0) {
+          raw[dOff + (x >> 3)] &= ~(0x80 >> (x & 7));
+        }
+        const err = oldV - newV;
+        if (err !== 0) {
+          if (x + 1 < dstW) errBuf[idx + 1] += Math.trunc((err * 7) / 16);
+          if (y + 1 < dstH) {
+            const nr = idx + dstW;
+            if (x > 0) errBuf[nr - 1] += Math.trunc((err * 3) / 16);
+            errBuf[nr] += Math.trunc((err * 5) / 16);
+            if (x + 1 < dstW) errBuf[nr + 1] += Math.trunc(err / 16);
+          }
+        }
+      }
+    }
+
+    const compressed = await compressZlibBytes(raw);
+    const b = bytesToBase64(compressed);
+    if (!b) return null;
+    return { w: dstW, h: dstH, b: b };
+  }
+
   async function decodePngFallbackToGrayAlpha(bytes) {
     if (
       !bytes ||
@@ -1757,8 +1859,11 @@
 
     // Parse manifest <item id="..." href="..." properties="..." media-type="...">
     const manifest = new Map();
+    const manifestMeta = new Map();
     let navHref = '';
     let ncxHref = '';
+    let coverHref = '';
+    let coverFallbackHref = '';
     const itemTags = opfXml.match(/<(?:[a-z0-9_-]+:)?item\s+[^>]*>/gi) || [];
     for (let i = 0; i < itemTags.length; i++) {
       const tagText = itemTags[i];
@@ -1769,13 +1874,40 @@
         manifest.set(id, cleanHref);
         const props = (extractXmlAttribute(tagText, 'properties') || '').toLowerCase();
         const mediaType = (extractXmlAttribute(tagText, 'media-type') || '').toLowerCase();
+        const isRaster =
+          !mediaType.includes('svg') &&
+          (mediaType.startsWith('image/') || /\.(?:jpe?g|png|gif|bmp|webp)$/i.test(cleanHref));
+        manifestMeta.set(id, { href: cleanHref, isRaster: isRaster });
         if (!navHref && /\bnav\b/.test(props)) {
           navHref = cleanHref;
         }
         if (!ncxHref && mediaType === 'application/x-dtbncx+xml') {
           ncxHref = cleanHref;
         }
+        if (!coverHref && isRaster && /\bcover-image\b/.test(props)) {
+          coverHref = cleanHref;
+        }
+        if (!coverFallbackHref && isRaster && (/cover/i.test(id) || /cover/i.test(cleanHref))) {
+          coverFallbackHref = cleanHref;
+        }
       }
+    }
+    if (!coverHref) {
+      const metaTags = opfXml.match(/<(?:[a-z0-9_-]+:)?meta\s+[^>]*>/gi) || [];
+      for (let i = 0; i < metaTags.length; i++) {
+        const nameAttr = (extractXmlAttribute(metaTags[i], 'name') || '').trim().toLowerCase();
+        const contentAttr = (extractXmlAttribute(metaTags[i], 'content') || '').trim();
+        if (nameAttr === 'cover' && contentAttr) {
+          const itemInfo = manifestMeta.get(contentAttr);
+          if (itemInfo && itemInfo.isRaster) {
+            coverHref = itemInfo.href;
+            break;
+          }
+        }
+      }
+    }
+    if (!coverHref && coverFallbackHref) {
+      coverHref = coverFallbackHref;
     }
 
     // Check <spine toc="..."> pointer for EPUB2 NCX
@@ -2052,12 +2184,38 @@
     }
     const hasValidImages = images.some(function (im) { return im.w > 0 && im.h > 0 && im.b.length > 0; });
 
+    let coverImage = null;
+    if (coverHref) {
+      try {
+        const coverPath = normalizeZipPath(opfDir, coverHref);
+        const coverBytes =
+          (await readZipEntryBytes(zip, coverPath)) || (await readZipEntryBytes(zip, coverHref));
+        if (coverBytes && coverBytes.length > 0 && coverBytes.length <= 2 * 1024 * 1024) {
+          const lower = coverHref.toLowerCase();
+          const mime = lower.endsWith('.jpg') || lower.endsWith('.jpeg')
+            ? 'image/jpeg'
+            : lower.endsWith('.gif')
+              ? 'image/gif'
+              : lower.endsWith('.bmp')
+                ? 'image/bmp'
+                : 'image/png';
+          const decoded = await decodeImageBytesToGrayAlpha(coverBytes, mime);
+          if (decoded) {
+            coverImage = await encodeGrayAlphaCoverTo1BitBase64(decoded.ga, decoded.width, decoded.height);
+          }
+        }
+      } catch (_) {
+        // Fallback to editorial jacket
+      }
+    }
+
     return {
       title: bookTitle,
       sourceFormat: 'epub',
       chapters,
       notes,
       images: hasValidImages ? images : [],
+      cover: coverImage,
       body,
       wordCount: body.trim().split(/\s+/).length,
     };
@@ -2177,12 +2335,17 @@
         })
       : [];
     const hasValidImages = cleanImages.some(function (im) { return im.w > 0 && im.h > 0 && im.b.length > 0; });
+    const cleanCover =
+      book.cover && book.cover.w > 0 && book.cover.h > 0 && typeof book.cover.b === 'string' && book.cover.b.length > 0
+        ? { w: Math.floor(book.cover.w), h: Math.floor(book.cover.h), b: book.cover.b }
+        : null;
     const headerObj =
-      cleanNotes.length > 0 || hasValidImages
+      cleanNotes.length > 0 || hasValidImages || cleanCover
         ? Object.assign(
             { v: 5, chapters: cleanChapters },
             cleanNotes.length > 0 ? { notes: cleanNotes } : {},
-            hasValidImages ? { images: cleanImages } : {}
+            hasValidImages ? { images: cleanImages } : {},
+            cleanCover ? { cover: cleanCover } : {}
           )
         : { chapters: cleanChapters };
     const text = JSON.stringify(headerObj) + '\n---PDB---\n' + book.body;

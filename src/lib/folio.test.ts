@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import JSZip from 'jszip';
 import { deflate, inflate } from 'pako';
+import { formatVersionLabel, parsePdxInfoVersion } from './appVersion';
 import {
   CONTENT_HEIGHT,
   CRANK_MODE_OPTIONS,
@@ -60,6 +61,18 @@ import {
   toggleBookmarkForPage,
 } from './libraryLogic';
 import {
+  buildLibraryShelfRows,
+  computeBookOpenFrame,
+  computeShelfScrollX,
+  extractOpfCoverHref,
+  filterBooksByQuery,
+  generateProceduralCoverSpec,
+  getEditorialJacketStyle,
+  hashBookTitle,
+  isFooterSettingIndex,
+  searchBookBody,
+} from './folioV11';
+import {
   buildFlatEpubCacheKey,
   CALIBRE_EXPLICIT_NONE,
   cleanCalibreFilename,
@@ -73,7 +86,10 @@ import {
 } from './calibreMetadata';
 import {
   compress1BitPage,
+  COVER_OUT_H,
+  COVER_OUT_W,
   decodePdbImageTo1Bit,
+  encodeGrayAlphaCoverTo1BitBase64,
   encodeGrayAlphaTo1BitBase64,
   encodeXtc2Container,
   estimateBookXtcMetrics,
@@ -94,6 +110,17 @@ import {
   predictBatteryRemaining,
   recordBatteryPageTurn,
 } from './batteryPredictor';
+import {
+  BUTTON_GLYPH_BITMAPS,
+  BUTTON_GLYPH_SIZE,
+  FOLIO_MARK_BITMAP,
+  FOLIO_MARK_H,
+  FOLIO_MARK_W,
+  compileFolioMarkRects,
+  compileGlyphRects,
+  parseControlPromptTokens,
+  type ButtonGlyphId,
+} from './buttonGlyphs';
 
 const fixedMeasure = (text: string) => text.length * 8;
 
@@ -1519,8 +1546,8 @@ test('c_src/epub_bridge.c uses streaming XHTML extraction, chunked PDB finalizat
   );
 
   const pdxinfo = fs.readFileSync(path.resolve(process.cwd(), 'source/pdxinfo'), 'utf-8');
-  assert.match(pdxinfo, /version=1\.0\.30/);
-  assert.match(pdxinfo, /buildNumber=30/);
+  assert.match(pdxinfo, /version=1\.1\.0/);
+  assert.match(pdxinfo, /buildNumber=31/);
 });
 
 test('parseEpubArrayBuffer extracts EPUB2 (Discworld-style) and EPUB3 footnotes, skips back-links, and round-trips through parseBookContent', async () => {
@@ -1902,4 +1929,359 @@ test('Inline image invariants across C, Lua, Python, and vendored stb_image.h', 
   assert.ok(luaSrc.includes('MODAL_RECOVERY') && luaSrc.includes('Convert Without Images'), 'Lua startup must offer crash-recovery Convert Without Images modal');
   assert.ok(luaSrc.includes('state.pendingIndex'), 'Lua must persist pendingIndex before conversion and clear it after openBookStream succeeds');
 });
+
+test('Folio v1.1.0 pure logic: deterministic cover jackets, auto-flip typography dock, library filter, and book search', () => {
+  // Deterministic title hash & procedural 1-bit cover specs
+  assert.equal(hashBookTitle('Frankenstein'), hashBookTitle('Frankenstein'));
+  const styles = new Set(
+    ['Frankenstein', 'Pride and Prejudice', 'The Great Gatsby', 'Ulysses', 'Dune', 'Moby Dick'].map(
+      (t) => getEditorialJacketStyle(t)
+    )
+  );
+  assert.ok(styles.size >= 3, 'Title hash must distribute books across editorial jacket styles');
+
+  const specA = generateProceduralCoverSpec('Frankenstein', 'Mary Shelley');
+  const specB = generateProceduralCoverSpec('Frankenstein', 'Mary Shelley');
+  assert.deepEqual(specA, specB, 'Procedural 1-bit cover specs must be 100% deterministic per title/author');
+  const archetypes = new Set(
+    [
+      ['Adventures of Sherlock Holmes', 'Arthur Conan Doyle'],
+      ['Folio User Guide', 'Folio'],
+      ['Frankenstein', 'Mary Shelley'],
+      ['Northanger Abbey', 'Jane Austen'],
+      ['Pride and Prejudice', 'Jane Austen'],
+      ['The Great Gatsby', 'F. Scott Fitzgerald'],
+      ['Alice in Wonderland', 'Lewis Carroll'],
+    ].map(([t, a]) => generateProceduralCoverSpec(t, a).archetype)
+  );
+  assert.ok(archetypes.size >= 3, 'Procedural cover generator must produce varied archetypes across a library');
+
+  // Edge-clamped horizontal shelf camera math (zero empty left/right voids)
+  assert.equal(computeShelfScrollX(0, 7), 0, 'First book sits flush-left with zero empty margin');
+  assert.equal(computeShelfScrollX(0, 3), 0, 'Short shelves that fit within 400px never scroll');
+  const midScroll = computeShelfScrollX(3, 7);
+  const endScroll = computeShelfScrollX(6, 7);
+  assert.ok(midScroll > 0 && endScroll >= midScroll, 'Horizontal scroll advances smoothly and clamps at shelf end');
+  assert.equal(endScroll, 16 * 2 + 7 * 68 + 6 * 12 - 400, 'Last book aligns flush with right edge');
+
+  // Stacked shelf row builder: omits empty Reading, puts Reading first when active, collapses on search
+  const baseLib = buildMasterLibrary([]);
+  const rowsIdle = buildLibraryShelfRows(baseLib, ['Favourites', 'To Read'], {}, {}, 'az', '');
+  assert.equal(rowsIdle[0].label, 'All Books', 'When Reading is empty, All Books is first shelf row');
+  assert.equal(rowsIdle[1].label, 'Favourites');
+  assert.equal(rowsIdle[rowsIdle.length - 1].isNewFolder, true, 'Appends + New Folder row when slots remain');
+
+  const rowsWithReading = buildLibraryShelfRows(
+    baseLib,
+    ['Favourites'],
+    {},
+    { Frankenstein: { progress: 0.25, lastReadAt: 100 } },
+    'az',
+    ''
+  );
+  assert.equal(rowsWithReading[0].label, 'Reading', 'Reading shelf floats to top once a book is in progress');
+  assert.equal(rowsWithReading[0].books.length, 1);
+
+  const rowsFiltered = buildLibraryShelfRows(baseLib, ['Favourites'], {}, {}, 'az', 'Austen');
+  assert.equal(rowsFiltered.length, 1, 'Active search collapses shelf view to a single filtered row');
+  assert.equal(rowsFiltered[0].books.length, 2);
+
+  // Auto-flip live Typography bar dock position
+  assert.equal(isFooterSettingIndex(0), true, 'Footer HUD row flips bar to top');
+  assert.equal(isFooterSettingIndex(1), true, 'HUD Size row flips bar to top');
+  assert.equal(isFooterSettingIndex(2), false, 'Font Family row docks bar at bottom');
+  assert.equal(isFooterSettingIndex(9), false, 'Dark Mode row docks bar at bottom');
+
+  // Library filter matches title, author, and series case-insensitively
+  const sampleLib = buildMasterLibrary([]);
+  const austen = filterBooksByQuery(sampleLib, 'austen');
+  assert.equal(austen.length, 2, 'Author search for austen should match both Jane Austen titles');
+  const gatsby = filterBooksByQuery(sampleLib, 'GATSBY');
+  assert.equal(gatsby.length, 1);
+  assert.equal(gatsby[0].name, 'The Great Gatsby');
+  assert.equal(filterBooksByQuery(sampleLib, '   ').length, sampleLib.length);
+
+  // In-book text search: case-insensitive, skips \x06IMG: lines, deduplicates within 24 chars, caps at 50
+  const body = [
+    'Chapter One begins with a lantern in the fog.',
+    '\u0006IMG:1|lantern illustration alt text',
+    'Lantern light lantern glow inside one short span should dedupe.',
+    ...Array.from({ length: 65 }, (_, i) => `Paragraph ${i + 1} mentions the glowing lantern across the harbor.`),
+  ].join('\n\n');
+  const hits = searchBookBody(body, 'LANTERN', 50);
+  assert.equal(hits.length, 50, 'Book search must cap results at 50');
+  assert.ok(hits.every((h) => !h.snippet.includes('IMG:')), 'Search must skip inline image token lines');
+  assert.ok(hits[0].charIndex < 40);
+  assert.ok(hits[1].charIndex > hits[0].charIndex + 24, 'Nearby duplicate hits must be deduplicated');
+  assert.deepEqual(searchBookBody(body, 'nonexistent-xyz-token'), []);
+
+  // OPF cover discovery priority: EPUB3 cover-image > EPUB2 meta > filename heuristic (skipping SVG)
+  const manifest = {
+    svgCov: { href: 'images/cover.svg', mediaType: 'image/svg+xml', properties: 'cover-image' },
+    img2: { href: 'images/jacket.jpg', mediaType: 'image/jpeg', properties: '' },
+    img3: { href: 'images/hero.png', mediaType: 'image/png', properties: 'cover-image' },
+    fallbackCov: { href: 'images/cover_art.png', mediaType: 'image/png', properties: '' },
+  };
+  assert.equal(
+    extractOpfCoverHref('<metadata><meta name="cover" content="img2"/></metadata>', manifest),
+    'images/hero.png',
+    'EPUB3 raster cover-image takes top priority over EPUB2 meta and skips SVG'
+  );
+  const manifestEpub2 = {
+    svgCov: { href: 'images/cover.svg', mediaType: 'image/svg+xml', properties: 'cover-image' },
+    img2: { href: 'images/jacket.jpg', mediaType: 'image/jpeg', properties: '' },
+    fallbackCov: { href: 'images/cover_art.png', mediaType: 'image/png', properties: '' },
+  };
+  assert.equal(
+    extractOpfCoverHref('<metadata><meta content="img2" name="cover"/></metadata>', manifestEpub2),
+    'images/jacket.jpg',
+    'EPUB2 meta name=cover works regardless of attribute order'
+  );
+  assert.equal(
+    extractOpfCoverHref('<metadata></metadata>', { fallbackCov: manifest.fallbackCov }),
+    'images/cover_art.png',
+    'Filename cover heuristic works when OPF metadata is absent'
+  );
+});
+
+test('Folio v1.1.0 1-bit EPUB cover extraction round-trips through PDB v5 header and parser', async () => {
+  // Low-contrast 160x228 shaded cover -> contrast-stretched Floyd-Steinberg 80x114 thumbnail
+  const w = 160;
+  const h = 228;
+  const ga = new Uint8Array(w * h * 2);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const p = (y * w + x) * 2;
+      ga[p] = 80 + Math.floor((y / h) * 100);
+      ga[p + 1] = 255;
+    }
+  }
+  const encoded = encodeGrayAlphaCoverTo1BitBase64(ga, w, h);
+  assert.ok(encoded, 'Cover encoder must produce a valid 1-bit thumbnail');
+  assert.equal(encoded!.w, COVER_OUT_W);
+  assert.equal(encoded!.h, COVER_OUT_H);
+  const bits = decodePdbImageTo1Bit(encoded!);
+  assert.ok(bits && bits.length === Math.ceil(COVER_OUT_W / 8) * COVER_OUT_H);
+  // Contrast stretch + dithering must yield both black and white pixels
+  let hasBlack = false;
+  let hasWhite = false;
+  for (let i = 0; i < bits!.length; i++) {
+    if (bits![i] !== 0xff) hasBlack = true;
+    if (bits![i] !== 0x00) hasWhite = true;
+  }
+  assert.ok(hasBlack && hasWhite, 'Contrast-normalized dithered cover must contain both ink and paper pixels');
+
+  // Minimal valid 8-bit grayscale PNG helper
+  const makeTestPng = (pw: number, ph: number): Uint8Array => {
+    const crcTable = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      crcTable[n] = c >>> 0;
+    }
+    const crc32 = (buf: Uint8Array) => {
+      let c = 0xffffffff;
+      for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+      return (c ^ 0xffffffff) >>> 0;
+    };
+    const chunk = (type: string, data: Uint8Array) => {
+      const out = new Uint8Array(12 + data.length);
+      const dv = new DataView(out.buffer);
+      dv.setUint32(0, data.length);
+      for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+      out.set(data, 8);
+      dv.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)));
+      return out;
+    };
+    const ihdr = new Uint8Array(13);
+    const idv = new DataView(ihdr.buffer);
+    idv.setUint32(0, pw);
+    idv.setUint32(4, ph);
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 0; // grayscale
+    const rawScan = new Uint8Array(ph * (pw + 1));
+    for (let y = 0; y < ph; y++) {
+      rawScan[y * (pw + 1)] = 0;
+      for (let x = 0; x < pw; x++) {
+        rawScan[y * (pw + 1) + 1 + x] = ((x + y) % 8 < 4) ? 40 : 215;
+      }
+    }
+    const idat = deflate(rawScan);
+    const sig = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+    const c1 = chunk('IHDR', ihdr);
+    const c2 = chunk('IDAT', idat);
+    const c3 = chunk('IEND', new Uint8Array(0));
+    const png = new Uint8Array(sig.length + c1.length + c2.length + c3.length);
+    png.set(sig, 0);
+    png.set(c1, sig.length);
+    png.set(c2, sig.length + c1.length);
+    png.set(c3, sig.length + c1.length + c2.length);
+    return png;
+  };
+
+  const zip = new JSZip();
+  zip.file(
+    'META-INF/container.xml',
+    '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>'
+  );
+  zip.file(
+    'OEBPS/content.opf',
+    '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Cover Test</dc:title><meta name="cover" content="cov-img"/></metadata><manifest><item id="cov-img" href="cover.png" media-type="image/png" properties="cover-image"/><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/></spine></package>'
+  );
+  zip.file('OEBPS/cover.png', makeTestPng(80, 114));
+  zip.file('OEBPS/ch1.xhtml', '<html><body><h1>Chapter 1</h1><p>Hello Playdate cover shelf.</p></body></html>');
+
+  const epubBuf = await zip.generateAsync({ type: 'arraybuffer' });
+  const { parsed, rawPdbText } = await parseEpubArrayBuffer(epubBuf);
+  assert.ok(parsed.cover, 'parseEpubArrayBuffer must extract EPUB cover thumbnail');
+  assert.equal(parsed.cover!.w, 80);
+  assert.equal(parsed.cover!.h, 114);
+
+  const reparsed = parseBookContent(rawPdbText, true);
+  assert.ok(reparsed.cover, 'parseBookContent must round-trip optional PDB cover header');
+  assert.equal(reparsed.cover!.b, parsed.cover!.b);
+});
+
+test('Folio v1.1.0 C and Lua invariants for Cover Shelf, Live Typography Bar, and Chunked Search', () => {
+  const cSrc = fs.readFileSync(path.resolve(process.cwd(), 'c_src/epub_bridge.c'), 'utf-8');
+  assert.ok(/#define\s+COVER_OUT_W\s+80/.test(cSrc) && /#define\s+COVER_OUT_H\s+114/.test(cSrc), 'C bridge must define 80x114 cover dimensions');
+  assert.ok(cSrc.includes('extract_opf_cover_meta_id'), 'C bridge must extract EPUB2 meta cover id');
+  assert.ok(cSrc.includes('encode_gray_alpha_cover_to_1bit_b64'), 'C bridge must contrast-stretch and Floyd-Steinberg dither covers');
+  assert.ok(cSrc.includes('step_encode_book_cover'), 'C bridge must emit .cov sidecar and cover payload incrementally');
+  assert.ok(cSrc.includes('"cover"'), 'C bridge must emit cover phase and PDB header cover key');
+
+  const luaSrc = fs.readFileSync(path.resolve(process.cwd(), 'source/main.lua'), 'utf-8');
+  assert.ok(luaSrc.includes('libViewMode = "shelf"'), 'Lua state must default to Cover Shelf view mode');
+  assert.ok(luaSrc.includes('ui.drawBookCoverCard') && luaSrc.includes('ui.drawEditorialCover'), 'Lua must render real 1-bit covers and procedural fallback jackets');
+  assert.ok(luaSrc.includes('ui.rebuildShelfRows') && luaSrc.includes('ui.selectShelfRow') && luaSrc.includes('ui.computeShelfScrollX'), 'Lua must implement stacked shelf rows with smooth 2D scroll');
+  assert.ok(luaSrc.includes('ui.drawProceduralMotif') && luaSrc.includes('ui.coverPatterns') && luaSrc.includes('ui.coverPatternsInv'), 'Lua must precompute inverted procedural cover patterns');
+  assert.ok(luaSrc.includes('ui.procCover') && luaSrc.includes('ui.getProceduralCoverImage'), 'Lua must cache procedural cover bitmaps for 50fps gliding');
+  assert.ok(luaSrc.includes('ui.startBookOpenAnim') && luaSrc.includes('ui.drawBookOpenOverlay') && luaSrc.includes('anim.bookOpen'), 'Lua must animate opening a book from the shelf');
+  assert.ok(luaSrc.includes('replaces bookmark ribbon') && !luaSrc.includes('fillPolygon(bx, ry, bx + 6'), 'Lua shelf cover cards must use bottom reading progress bar instead of bookmark ribbon');
+  assert.ok(luaSrc.includes('ui.getTypoDockTargetY') && luaSrc.includes('ui.isFooterSettingRow'), 'Lua Typography modal must auto-flip between top and bottom docks');
+  assert.ok(luaSrc.includes('if readerFont then') && !luaSrc.includes('activeReadingFont'), 'Lua Typography library sample card must use readerFont');
+  assert.ok(luaSrc.includes('ui.stepBookSearch') && luaSrc.includes('ui.promptLibrarySearch'), 'Lua must support chunked in-book search and library filter search');
+  assert.ok(luaSrc.includes('*Extracting Cover*'), 'Lua EPUB indexer must display Extracting Cover phase');
+  assert.ok(luaSrc.includes('ui.drawKeyboardOverlay()'), 'Lua Reader must draw keyboard overlay for in-book search');
+
+  // Verify two-phase physical shelf-open (hinged cover -> open two-page spread + fluttering pages) -> Phase 2 zoom-in
+  const startRect = { x: 16, y: 25, w: 68, h: 96 };
+  const f0 = computeBookOpenFrame(0, startRect, 400, 240);
+  const fHinge = computeBookOpenFrame(0.10, startRect, 400, 240);
+  const fSpread = computeBookOpenFrame(0.45, startRect, 400, 240);
+  const fZoom = computeBookOpenFrame(0.80, startRect, 400, 240);
+  const f1 = computeBookOpenFrame(1, startRect, 400, 240);
+
+  assert.equal(f0.x, 16);
+  assert.equal(f0.y, 25);
+  assert.equal(f0.w, 68);
+  assert.equal(f0.h, 96);
+  assert.equal(f0.zoomT, 0);
+  assert.equal(f0.leftSpreadW, 0);
+  assert.equal(f0.flutterPages.length, 0);
+
+  // Phase 1a: Front cover still hinging open to the left, right page stays near shelf scale
+  assert.ok(fHinge.frontCoverRightW > 20, 'Early Phase 1 frame should show front cover swinging open');
+  assert.equal(fHinge.leftSpreadW, 0);
+  assert.equal(fHinge.zoomT, 0);
+
+  // Phase 1b: Real two-page hardcover spread right on the library shelf with fluttering pages across the spine
+  assert.equal(fSpread.zoomT, 0, 'Book should remain at shelf spread scale while pages flutter in Phase 1');
+  assert.ok(fSpread.x >= 80, 'Book #1 near left edge should nudge right so left cover unfolds cleanly in view');
+  assert.ok(fSpread.w < 100 && fSpread.h < 130, 'Open spread on shelf should stay compact before Phase 2 zoom');
+  assert.equal(fSpread.frontCoverRightW, 0, 'Front cover should have swung past 90 deg by mid-Phase 1');
+  assert.ok(fSpread.leftSpreadW > 50, 'Opened left page should unfold cleanly to the left of the spine');
+  assert.ok(fSpread.flutterPages.length >= 2, 'Mid-Phase 1 spread should display multiple staggered fluttering pages');
+  assert.ok(fSpread.flutterPages.every((p) => p.archPx >= 2 && p.shadowW >= 2), 'Fluttering leaves should carry crisp arch and fold shadow');
+  assert.ok(fSpread.foreEdgeLines >= 2, 'Stacked right fore-edge lines should be visible on the open spread');
+
+  // Phase 2: Zooming into the right-hand reading page
+  assert.ok(fZoom.zoomT > 0.4 && fZoom.zoomT < 0.9, 'Phase 2 should smoothly interpolate zoom toward full screen');
+  assert.ok(fZoom.w > 200 && fZoom.w < 400, 'Right page should expand smoothly toward 400px during zoom');
+
+  // Landing at t = 1: Right page fills 400x240 seamlessly
+  assert.equal(f1.x, 0);
+  assert.equal(f1.y, 0);
+  assert.equal(f1.w, 400);
+  assert.equal(f1.h, 240);
+  assert.equal(f1.zoomT, 1);
+  assert.equal(f1.frontCoverRightW, 0);
+  assert.equal(f1.flutterPages.length, 0);
+  assert.equal(f1.foreEdgeLines, 0);
+  assert.ok(luaSrc.includes('leafStarts = { 0.22, 0.32, 0.42 }') && luaSrc.includes('leftW'), 'Lua book-open overlay must render 2-phase hinged spread, 3 fluttering spine leaves, and Phase 2 zoom');
+});
+
+test('11x11 pixel-art Playdate button sprites, control prompt tokenizer, and Lua rich sprite parity', () => {
+  const glyphIds = Object.keys(BUTTON_GLYPH_BITMAPS) as ButtonGlyphId[];
+  assert.deepEqual(
+    glyphIds.sort(),
+    ['A', 'B', 'CRANK', 'DOWN', 'LEFT', 'LR', 'MENU', 'RIGHT', 'UD', 'UP'],
+    'All 10 Playdate hardware button sprites must be defined'
+  );
+
+  for (const id of glyphIds) {
+    const rows = BUTTON_GLYPH_BITMAPS[id];
+    assert.equal(rows.length, BUTTON_GLYPH_SIZE, `Glyph ${id} must have ${BUTTON_GLYPH_SIZE} rows`);
+    for (const row of rows) {
+      assert.equal(row.length, BUTTON_GLYPH_SIZE, `Glyph ${id} rows must be ${BUTTON_GLYPH_SIZE}px wide`);
+      assert.match(row, /^[#.]+$/, `Glyph ${id} rows must contain only '#' and '.'`);
+    }
+    const rects = compileGlyphRects(id);
+    assert.ok(rects.length >= 6, `Glyph ${id} must compile into crisp 1-bit pixel rects`);
+  }
+
+  const shelfSegs = parseControlPromptTokens('[A] Open · [L/R] Books · [U/D] Shelves');
+  assert.deepEqual(
+    shelfSegs.filter((s) => s.kind === 'glyph').map((s) => s.glyph),
+    ['A', 'LR', 'UD']
+  );
+
+  const compoundSegs = parseControlPromptTokens('[A/B] or [Right] Close · [U/D / Crank] Scroll · [Menu]');
+  assert.deepEqual(
+    compoundSegs.filter((s) => s.kind === 'glyph').map((s) => s.glyph),
+    ['A', 'B', 'RIGHT', 'UD', 'CRANK', 'MENU']
+  );
+
+  assert.equal(FOLIO_MARK_BITMAP.length, FOLIO_MARK_H, 'Folio open-book mark must be 9px tall');
+  for (const row of FOLIO_MARK_BITMAP) {
+    assert.equal(row.length, FOLIO_MARK_W, 'Folio open-book mark rows must be 11px wide');
+    assert.match(row, /^[#.]+$/);
+  }
+  assert.ok(compileFolioMarkRects().length >= 8, 'Folio open-book mark must compile into crisp 1-bit pixel rects');
+
+  const luaSrc = fs.readFileSync(path.resolve(process.cwd(), 'source/main.lua'), 'utf-8');
+  assert.ok(luaSrc.includes('ui.btnSpritePatterns') && luaSrc.includes('function ui.getButtonSprite'), 'Lua must build cached 11x11 1-bit button sprites');
+  assert.ok(luaSrc.includes('ui.folioMarkPattern') && luaSrc.includes('function ui.drawFolioColophon'), 'Lua must render subtle 1-bit Folio open-book colophon');
+  assert.ok(luaSrc.includes('function ui.drawRichText') && luaSrc.includes('function ui.drawRichTextWrapped'), 'Lua must render inline button sprites in single-line and wrapped UI prompts');
+  assert.ok(!/gfx\.drawText(?:Aligned)?\([^)\n]*"[^"\n]*\[(?:A|B|U\/D|L\/R|Left|Right|Up|Down)\]/.test(luaSrc), 'Lua UI prompts must route bracketed hardware button tokens through ui.drawRichText');
+});
+
+test('Library Pause Card version reads dynamically from source/pdxinfo and stays synced with package.json', () => {
+  assert.equal(parsePdxInfoVersion('name=Folio\nversion=1.2.3\nbuildNumber=40\n'), '1.2.3');
+  assert.equal(parsePdxInfoVersion('name=Folio\n'), null);
+  assert.equal(formatVersionLabel('1.1.0'), 'v1.1.0');
+  assert.equal(formatVersionLabel('v1.1.0'), 'v1.1.0');
+  assert.equal(formatVersionLabel(''), '');
+
+  const pdxinfoRaw = fs.readFileSync(path.resolve(process.cwd(), 'source/pdxinfo'), 'utf-8');
+  const pdxVer = parsePdxInfoVersion(pdxinfoRaw);
+  const pkg = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf-8')) as {
+    version: string;
+  };
+  assert.ok(pdxVer, 'source/pdxinfo must declare a non-empty version');
+  assert.equal(pkg.version, pdxVer, 'package.json version must stay synced with source/pdxinfo');
+
+  const luaSrc = fs.readFileSync(path.resolve(process.cwd(), 'source/main.lua'), 'utf-8');
+  assert.ok(
+    luaSrc.includes('local appVer = pd.metadata and pd.metadata.version'),
+    'Lua Library Pause Card must read version dynamically from pd.metadata.version (pdxinfo)'
+  );
+  assert.ok(
+    luaSrc.includes('gfx.drawTextAligned("v" .. tostring(appVer), 182, verY, kTextAlignment.right)'),
+    'Lua Library Pause Card must right-align the version number beside the Folio colophon'
+  );
+});
+
+
+
 

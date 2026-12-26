@@ -1,4 +1,4 @@
-import type { BookImage, Chapter, Footnote, ParsedBook } from '../types';
+import type { BookImage, Chapter, Footnote, NavTab, ParsedBook } from '../types';
 
 const PDB_SEPARATOR = '\n---PDB---\n';
 
@@ -78,11 +78,13 @@ export function parseBookContent(rawText: string, isPDB: boolean): ParsedBook {
   let rawChapters: Array<{ title?: string; index?: number }> = [];
   let rawNotes: Array<{ pos?: number; mark?: string; text?: string }> = [];
   let rawImages: Array<{ w?: number; h?: number; b?: string }> = [];
+  let rawCover: { w?: number; h?: number; b?: string } | undefined;
   try {
     const metadata = JSON.parse(headerJson) as {
       chapters?: Array<{ title?: string; index?: number }>;
       notes?: Array<{ pos?: number; mark?: string; text?: string }>;
       images?: Array<{ w?: number; h?: number; b?: string }>;
+      cover?: { w?: number; h?: number; b?: string };
     };
     if (Array.isArray(metadata.chapters)) {
       rawChapters = metadata.chapters;
@@ -92,6 +94,9 @@ export function parseBookContent(rawText: string, isPDB: boolean): ParsedBook {
     }
     if (Array.isArray(metadata.images)) {
       rawImages = metadata.images;
+    }
+    if (metadata.cover && typeof metadata.cover === 'object') {
+      rawCover = metadata.cover;
     }
   } catch {
     // Graceful fallback if header JSON is malformed
@@ -136,12 +141,23 @@ export function parseBookContent(rawText: string, isPDB: boolean): ParsedBook {
     return w > 0 && h > 0 && b.length > 0 ? { w, h, b } : { w: 0, h: 0, b: '' };
   });
 
+  let cover: BookImage | undefined;
+  if (rawCover) {
+    const cw = Math.max(0, Math.floor(Number(rawCover.w ?? 0)));
+    const ch = Math.max(0, Math.floor(Number(rawCover.h ?? 0)));
+    const cb = typeof rawCover.b === 'string' ? rawCover.b : '';
+    if (cw > 0 && ch > 0 && cb.length > 0) {
+      cover = { w: cw, h: ch, b: cb };
+    }
+  }
+
   return {
     isPDB: true,
     body,
     chapters,
     notes,
     images,
+    ...(cover ? { cover } : {}),
     totalChars: body.length,
   };
 }
@@ -257,7 +273,7 @@ export function findCurrentChapter(chapters: Chapter[], charIndex: number): stri
 }
 
 export function getNavInitialSelectedIndex(
-  navTab: 'bookmarks' | 'chapters',
+  navTab: NavTab,
   chapters: Chapter[],
   charIndex: number,
   hasJumpBack: boolean

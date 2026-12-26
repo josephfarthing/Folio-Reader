@@ -2,6 +2,7 @@ import JSZip from 'jszip';
 import { deflate, inflate } from 'pako';
 import type { BookImage, Chapter, Footnote, ParsedBook } from '../types';
 import { parseMetadataOpfXml } from './calibreMetadata';
+import { extractOpfCoverHref } from './folioV11';
 
 export const XTC_SCREEN_W = 400;
 export const XTC_PAGE_H = 224;
@@ -13,6 +14,8 @@ export const MAX_BOOK_IMAGES = 64;
 export const MAX_IMAGE_OUT_W = 348;
 export const MAX_IMAGE_OUT_H = 184;
 export const MAX_IMAGE_ARENA_BYTES = 384 * 1024;
+export const COVER_OUT_W = 80;
+export const COVER_OUT_H = 114;
 
 const INLINE_ITALIC_ON = '\u0002';
 const INLINE_ITALIC_OFF = '\u0003';
@@ -231,6 +234,123 @@ export function encodeGrayAlphaTo1BitBase64(
             if (x + 1 < dstW) errBuf[nr + 1] += qerr;
           }
           if (y + 2 < dstH) errBuf[idx + dstW * 2] += qerr;
+        }
+      }
+    }
+  }
+
+  const compressed = deflate(raw, { level: 6 });
+  const b = bytesToBase64(compressed);
+  if (!b) return null;
+  return { w: dstW, h: dstH, b };
+}
+
+/**
+ * Converts a 2-channel Gray+Alpha book cover into an 80x114 (aspect-preserving)
+ * 1-bit MSB Playdate thumbnail using 2%-98% histogram contrast normalization
+ * and Floyd-Steinberg dithering, matching `encode_gray_alpha_cover_to_1bit_b64` in C.
+ */
+export function encodeGrayAlphaCoverTo1BitBase64(
+  gaPixels: Uint8Array,
+  srcW: number,
+  srcH: number
+): BookImage | null {
+  if (srcW <= 0 || srcH <= 0 || gaPixels.length < srcW * srcH * 2) return null;
+
+  let dstW = srcW;
+  let dstH = srcH;
+  if (dstW > COVER_OUT_W || dstH > COVER_OUT_H) {
+    if (srcW * COVER_OUT_H >= srcH * COVER_OUT_W) {
+      dstW = COVER_OUT_W;
+      dstH = Math.max(1, Math.round((srcH * COVER_OUT_W) / srcW));
+    } else {
+      dstH = COVER_OUT_H;
+      dstW = Math.max(1, Math.round((srcW * COVER_OUT_H) / srcH));
+    }
+  }
+  dstW = Math.max(1, Math.min(COVER_OUT_W, dstW));
+  dstH = Math.max(1, Math.min(COVER_OUT_H, dstH));
+
+  const totalPx = dstW * dstH;
+  const scaled = new Uint8Array(totalPx);
+  const hist = new Uint32Array(256);
+
+  for (let dy = 0; dy < dstH; dy++) {
+    const sy0 = Math.floor((dy * srcH) / dstH);
+    const sy1 = Math.min(srcH, Math.max(sy0 + 1, Math.floor(((dy + 1) * srcH) / dstH)));
+    for (let dx = 0; dx < dstW; dx++) {
+      const sx0 = Math.floor((dx * srcW) / dstW);
+      const sx1 = Math.min(srcW, Math.max(sx0 + 1, Math.floor(((dx + 1) * srcW) / dstW)));
+      let sum = 0;
+      let cnt = 0;
+      for (let sy = sy0; sy < sy1; sy++) {
+        const srow = sy * srcW * 2;
+        for (let sx = sx0; sx < sx1; sx++) {
+          sum += compositeGaOverWhite(gaPixels[srow + sx * 2], gaPixels[srow + sx * 2 + 1]);
+          cnt++;
+        }
+      }
+      const v = cnt > 0 ? Math.floor(sum / cnt) : 255;
+      scaled[dy * dstW + dx] = v;
+      hist[v]++;
+    }
+  }
+
+  // 2% - 98% contrast stretch
+  const loTarget = Math.floor((totalPx * 2) / 100);
+  const hiTarget = Math.floor((totalPx * 98) / 100);
+  let acc = 0;
+  let loVal = 0;
+  let hiVal = 255;
+  for (let i = 0; i < 256; i++) {
+    acc += hist[i];
+    if (acc >= loTarget) {
+      loVal = i;
+      break;
+    }
+  }
+  acc = 0;
+  for (let i = 0; i < 256; i++) {
+    acc += hist[i];
+    if (acc >= hiTarget) {
+      hiVal = i;
+      break;
+    }
+  }
+  if (hiVal > loVal + 16) {
+    const span = hiVal - loVal;
+    for (let i = 0; i < totalPx; i++) {
+      const v = scaled[i];
+      if (v <= loVal) scaled[i] = 0;
+      else if (v >= hiVal) scaled[i] = 255;
+      else scaled[i] = Math.floor(((v - loVal) * 255) / span);
+    }
+  }
+
+  // Floyd-Steinberg dithering (1 = white, 0 = black)
+  const rowBytes = Math.ceil(dstW / 8);
+  const raw = new Uint8Array(rowBytes * dstH);
+  raw.fill(0xff);
+  const errBuf = new Int16Array(totalPx);
+  for (let i = 0; i < totalPx; i++) errBuf[i] = scaled[i];
+
+  for (let y = 0; y < dstH; y++) {
+    const dOff = y * rowBytes;
+    for (let x = 0; x < dstW; x++) {
+      const idx = y * dstW + x;
+      const oldV = errBuf[idx];
+      const newV = oldV >= 128 ? 255 : 0;
+      if (newV === 0) {
+        raw[dOff + (x >> 3)] &= ~(0x80 >> (x & 7));
+      }
+      const err = oldV - newV;
+      if (err !== 0) {
+        if (x + 1 < dstW) errBuf[idx + 1] += Math.trunc((err * 7) / 16);
+        if (y + 1 < dstH) {
+          const nr = idx + dstW;
+          if (x > 0) errBuf[nr - 1] += Math.trunc((err * 3) / 16);
+          errBuf[nr] += Math.trunc((err * 5) / 16);
+          if (x + 1 < dstW) errBuf[nr + 1] += Math.trunc(err / 16);
         }
       }
     }
@@ -1731,17 +1851,60 @@ export async function parseEpubArrayBuffer(buffer: ArrayBuffer): Promise<{
   const hasValidImages = images.some((im) => im.w > 0 && im.h > 0 && im.b.length > 0);
   const finalImages = hasValidImages ? images : [];
 
+  // Optional book cover thumbnail (80x114 contrast-normalized Floyd-Steinberg 1-bit)
+  let coverImage: BookImage | undefined;
+  const coverHref = extractOpfCoverHref(opfXml, manifest);
+  if (coverHref) {
+    const coverPath = normalizeZipPath(opfDir, coverHref);
+    const coverEntry =
+      zip.file(coverPath) ||
+      zip.file(coverHref) ||
+      zipEntryByLower.get(coverPath.toLowerCase()) ||
+      zipEntryByLower.get(coverHref.toLowerCase());
+    if (coverEntry) {
+      try {
+        const coverBytes = await coverEntry.async('uint8array');
+        if (coverBytes.length > 0 && coverBytes.length <= 2 * 1024 * 1024) {
+          const extLower = coverHref.toLowerCase();
+          const mime =
+            extLower.endsWith('.jpg') || extLower.endsWith('.jpeg')
+              ? 'image/jpeg'
+              : extLower.endsWith('.gif')
+                ? 'image/gif'
+                : extLower.endsWith('.bmp')
+                  ? 'image/bmp'
+                  : 'image/png';
+          const decoded = await decodeImageBytesToGrayAlpha(coverBytes, mime);
+          if (decoded) {
+            const candidate = encodeGrayAlphaCoverTo1BitBase64(
+              decoded.ga,
+              decoded.width,
+              decoded.height
+            );
+            if (candidate) coverImage = candidate;
+          }
+        }
+      } catch {
+        // Fallback cleanly to editorial typographic jacket
+      }
+    }
+  }
+
   const headerObj: {
     v: number;
     chapters: Array<{ title: string; index: number }>;
     notes?: Array<{ pos: number; mark: string; text: string }>;
     images?: BookImage[];
+    cover?: BookImage;
   } = { v: EPUB_PDB_VERSION, chapters: metaChapters };
   if (metaNotes.length > 0) {
     headerObj.notes = metaNotes;
   }
   if (finalImages.length > 0) {
     headerObj.images = finalImages;
+  }
+  if (coverImage) {
+    headerObj.cover = coverImage;
   }
 
   const rawPdbText = `${JSON.stringify(headerObj)}\n---PDB---\n${fullText}`;
@@ -1753,6 +1916,7 @@ export async function parseEpubArrayBuffer(buffer: ArrayBuffer): Promise<{
       chapters,
       notes,
       images: finalImages,
+      ...(coverImage ? { cover: coverImage } : {}),
       totalChars: fullText.length,
     },
     rawPdbText,

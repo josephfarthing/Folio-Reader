@@ -14,10 +14,14 @@ import {
   type JumpOrigin,
   type LibrarySortMode,
   type MarginPreset,
+  type NavTab,
   type Scene,
   type SpacingPreset,
 } from '../types';
+import { isFooterSettingIndex, type BookSearchMatch } from '../lib/folioV11';
+import { FOLIO_VERSION_LABEL } from '../lib/appVersion';
 import { TUTORIAL_STEPS, stepTutorial, type TutorialStep } from '../lib/tutorialSteps';
+import { ControlPrompt, FolioColophon, PlaydateButtonGlyph } from './PlaydateButtonIcon';
 
 export type ActiveModal =
   | 'none'
@@ -26,13 +30,14 @@ export type ActiveModal =
   | 'settings'
   | 'folder-assign'
   | 'new-folder'
+  | 'library-search'
   | 'tutorial'
   | 'footnote';
 
 export interface ScreenModalsProps {
   modal: ActiveModal;
-  navTab: 'bookmarks' | 'chapters';
-  onChangeNavTab: (tab: 'bookmarks' | 'chapters') => void;
+  navTab: NavTab;
+  onChangeNavTab: (tab: NavTab) => void;
   scene: Scene;
   bookTitle: string | null;
   progress: number;
@@ -44,6 +49,13 @@ export interface ScreenModalsProps {
   chapters: Chapter[];
   bookmarks: Bookmark[];
   lastJumpOrigin: JumpOrigin | null;
+  bookSearchQuery: string;
+  bookSearchResults: BookSearchMatch[];
+  onBookSearchSubmit: (query: string) => void;
+  libraryFilterQuery: string;
+  onOpenLibrarySearch: () => void;
+  onApplyLibraryFilter: (query: string) => void;
+  onClearLibraryFilter: () => void;
   settings: FolioSettings;
   folders: string[];
   currentTabIndex: number;
@@ -56,7 +68,7 @@ export interface ScreenModalsProps {
   onSelectIndex: (idx: number) => void;
   onClose: () => void;
   onReturnToLibrary: () => void;
-  onOpenNav: (tab?: 'bookmarks' | 'chapters') => void;
+  onOpenNav: (tab?: NavTab) => void;
   onOpenSettings: () => void;
   onOpenTutorial: () => void;
   onCompleteTutorial: () => void;
@@ -80,7 +92,6 @@ export interface ScreenModalsProps {
 
 const MARGIN_KEYS: MarginPreset[] = ['compact', 'normal', 'wide'];
 const SPACING_KEYS: SpacingPreset[] = ['tight', 'normal', 'relaxed'];
-const SETTINGS_VISIBLE_ROWS = 5;
 const NAV_VISIBLE_ROWS = 4;
 const FOLDER_VISIBLE_ROWS = 5;
 
@@ -208,6 +219,13 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
   chapters,
   bookmarks,
   lastJumpOrigin,
+  bookSearchQuery,
+  bookSearchResults,
+  onBookSearchSubmit,
+  libraryFilterQuery,
+  onOpenLibrarySearch,
+  onApplyLibraryFilter,
+  onClearLibraryFilter,
   settings,
   folders,
   currentTabIndex,
@@ -243,9 +261,21 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
 }) => {
   const [folderNameInput, setFolderNameInput] = useState('');
   const [folderError, setFolderError] = useState<string | null>(null);
+  const [searchDraft, setSearchDraft] = useState(bookSearchQuery);
+  const [libSearchDraft, setLibSearchDraft] = useState(libraryFilterQuery);
   const footnoteBodyRef = useRef<HTMLDivElement | null>(null);
   const [footnoteMaxScroll, setFootnoteMaxScroll] = useState<number>(0);
   const [footnoteViewH, setFootnoteViewH] = useState<number>(132);
+
+  useEffect(() => {
+    setSearchDraft(bookSearchQuery);
+  }, [bookSearchQuery, modal]);
+
+  useEffect(() => {
+    if (modal === 'library-search') {
+      setLibSearchDraft(libraryFilterQuery);
+    }
+  }, [libraryFilterQuery, modal]);
 
   const activeNoteIdx =
     pageFootnotes.length > 0
@@ -282,8 +312,9 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
 
   if (modal === 'none') return null;
 
-  const modalShellClass =
-    'rounded-[5px] border-2 border-current bg-[#B7B5AD] [.playdate-lcd-inverted_&]:bg-[#1A1918] shadow-[3px_3px_0_currentColor] folio-sheet-enter';
+  const modalShellBaseClass =
+    'rounded-[5px] border-2 border-current bg-[#B7B5AD] [.playdate-lcd-inverted_&]:bg-[#1A1918] shadow-[3px_3px_0_currentColor]';
+  const modalShellClass = `${modalShellBaseClass} folio-sheet-enter`;
   const solidBtnClass =
     'bg-[#1A1918] text-[#B7B5AD] [.playdate-lcd-inverted_&]:bg-[#B7B5AD] [.playdate-lcd-inverted_&]:text-[#1A1918]';
   const hoverInvertBtnClass =
@@ -307,15 +338,18 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
           {scene === 'READER' && bookTitle ? (
             <>
               <div>
-                <p className="text-[13.5px] font-bold leading-snug line-clamp-2">{bookTitle}</p>
-                <div className="border-b border-current my-2" />
+                <div className="mb-1 opacity-70">
+                  <FolioColophon compact />
+                </div>
+                <p className="text-[13px] font-bold leading-snug line-clamp-2">{bookTitle}</p>
+                <div className="border-b border-current my-1.5" />
                 <p className="text-[13px] font-bold font-mono-tabular">
                   {settings.renderMode === 'xtc2'
                     ? `p.${pageNumber}/${totalPagesEstimate} · ${pct}%`
                     : `${pct}% · ${remainingTimeLabel}`}
                 </p>
                 {currentChapter && (
-                  <p className="text-[12px] opacity-85 line-clamp-2 mt-1.5">{currentChapter}</p>
+                  <p className="text-[11.5px] opacity-85 line-clamp-2 mt-1">{currentChapter}</p>
                 )}
               </div>
               <div className="pt-1.5 border-t border-current flex items-center justify-between text-[11px] font-semibold font-mono-tabular">
@@ -326,7 +360,17 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
           ) : (
             <>
               <div>
-                <p className="text-[15px] font-bold">Folio</p>
+                <div className="flex items-baseline justify-between gap-2">
+                  <FolioColophon />
+                  {FOLIO_VERSION_LABEL && (
+                    <span
+                      className="text-[11px] font-semibold font-mono-tabular opacity-75 shrink-0"
+                      data-testid="folio-version"
+                    >
+                      {FOLIO_VERSION_LABEL}
+                    </span>
+                  )}
+                </div>
                 <div className="border-b border-current my-2" />
                 <p className="text-[12px] opacity-85 leading-relaxed">
                   Minimalist Playdate e-reader. Zero idle screen writes.
@@ -374,6 +418,29 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
           )}
           {scene === 'LIBRARY' && (
             <>
+              {!isCustomFolder &&
+                (libraryFilterQuery.trim() ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClearLibraryFilter();
+                      onClose();
+                    }}
+                    data-testid="pause-clear-search-btn"
+                    className={`w-full text-left px-2.5 py-1.5 rounded-[4px] text-[13px] font-semibold border border-current ${hoverInvertBtnClass} cursor-pointer`}
+                  >
+                    Clear Search
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={onOpenLibrarySearch}
+                    data-testid="pause-search-btn"
+                    className={`w-full text-left px-2.5 py-1.5 rounded-[4px] text-[13px] font-semibold border border-current ${hoverInvertBtnClass} cursor-pointer`}
+                  >
+                    Search
+                  </button>
+                ))}
               <button
                 type="button"
                 onClick={onToggleLibSort}
@@ -383,15 +450,6 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
                 <span>Sort</span>
                 <span className="font-mono-tabular">{libSort === 'recent' ? 'Recent' : 'A-Z'}</span>
               </button>
-              {!isCustomFolder && (
-                <button
-                  type="button"
-                  onClick={onOpenTutorial}
-                  className={`w-full text-left px-2.5 py-1.5 rounded-[4px] text-[13px] font-semibold border border-current ${hoverInvertBtnClass} cursor-pointer`}
-                >
-                  Tutorial
-                </button>
-              )}
             </>
           )}
           <button
@@ -413,86 +471,176 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
     );
   }
 
-  // 2. Bookmarks & Chapters Navigation Modal (4 roomy rows + jump-back safety + gliding highlight)
+  // 2. Bookmarks, Chapters & Search Navigation Modal (3 tabs + jump-back safety)
   if (modal === 'nav') {
+    const isXtc = settings.renderMode === 'xtc2';
     type NavRow =
       | { kind: 'jump-back'; origin: JumpOrigin }
       | { kind: 'bookmark'; bm: Bookmark; bmIdx: number }
-      | { kind: 'chapter'; ch: Chapter; chIdx: number };
+      | { kind: 'chapter'; ch: Chapter; chIdx: number }
+      | { kind: 'search-hit'; hit: BookSearchMatch; hitIdx: number };
 
     const navRows: NavRow[] = [];
-    if (lastJumpOrigin) {
+    if (lastJumpOrigin && navTab !== 'search') {
       navRows.push({ kind: 'jump-back', origin: lastJumpOrigin });
     }
     if (navTab === 'bookmarks') {
       bookmarks.forEach((bm, bmIdx) => navRows.push({ kind: 'bookmark', bm, bmIdx }));
-    } else {
+    } else if (navTab === 'chapters') {
       chapters.forEach((ch, chIdx) => navRows.push({ kind: 'chapter', ch, chIdx }));
+    } else {
+      if (lastJumpOrigin && bookSearchResults.length > 0) {
+        navRows.push({ kind: 'jump-back', origin: lastJumpOrigin });
+      }
+      bookSearchResults.forEach((hit, hitIdx) => navRows.push({ kind: 'search-hit', hit, hitIdx }));
     }
 
+    const visibleLimit = navTab === 'search' ? 3 : NAV_VISIBLE_ROWS;
     const clampedSel = Math.max(0, Math.min(Math.max(0, navRows.length - 1), selectedIndex));
     const startIdx = Math.max(
       0,
-      Math.min(clampedSel - 1, Math.max(0, navRows.length - NAV_VISIBLE_ROWS))
+      Math.min(clampedSel - 1, Math.max(0, navRows.length - visibleLimit))
     );
     const localSel = Math.max(0, clampedSel - startIdx);
-    const rowH = 32;
-    const rowPitch = 35;
+    const rowH = navTab === 'search' ? 31 : 32;
+    const rowPitch = navTab === 'search' ? 34 : 35;
 
     return (
       <div
         className="absolute inset-0 z-20 flex items-center justify-center p-2 bg-[#B7B5AD]/88 [.playdate-lcd-inverted_&]:bg-[#1A1918]/88"
         style={{ fontFamily: "'PT Sans', system-ui, sans-serif" }}
         role="dialog"
-        aria-label="Chapters and Bookmarks"
+        aria-label="Chapters, Bookmarks, and Search"
         data-testid="nav-modal"
       >
-        <div className={`w-[364px] h-[214px] p-2.5 flex flex-col justify-between ${modalShellClass}`}>
+        <div className={`w-[368px] h-[216px] p-2.5 flex flex-col justify-between ${modalShellClass}`}>
           <div className="flex items-center justify-between pb-1.5 border-b border-current">
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1" role="tablist" aria-label="Reader navigation">
               <button
                 type="button"
+                role="tab"
+                aria-selected={navTab === 'bookmarks'}
                 onClick={() => onChangeNavTab('bookmarks')}
-                className={`px-2 py-0.5 text-[12.5px] rounded-[4px] cursor-pointer transition-colors ${
+                className={`px-1.5 py-0.5 text-[12px] rounded-[4px] cursor-pointer transition-colors ${
                   navTab === 'bookmarks' ? `${solidBtnClass} font-bold` : 'font-medium opacity-85'
                 }`}
               >
-                Bookmarks ({bookmarks.length})
+                Marks ({bookmarks.length})
               </button>
               <button
                 type="button"
+                role="tab"
+                aria-selected={navTab === 'chapters'}
                 onClick={() => onChangeNavTab('chapters')}
-                className={`px-2 py-0.5 text-[12.5px] rounded-[4px] cursor-pointer transition-colors ${
+                className={`px-1.5 py-0.5 text-[12px] rounded-[4px] cursor-pointer transition-colors ${
                   navTab === 'chapters' ? `${solidBtnClass} font-bold` : 'font-medium opacity-85'
                 }`}
               >
                 Chapters ({chapters.length})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={navTab === 'search'}
+                onClick={() => onChangeNavTab('search')}
+                data-testid="nav-tab-search"
+                className={`px-1.5 py-0.5 text-[12px] rounded-[4px] cursor-pointer transition-colors ${
+                  navTab === 'search' ? `${solidBtnClass} font-bold` : 'font-medium opacity-85'
+                }`}
+              >
+                Search{bookSearchQuery ? ` (${bookSearchResults.length})` : ''}
               </button>
             </div>
             <button
               type="button"
               onClick={onClose}
               aria-label="Close Navigation"
-              className="text-[11px] font-bold px-1.5 py-0.5 border border-current rounded-[3px] cursor-pointer"
+              className="p-0.5 rounded-[3px] inline-flex items-center justify-center cursor-pointer hover:opacity-75"
             >
-              [B]
+              <PlaydateButtonGlyph glyph="B" size={11} />
             </button>
           </div>
 
-          <div className="relative flex-1 overflow-hidden mt-1.5">
-            {navRows.length === 0 ? (
+          {navTab === 'search' && !isXtc && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                onBookSearchSubmit(searchDraft);
+              }}
+              className="flex items-center gap-1.5 pt-1.5 pb-1"
+            >
+              <label htmlFor="folio-book-search" className="sr-only">
+                Search inside book
+              </label>
+              <input
+                id="folio-book-search"
+                type="text"
+                value={searchDraft}
+                onChange={(e) => setSearchDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    onClose();
+                  }
+                }}
+                placeholder="Find word or phrase..."
+                data-testid="book-search-input"
+                className="flex-1 min-w-0 px-2 py-0.5 text-[12px] font-medium rounded-[3px] border border-current bg-transparent focus:outline-none"
+              />
+              <button
+                type="submit"
+                data-testid="book-search-submit"
+                className={`px-2 py-0.5 text-[11.5px] font-bold rounded-[3px] ${solidBtnClass} cursor-pointer shrink-0`}
+              >
+                Find
+              </button>
+              {bookSearchQuery && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchDraft('');
+                    onBookSearchSubmit('');
+                  }}
+                  aria-label="Clear book search"
+                  className="px-1.5 py-0.5 text-[11px] font-bold rounded-[3px] border border-current cursor-pointer shrink-0"
+                >
+                  ×
+                </button>
+              )}
+            </form>
+          )}
+
+          <div className="relative flex-1 overflow-hidden mt-1">
+            {navTab === 'search' && isXtc ? (
+              <div className="h-full flex flex-col items-center justify-center text-center text-[12.5px] opacity-85 px-4">
+                <p className="font-bold">Text search is unavailable in XTC2 bitmap mode.</p>
+                <p className="mt-1 text-[11.5px]">Switch to Reflow mode to search full book text.</p>
+              </div>
+            ) : navRows.length === 0 ? (
               <div className="h-full flex flex-col items-center justify-center text-center text-[13px] opacity-85 px-4">
                 {navTab === 'bookmarks' ? (
                   <>
                     <p className="font-bold">No bookmarks yet.</p>
-                    <p className="mt-1 text-[12px]">Hold [B] while reading to mark a page.</p>
+                    <p className="mt-1 text-[12px]">
+                      <ControlPrompt text="Hold [B] while reading to mark a page." glyphSize={11} />
+                    </p>
+                  </>
+                ) : navTab === 'chapters' ? (
+                  <p className="font-semibold">No chapters indexed in this book.</p>
+                ) : bookSearchQuery ? (
+                  <>
+                    <p className="font-bold">No matches for &ldquo;{bookSearchQuery}&rdquo;</p>
+                    <p className="mt-1 text-[11.5px]">Try a shorter word or another spelling.</p>
                   </>
                 ) : (
-                  <p className="font-semibold">No chapters indexed in this book.</p>
+                  <>
+                    <p className="font-bold">Search Inside Book</p>
+                    <p className="mt-1 text-[11.5px]">Enter a word or phrase above to jump straight to it.</p>
+                  </>
                 )}
               </div>
             ) : (
-              <div className="relative pr-[8px]">
+              <div className="relative pr-[8px]" data-testid={navTab === 'search' ? 'book-search-results' : undefined}>
                 <div
                   aria-hidden="true"
                   className="pointer-events-none absolute top-0 left-0 right-[8px] rounded-[4px] bg-current folio-glide"
@@ -501,7 +649,7 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
                     transform: `translateY(${localSel * rowPitch}px)`,
                   }}
                 />
-                {navRows.slice(startIdx, startIdx + NAV_VISIBLE_ROWS).map((row, localIdx) => {
+                {navRows.slice(startIdx, startIdx + visibleLimit).map((row, localIdx) => {
                   const absIdx = startIdx + localIdx;
                   const isSel = absIdx === clampedSel;
 
@@ -567,6 +715,29 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
                     );
                   }
 
+                  if (row.kind === 'search-hit') {
+                    return (
+                      <button
+                        key={`hit-${row.hit.charIndex}-${row.hitIdx}`}
+                        type="button"
+                        style={{ height: `${rowH}px`, marginBottom: '3px' }}
+                        onClick={() => {
+                          onJumpToIndex(Math.max(0, row.hit.charIndex - 20));
+                          onClose();
+                        }}
+                        data-testid="search-result-row"
+                        className={`relative z-10 w-full text-left px-2 text-[12px] truncate cursor-pointer flex items-center gap-1.5 ${
+                          isSel
+                            ? 'font-bold text-[#B7B5AD] [.playdate-lcd-inverted_&]:text-[#1A1918]'
+                            : 'font-medium border-b border-current/20'
+                        }`}
+                      >
+                        <span className="font-mono-tabular font-bold shrink-0">{row.hit.pct}%</span>
+                        <span className="truncate">{row.hit.snippet}</span>
+                      </button>
+                    );
+                  }
+
                   const isCurrent = row.chIdx === currentChapterIndex;
                   return (
                     <button
@@ -592,20 +763,19 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
                   );
                 })}
 
-                {/* Scrollbar when > 4 items */}
-                {navRows.length > NAV_VISIBLE_ROWS && (
+                {navRows.length > visibleLimit && (
                   <div
                     aria-hidden="true"
-                    className="pointer-events-none absolute top-0 right-0 w-[3px] h-[136px]"
+                    className="pointer-events-none absolute top-0 right-0 w-[3px] h-[104px]"
                   >
                     <div className="absolute left-[1px] top-0 bottom-0 w-[1px] bg-current/35" />
                     <div
                       className="absolute left-0 w-[3px] rounded-full bg-current folio-glide"
                       style={{
-                        height: `${Math.max(16, Math.floor((NAV_VISIBLE_ROWS / navRows.length) * 136))}px`,
+                        height: `${Math.max(16, Math.floor((visibleLimit / navRows.length) * 104))}px`,
                         transform: `translateY(${Math.floor(
-                          (startIdx / Math.max(1, navRows.length - NAV_VISIBLE_ROWS)) *
-                            (136 - Math.max(16, Math.floor((NAV_VISIBLE_ROWS / navRows.length) * 136)))
+                          (startIdx / Math.max(1, navRows.length - visibleLimit)) *
+                            (104 - Math.max(16, Math.floor((visibleLimit / navRows.length) * 104)))
                         )}px)`,
                       }}
                     />
@@ -616,14 +786,14 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
           </div>
 
           <div className="pt-1 border-t border-current text-center text-[11px] font-semibold opacity-85">
-            [A] Jump · [L/R] Switch · [B] Close
+            <ControlPrompt text="[A] Jump · [L/R] Tab · [B] Close" glyphSize={11} />
           </div>
         </div>
       </div>
     );
   }
 
-  // 3. Scrollable 9-Row Typography & Display Modal (5 visible 26px rows + gliding highlight)
+  // 3. Unobstructed Auto-Flipping Live-Preview Typography Bar (56px docked card)
   if (modal === 'settings') {
     const isXtc = settings.renderMode === 'xtc2';
     const currentFamily =
@@ -633,86 +803,91 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
     const currentFooter =
       FOOTER_MODE_OPTIONS.find((f) => f.id === settings.footerMode) ?? FOOTER_MODE_OPTIONS[0];
 
-    const cycleFooter = () => {
+    const stepFooter = (delta: number) => {
       const idx = FOOTER_MODE_OPTIONS.findIndex((f) => f.id === settings.footerMode);
-      const next = FOOTER_MODE_OPTIONS[(idx + 1) % FOOTER_MODE_OPTIONS.length];
+      const next =
+        FOOTER_MODE_OPTIONS[(idx + delta + FOOTER_MODE_OPTIONS.length) % FOOTER_MODE_OPTIONS.length];
       onUpdateSettings({ footerMode: next.id });
     };
-    const cycleFontFamily = () => {
+    const stepFontFamily = (delta: number) => {
       if (isXtc) return;
       const idx = FONT_FAMILIES.findIndex((f) => f.id === settings.fontFamilyId);
-      const next = FONT_FAMILIES[(idx + 1) % FONT_FAMILIES.length];
+      const next = FONT_FAMILIES[(idx + delta + FONT_FAMILIES.length) % FONT_FAMILIES.length];
       onUpdateSettings({ fontFamilyId: next.id });
     };
-    const cycleFontSize = () => {
+    const stepFontSize = (delta: number) => {
       if (isXtc) return;
       const idx = FONT_SIZES.findIndex((s) => s.id === settings.fontSizeId);
-      const next = FONT_SIZES[(idx + 1) % FONT_SIZES.length];
+      const next = FONT_SIZES[(idx + delta + FONT_SIZES.length) % FONT_SIZES.length];
       onUpdateSettings({ fontSizeId: next.id });
     };
-    const cycleMargin = () => {
+    const stepMargin = (delta: number) => {
       if (isXtc) return;
       const idx = MARGIN_KEYS.indexOf(settings.marginPreset);
-      onUpdateSettings({ marginPreset: MARGIN_KEYS[(idx + 1) % MARGIN_KEYS.length] });
+      onUpdateSettings({
+        marginPreset: MARGIN_KEYS[(idx + delta + MARGIN_KEYS.length) % MARGIN_KEYS.length],
+      });
     };
-    const cycleSpacing = () => {
+    const stepSpacing = (delta: number) => {
       if (isXtc) return;
       const idx = SPACING_KEYS.indexOf(settings.spacingPreset);
-      onUpdateSettings({ spacingPreset: SPACING_KEYS[(idx + 1) % SPACING_KEYS.length] });
+      onUpdateSettings({
+        spacingPreset: SPACING_KEYS[(idx + delta + SPACING_KEYS.length) % SPACING_KEYS.length],
+      });
     };
 
     const rows = [
-      { label: 'Footer HUD', value: currentFooter.label, disabled: false, onClick: cycleFooter },
+      { label: 'Footer HUD', value: currentFooter.label, disabled: false, onStep: stepFooter },
       {
         label: 'HUD Size',
         value: settings.hudLarge ? 'Large' : 'Standard',
         disabled: settings.footerMode === 'hidden',
-        onClick: () =>
+        onStep: () =>
           settings.footerMode !== 'hidden' && onUpdateSettings({ hudLarge: !settings.hudLarge }),
       },
       {
         label: 'Font Family',
         value: isXtc ? 'Fixed (XTC2)' : currentFamily.name,
         disabled: isXtc,
-        onClick: cycleFontFamily,
+        onStep: stepFontFamily,
       },
       {
         label: 'Font Size',
         value: isXtc ? 'Fixed (XTC2)' : currentSize.label,
         disabled: isXtc,
-        onClick: cycleFontSize,
+        onStep: stepFontSize,
       },
       {
         label: 'Margins',
         value: isXtc ? 'Fixed (XTC2)' : MARGIN_PRESET_MAP[settings.marginPreset].label,
         disabled: isXtc,
-        onClick: cycleMargin,
+        onStep: stepMargin,
       },
       {
         label: 'Line Spacing',
         value: isXtc ? 'Fixed (XTC2)' : SPACING_PRESET_MAP[settings.spacingPreset].label,
         disabled: isXtc,
-        onClick: cycleSpacing,
+        onStep: stepSpacing,
       },
       {
         label: 'Hyphenation',
         value: isXtc ? 'Baked (XTC2)' : settings.hyphenationEnabled ? 'On' : 'Off',
         disabled: isXtc,
-        onClick: () =>
+        onStep: () =>
           !isXtc && onUpdateSettings({ hyphenationEnabled: !settings.hyphenationEnabled }),
       },
       {
         label: 'Guide Dots',
         value: settings.guideDots ? 'On' : 'Off',
         disabled: false,
-        onClick: () => onUpdateSettings({ guideDots: !settings.guideDots }),
+        onStep: () => onUpdateSettings({ guideDots: !settings.guideDots }),
       },
       {
         label: 'Crank Mode',
         value:
           CRANK_MODE_OPTIONS.find((c) => c.id === settings.crankMode)?.label ?? 'Smooth',
         disabled: false,
-        onClick: () =>
+        onStep: () =>
           onUpdateSettings({
             crankMode: settings.crankMode === 'smooth' ? 'page' : 'smooth',
           }),
@@ -721,106 +896,164 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
         label: 'Dark Mode',
         value: settings.darkMode ? 'Inverted' : 'Paper',
         disabled: false,
-        onClick: () => onUpdateSettings({ darkMode: !settings.darkMode }),
+        onStep: () => onUpdateSettings({ darkMode: !settings.darkMode }),
       },
     ];
 
     const clampedSel = Math.max(0, Math.min(rows.length - 1, selectedIndex));
-    const startIdx = Math.max(
-      0,
-      Math.min(clampedSel - 2, Math.max(0, rows.length - SETTINGS_VISIBLE_ROWS))
-    );
-    const visibleRows = rows.slice(startIdx, startIdx + SETTINGS_VISIBLE_ROWS);
-    const localSel = clampedSel - startIdx;
-    const rowH = 26;
-    const rowPitch = 28;
-    const trackH = 138;
-    const thumbH = Math.floor((SETTINGS_VISIBLE_ROWS / rows.length) * trackH);
-    const thumbY = Math.floor(
-      (startIdx / Math.max(1, rows.length - SETTINGS_VISIBLE_ROWS)) * (trackH - thumbH)
-    );
+    const activeRow = rows[clampedSel];
+    const barIsTop = isFooterSettingIndex(clampedSel);
+    const barY = barIsTop ? 6 : 178;
+    const sampleMargin = MARGIN_PRESET_MAP[settings.marginPreset];
+    const sampleSpacing = SPACING_PRESET_MAP[settings.spacingPreset];
+    const sampleFooterText =
+      settings.footerMode === 'pct'
+        ? '42%'
+        : settings.footerMode === 'page-pct'
+          ? 'p.84 · 42%'
+          : settings.footerMode === 'ch-time'
+            ? '42% · 14m in ch.'
+            : '42% · 1h 12m left';
 
     return (
       <div
-        className="absolute inset-0 z-20 flex items-center justify-center p-2 bg-[#B7B5AD]/88 [.playdate-lcd-inverted_&]:bg-[#1A1918]/88"
+        className="pointer-events-none absolute inset-0 z-20"
         style={{ fontFamily: "'PT Sans', system-ui, sans-serif" }}
         role="dialog"
         aria-label="Typography and Display"
         data-testid="settings-modal"
+        data-dock-position={barIsTop ? 'top' : 'bottom'}
       >
-        <div className={`w-[364px] h-[218px] px-2.5 py-2 flex flex-col justify-between ${modalShellClass}`}>
-          <div className="flex items-center justify-between pb-1 border-b border-current">
-            <span className="text-[14px] font-bold">Typography &amp; Display</span>
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Close Typography"
-              className="text-[11px] font-bold px-1.5 py-0.5 border border-current rounded-[3px] cursor-pointer"
-            >
-              [B]
-            </button>
-          </div>
-
-          <div className="relative flex-1 mt-1.5 pr-[8px]">
-            {/* Gliding 26px Selection Highlight */}
+        {/* In Library, render a live reading sample card in the open space */}
+        {scene === 'LIBRARY' && (
+          <div
+            className={`pointer-events-auto absolute left-[14px] w-[372px] h-[136px] flex flex-col justify-between overflow-hidden ${modalShellClass}`}
+            style={{ top: barIsTop ? '68px' : '34px' }}
+            data-testid="typography-library-sample"
+          >
             <div
-              aria-hidden="true"
-              className="pointer-events-none absolute top-0 left-0 right-[8px] rounded-[4px] bg-current folio-glide"
+              className="relative flex-1 overflow-hidden"
               style={{
-                height: `${rowH}px`,
-                transform: `translateY(${localSel * rowPitch}px)`,
+                paddingLeft: `${Math.max(8, Math.round(sampleMargin.x * 0.75))}px`,
+                paddingRight: `${Math.max(8, Math.round(sampleMargin.x * 0.75))}px`,
+                paddingTop: '8px',
+                fontFamily: activeFont?.fontFamily ?? "'DejaVu Serif', Georgia, serif",
+                fontSize: `${activeFont?.fontSizePx ?? 22}px`,
+                fontWeight: activeFont?.fontWeight ?? 400,
+                lineHeight: `${(activeFont?.lineHeightPx ?? 33) + sampleSpacing.px}px`,
               }}
-              data-testid="settings-selection-pill"
-            />
-
-            {visibleRows.map((r, visIdx) => {
-              const absIdx = startIdx + visIdx;
-              const isSel = absIdx === clampedSel;
-              return (
-                <button
-                  key={r.label}
-                  type="button"
-                  disabled={r.disabled}
-                  onClick={() => {
-                    onSelectIndex(absIdx);
-                    r.onClick();
-                  }}
-                  style={{ height: `${rowH}px`, marginBottom: '2px' }}
-                  className={`relative z-10 w-full px-2 rounded-[4px] flex items-center justify-between text-[13px] transition-colors duration-100 ${
-                    r.disabled
-                      ? 'opacity-45 cursor-not-allowed'
-                      : 'cursor-pointer'
-                  } ${
-                    isSel
-                      ? 'text-[#B7B5AD] [.playdate-lcd-inverted_&]:text-[#1A1918]'
-                      : ''
+            >
+              {settings.guideDots && (
+                <>
+                  <span className="absolute left-[6px] top-[12px] w-[2px] h-[2px] bg-current" />
+                  <span className="absolute right-[6px] top-[12px] w-[2px] h-[2px] bg-current" />
+                </>
+              )}
+              <p className="m-0">
+                It was the best of times, crisp ink on reflective daylight paper — every margin and
+                line space updating live.
+              </p>
+            </div>
+            {settings.footerMode !== 'hidden' && (
+              <div className="shrink-0 px-2.5 pb-1 pt-0.5 flex flex-col gap-0.5">
+                <div
+                  className={`flex items-center justify-between font-mono-tabular ${
+                    settings.hudLarge ? 'text-[13px] font-bold' : 'text-[10.5px] font-semibold'
                   }`}
                 >
-                  <span className={isSel ? 'font-bold' : 'font-medium'}>{r.label}</span>
-                  <span className="font-semibold font-mono-tabular whitespace-nowrap">
-                    {r.disabled ? r.value : `< ${r.value} >`}
-                  </span>
-                </button>
-              );
-            })}
+                  <span>Chapter 1</span>
+                  <span>{sampleFooterText}</span>
+                </div>
+                <div className="w-[42%] h-[2px] bg-current" />
+              </div>
+            )}
+          </div>
+        )}
 
-            {/* Right-edge scroll position track */}
-            <div
-              aria-hidden="true"
-              className="pointer-events-none absolute top-0 right-0 w-[3px]"
-              style={{ height: `${trackH}px` }}
-            >
-              <div className="absolute left-[1px] top-0 bottom-0 w-[1px] bg-current/35" />
-              <div
-                className="absolute left-0 w-[3px] rounded-full bg-current folio-glide"
-                style={{ height: `${thumbH}px`, transform: `translateY(${thumbY}px)` }}
-              />
+        {/* Slim 56px Auto-Flipping Docked Control Bar (Zero Blocking Backdrop in Reader) */}
+        <div
+          className={`pointer-events-auto absolute left-[8px] w-[384px] h-[56px] px-2.5 py-1.5 flex flex-col justify-between transition-[top] duration-150 ease-out ${modalShellBaseClass}`}
+          style={{ top: `${barY}px` }}
+          data-testid="typography-live-bar"
+        >
+          <div className="flex items-center justify-between gap-2">
+            {/* Setting selector ([U/D]) */}
+            <div className="flex items-center gap-1 min-w-0">
+              <button
+                type="button"
+                onClick={() => onSelectIndex((clampedSel + rows.length - 1) % rows.length)}
+                aria-label="Previous typography setting"
+                className={`px-1 py-0.5 text-[10px] font-bold rounded-[3px] border border-current leading-none cursor-pointer ${hoverInvertBtnClass}`}
+              >
+                ▲
+              </button>
+              <button
+                type="button"
+                onClick={() => onSelectIndex((clampedSel + 1) % rows.length)}
+                aria-label="Next typography setting"
+                className={`px-1 py-0.5 text-[10px] font-bold rounded-[3px] border border-current leading-none cursor-pointer ${hoverInvertBtnClass}`}
+              >
+                ▼
+              </button>
+              <span
+                className="text-[13px] font-bold truncate ml-0.5"
+                data-testid="typography-active-label"
+              >
+                {activeRow.label}
+              </span>
+            </div>
+
+            {/* Value stepper ([L/R]) */}
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                disabled={activeRow.disabled}
+                onClick={() => activeRow.onStep(-1)}
+                aria-label={`Previous ${activeRow.label}`}
+                className={`px-1.5 py-0.5 text-[11px] font-bold rounded-[3px] border border-current leading-none ${
+                  activeRow.disabled ? 'opacity-35 cursor-not-allowed' : `cursor-pointer ${hoverInvertBtnClass}`
+                }`}
+              >
+                ◀
+              </button>
+              <button
+                type="button"
+                disabled={activeRow.disabled}
+                onClick={() => activeRow.onStep(1)}
+                data-testid="typography-active-value"
+                className={`px-2 py-0.5 text-[12px] font-bold font-mono-tabular rounded-[3px] leading-none whitespace-nowrap ${
+                  activeRow.disabled ? 'opacity-50 cursor-not-allowed border border-current' : `${solidBtnClass} cursor-pointer`
+                }`}
+              >
+                {activeRow.value}
+              </button>
+              <button
+                type="button"
+                disabled={activeRow.disabled}
+                onClick={() => activeRow.onStep(1)}
+                aria-label={`Next ${activeRow.label}`}
+                className={`px-1.5 py-0.5 text-[11px] font-bold rounded-[3px] border border-current leading-none ${
+                  activeRow.disabled ? 'opacity-35 cursor-not-allowed' : `cursor-pointer ${hoverInvertBtnClass}`
+                }`}
+              >
+                ▶
+              </button>
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Close Typography"
+                className="ml-0.5 p-0.5 rounded-[3px] inline-flex items-center justify-center leading-none cursor-pointer hover:opacity-75"
+              >
+                <PlaydateButtonGlyph glyph="B" size={11} />
+              </button>
             </div>
           </div>
 
-          <div className="pt-1 border-t border-current flex items-center justify-between text-[11px] font-semibold opacity-85">
-            <span>[U/D] Scroll ({clampedSel + 1}/{rows.length})</span>
-            <span>[L/R] Change · [B] Close</span>
+          <div className="flex items-center justify-between text-[10.5px] font-semibold opacity-85 border-t border-current/35 pt-0.5">
+            <span className="font-mono-tabular">
+              {clampedSel + 1}/{rows.length} · {barIsTop ? 'Previewing footer' : 'Live page preview'}
+            </span>
+            <ControlPrompt text="[U/D] Option · [L/R] Change · [B] Done" glyphSize={11} />
           </div>
         </div>
       </div>
@@ -833,7 +1066,8 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
       | { kind: 'finished'; label: string; testId: string }
       | { kind: 'reset'; label: string; testId: string }
       | { kind: 'reindex'; label: string; testId: string }
-      | { kind: 'shelf'; label: string; value: string | null; active: boolean; testId: string };
+      | { kind: 'shelf'; label: string; value: string | null; active: boolean; testId: string }
+      | { kind: 'tutorial'; label: string; testId: string };
 
     const options: BookOptRow[] = [
       {
@@ -863,6 +1097,11 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
         active: assignedFolderName === folder,
         testId: `book-opt-shelf-${folder}`,
       })),
+      {
+        kind: 'tutorial',
+        label: 'Folio Tutorial',
+        testId: 'book-opt-tutorial',
+      },
     ];
 
     const clampedSel = Math.max(0, Math.min(options.length - 1, selectedIndex));
@@ -884,14 +1123,19 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
     const activateRow = (opt: BookOptRow) => {
       if (opt.kind === 'finished') {
         onToggleBookFinished(assignTargetBook);
+        onClose();
       } else if (opt.kind === 'reset') {
         onResetBookProgress(assignTargetBook);
+        onClose();
       } else if (opt.kind === 'reindex') {
         onReindexEpub?.(assignTargetBook);
+        onClose();
+      } else if (opt.kind === 'tutorial') {
+        onOpenTutorial();
       } else {
         onAssignFolder(assignTargetBook, opt.value);
+        onClose();
       }
-      onClose();
     };
 
     return (
@@ -909,9 +1153,9 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
               type="button"
               onClick={onClose}
               aria-label="Close Book Options"
-              className="text-[11px] font-bold px-1.5 py-0.5 border border-current rounded-[3px] cursor-pointer shrink-0"
+              className="p-0.5 rounded-[3px] inline-flex items-center justify-center cursor-pointer shrink-0 hover:opacity-75"
             >
-              [B]
+              <PlaydateButtonGlyph glyph="B" size={11} />
             </button>
           </div>
           <div className={`relative flex-1 mt-1.5 ${showScroll ? 'pr-[8px]' : ''}`}>
@@ -962,7 +1206,7 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
             )}
           </div>
           <div className="pt-1 border-t border-current text-center text-[11px] font-semibold opacity-85">
-            [A] Select · [B] Close
+            <ControlPrompt text="[A] Select · [B] Close" glyphSize={11} />
           </div>
         </div>
       </div>
@@ -1041,6 +1285,67 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
     );
   }
 
+  // 5b. Library Search Filter Modal
+  if (modal === 'library-search') {
+    const handleLibSearchSubmit = (e: React.FormEvent) => {
+      e.preventDefault();
+      onApplyLibraryFilter(libSearchDraft);
+      onClose();
+    };
+
+    return (
+      <div
+        className="absolute inset-0 z-20 flex items-center justify-center p-3 bg-[#B7B5AD]/88 [.playdate-lcd-inverted_&]:bg-[#1A1918]/88"
+        style={{ fontFamily: "'PT Sans', system-ui, sans-serif" }}
+        role="dialog"
+        aria-label="Search Library"
+        data-testid="library-search-modal"
+      >
+        <form
+          onSubmit={handleLibSearchSubmit}
+          className={`w-[308px] p-3 flex flex-col gap-2.5 ${modalShellClass}`}
+        >
+          <p className="text-[14px] font-bold text-center">Search Library</p>
+          <label htmlFor="folio-lib-search" className="sr-only">
+            Filter books by title or author
+          </label>
+          <input
+            id="folio-lib-search"
+            type="text"
+            autoFocus
+            value={libSearchDraft}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                onClose();
+              }
+            }}
+            onChange={(e) => setLibSearchDraft(e.target.value)}
+            placeholder="Title or author..."
+            data-testid="library-search-input"
+            className="w-full px-2.5 py-1.5 text-[13px] font-medium rounded-[4px] border-2 border-current bg-transparent focus:outline-none"
+          />
+          <div className="flex items-center justify-end gap-2 mt-0.5">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-3 py-1 text-[12px] font-semibold border border-current rounded-[4px] cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              data-testid="library-search-submit"
+              className={`px-3.5 py-1 text-[12px] font-bold rounded-[4px] ${solidBtnClass} cursor-pointer`}
+            >
+              Filter
+            </button>
+          </div>
+        </form>
+      </div>
+    );
+  }
+
   // 6. Interactive 6-Step Folio Tutorial (1:1 parity with source/main.lua MODAL_TUTORIAL)
   if (modal === 'tutorial') {
     const total = TUTORIAL_STEPS.length;
@@ -1086,13 +1391,13 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
           <div className="flex items-start gap-2.5 pt-1">
             <TutorialArt id={card.id} />
             <p className="text-[11.5px] leading-[1.38] font-medium flex-1 min-w-0">
-              {card.body}
+              <ControlPrompt text={card.body} glyphSize={11} />
             </p>
           </div>
 
           {/* Control Highlight Strip */}
           <div className="px-2 py-0.5 rounded-[3px] border border-current text-center text-[11px] font-bold font-mono-tabular truncate">
-            {card.controlNote}
+            <ControlPrompt text={card.controlNote} glyphSize={11} />
           </div>
 
           {/* Step Dots + Action Footer */}
@@ -1158,13 +1463,13 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
       ? Math.round((clampedScroll / Math.max(1, footnoteMaxScroll)) * (trackH - thumbH))
       : 0;
 
-    let footerHint = '[A/B] or [▶] Close';
+    let footerHint = '[A/B] or [Right] Close';
     if (totalNotes > 1 && hasScroll) {
       footerHint = '[L/R] Note · [U/D] Scroll · [B] Close';
     } else if (totalNotes > 1) {
       footerHint = '[L/R] Switch Note · [A/B] Close';
     } else if (hasScroll) {
-      footerHint = '[U/D] or Crank Scroll · [A/B] Close';
+      footerHint = '[U/D] or [Crank] Scroll · [A/B] Close';
     }
 
     const spacingPx = (SPACING_PRESET_MAP[settings.spacingPreset] ?? SPACING_PRESET_MAP.normal).px;
@@ -1213,9 +1518,9 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
                 type="button"
                 onClick={onClose}
                 aria-label="Close Footnote"
-                className="text-[11px] font-bold px-1.5 py-0.5 border border-current rounded-[3px] leading-none cursor-pointer"
+                className="p-0.5 rounded-[3px] inline-flex items-center justify-center leading-none cursor-pointer hover:opacity-75"
               >
-                [B]
+                <PlaydateButtonGlyph glyph="B" size={11} />
               </button>
             </div>
           </div>
@@ -1258,7 +1563,7 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
 
           {/* Footer Hint */}
           <div className="pt-1 border-t border-current text-center text-[11px] font-semibold opacity-85">
-            {footerHint}
+            <ControlPrompt text={footerHint} glyphSize={11} />
           </div>
         </div>
       </div>

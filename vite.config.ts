@@ -1,8 +1,24 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 
+function readPdxInfoVersion(): string {
+  try {
+    const raw = fs.readFileSync(path.resolve(__dirname, 'source/pdxinfo'), 'utf-8');
+    const match = raw.match(/^\s*version\s*=\s*([^\r\n#]+)/m);
+    if (match && match[1].trim()) return match[1].trim();
+  } catch {
+    // Fallback if source/pdxinfo is absent
+  }
+  return '1.1.0';
+}
+
 export default defineConfig({
+  define: {
+    __FOLIO_VERSION__: JSON.stringify(readPdxInfoVersion()),
+  },
   plugins: [
     react(),
     tailwindcss(),

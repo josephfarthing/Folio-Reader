@@ -1,0 +1,509 @@
+import type { BookEntry, BookProgressState, LibrarySortMode } from '../types';
+import {
+  MAX_CUSTOM_FOLDERS,
+  TAB_ALL_BOOKS,
+  TAB_READING,
+  getBooksForTab,
+} from './libraryLogic';
+
+export type EditorialJacketStyle = 0 | 1 | 2 | 3;
+
+export type ProceduralArchetype =
+  | 'triband'
+  | 'bauhaus'
+  | 'spine'
+  | 'monograph'
+  | 'diagonal'
+  | 'weave';
+
+export type ProceduralPattern = 'solid' | 'bayer50' | 'diag' | 'horiz' | 'dots' | 'checker';
+
+export type ProceduralMotif = 'circles' | 'rings' | 'diamonds' | 'bars' | 'arch' | 'grid';
+
+export type ProceduralBorder = 'single' | 'double' | 'notched' | 'framed';
+
+export interface ProceduralCoverSpec {
+  seed: number;
+  archetype: ProceduralArchetype;
+  archetypeIndex: number;
+  pattern: ProceduralPattern;
+  patternIndex: number;
+  motif: ProceduralMotif;
+  motifIndex: number;
+  border: ProceduralBorder;
+  borderIndex: number;
+  inverted: boolean;
+  serifTitle: boolean;
+  bandRatio: number;
+  motifCount: number;
+  accentOffset: number;
+  spineWidth: number;
+}
+
+export interface LibraryShelfRow {
+  tabIdx: number;
+  label: string;
+  books: BookEntry[];
+  isNewFolder?: boolean;
+  isSearchRow?: boolean;
+}
+
+export interface BookSearchMatch {
+  charIndex: number;
+  progress: number;
+  pct: number;
+  snippet: string;
+}
+
+const ARCHETYPES: ProceduralArchetype[] = [
+  'triband',
+  'bauhaus',
+  'spine',
+  'monograph',
+  'diagonal',
+  'weave',
+];
+const PATTERNS: ProceduralPattern[] = ['solid', 'bayer50', 'diag', 'horiz', 'dots', 'checker'];
+const MOTIFS: ProceduralMotif[] = ['circles', 'rings', 'diamonds', 'bars', 'arch', 'grid'];
+const BORDERS: ProceduralBorder[] = ['single', 'double', 'notched', 'framed'];
+
+/**
+ * Deterministic title hash matching `ui.hashTitle` in `source/main.lua`
+ * so fallback procedural jackets stay identical across Playdate and Web Simulator.
+ */
+export function hashBookTitle(title: string): number {
+  const s = title || 'Book';
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) {
+    h = (h * 33 + (s.charCodeAt(i) & 0xff)) % 1000003;
+  }
+  return h;
+}
+
+export function getEditorialJacketStyle(title: string): EditorialJacketStyle {
+  return (hashBookTitle(title) % 4) as EditorialJacketStyle;
+}
+
+/**
+ * Deterministic seeded PRNG (LCG matching `ui.coverSeedNext` in `source/main.lua`)
+ * that generates reproducible, varied 1-bit editorial book covers from title + author.
+ */
+export function generateProceduralCoverSpec(
+  title: string,
+  author?: string
+): ProceduralCoverSpec {
+  const key = `${title || 'Book'}|${author || ''}`;
+  let seed = hashBookTitle(key);
+  const nextInt = (mod: number): number => {
+    seed = (seed * 1103515245 + 12345) % 2147483647;
+    return seed % mod;
+  };
+
+  const archetypeIndex = nextInt(ARCHETYPES.length);
+  const patternIndex = nextInt(PATTERNS.length);
+  const motifIndex = nextInt(MOTIFS.length);
+  const borderIndex = nextInt(BORDERS.length);
+  const inverted = nextInt(100) < 28;
+  const serifTitle = nextInt(100) < 68;
+  const bandRatio = 0.34 + nextInt(19) * 0.01; // 0.34 .. 0.52
+  const motifCount = 2 + nextInt(4); // 2 .. 5
+  const accentOffset = nextInt(3) - 1; // -1, 0, +1
+  const spineWidth = 7 + nextInt(5); // 7 .. 11px
+
+  return {
+    seed,
+    archetype: ARCHETYPES[archetypeIndex],
+    archetypeIndex,
+    pattern: PATTERNS[patternIndex],
+    patternIndex,
+    motif: MOTIFS[motifIndex],
+    motifIndex,
+    border: BORDERS[borderIndex],
+    borderIndex,
+    inverted,
+    serifTitle,
+    bandRatio,
+    motifCount,
+    accentOffset,
+    spineWidth,
+  };
+}
+
+/**
+ * Computes edge-clamped horizontal scroll offset (in px) for a uniform-height shelf row
+ * so Book #1 sits cleanly flush-left with 4–5 books filling the full 400px screen,
+ * middle books glide smoothly centered, and the last book rests cleanly flush-right.
+ */
+export function computeShelfScrollX(
+  selectedIdx: number,
+  bookCount: number,
+  cardW = 68,
+  gap = 12,
+  viewportW = 400,
+  padX = 16
+): number {
+  if (bookCount <= 0) return 0;
+  const pitch = cardW + gap;
+  const totalContentW = padX * 2 + bookCount * cardW + Math.max(0, bookCount - 1) * gap;
+  const maxScroll = Math.max(0, totalContentW - viewportW);
+  if (maxScroll <= 0) return 0;
+
+  const clampedIdx = Math.max(0, Math.min(bookCount - 1, selectedIdx));
+  const cardCenter = padX + clampedIdx * pitch + cardW / 2;
+  const desired = cardCenter - viewportW / 2;
+  return Math.max(0, Math.min(maxScroll, Math.round(desired)));
+}
+
+export interface BookOpenRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface BookOpenFlutterPage {
+  /** Normalized turn progress 0 (right page edge) -> 1 (settled onto left page) */
+  progress: number;
+  /** Signed X offset of the fluttering page tip relative to spineX (+pageW .. -leftW) */
+  tipOffsetX: number;
+  /** Outward vertical arch height in px as the leaf lifts over the spine */
+  archPx: number;
+  /** Width of the underside shadow near the hinge/fold */
+  shadowW: number;
+}
+
+export interface BookOpenFrame {
+  /** Spine hinge X in 400x240 LCD coordinates (becomes 0 at full zoom) */
+  x: number;
+  /** Top Y of the right reading page in 400x240 LCD coordinates (becomes 0 at full zoom) */
+  y: number;
+  /** Width of the right reading page (68 -> 400 on zoom) */
+  w: number;
+  /** Height of the right reading page (96 -> 240 on zoom) */
+  h: number;
+  /** Phase 2 zoom progress 0..1 */
+  zoomT: number;
+  /** Cover hinge angle in radians: 0 (closed over right page) -> ~2.95 (open to left of spine) */
+  coverAngle: number;
+  /** Width of the front cover still on the RIGHT of spineX while opening (coverAngle < PI/2) */
+  frontCoverRightW: number;
+  /** Perspective vertical lift of the opening cover's outer edge in px */
+  frontCoverLiftPx: number;
+  /** Width of the opened left page / inside cover to the LEFT of spineX (coverAngle >= PI/2) */
+  leftSpreadW: number;
+  /** Stacked fore-edge lines along the right edge of the open book */
+  foreEdgeLines: number;
+  /** Active fluttering pages sweeping right-to-left over the open spine */
+  flutterPages: BookOpenFlutterPage[];
+  /** Opacity of subtle scrim behind the floating open book */
+  veilOpacity: number;
+}
+
+/**
+ * Two-phase physical book-opening choreography on the 400x240 Playdate LCD:
+ *  - Phase 1 (t = 0.00..0.58): Book lifts slightly right on the shelf, front cover hinges
+ *    open to the left into a real two-page spread, and 3 crisp paper leaves flutter across
+ *    the spine from right to left.
+ *  - Phase 2 (t = 0.58..1.00): Camera zooms smoothly into the right-hand open page from
+ *    its shelf size up to the full 400x240 reading viewport (sliding the left page off-screen).
+ */
+export function computeBookOpenFrame(
+  rawT: number,
+  startRect: BookOpenRect,
+  screenW = 400,
+  screenH = 240
+): BookOpenFrame {
+  const t = Math.max(0, Math.min(1, rawT));
+
+  // Phase 1 lift & gentle horizontal nudge so even Book #1 has room for its left cover to open
+  const liftRaw = Math.min(1, t / 0.24);
+  const liftEase = 1 - Math.pow(1 - liftRaw, 3);
+  const openSpineX = Math.max(startRect.x, Math.min(screenW - startRect.w - 16, 86));
+  const openPageY = Math.max(14, startRect.y - 6);
+  const openW = Math.round(startRect.w * (1 + 0.12 * liftEase));
+  const openH = Math.round(startRect.h * (1 + 0.12 * liftEase));
+  const p1X = startRect.x + (openSpineX - startRect.x) * liftEase;
+  const p1Y = startRect.y + (openPageY - startRect.y) * liftEase;
+
+  // Phase 2 zoom-in (t = 0.58 -> 1.00): right-hand reading page zooms smoothly to fill 400x240
+  const zoomRaw = t <= 0.58 ? 0 : Math.min(1, (t - 0.58) / 0.42);
+  const zoomT = zoomRaw < 0.5
+    ? 2 * zoomRaw * zoomRaw
+    : 1 - Math.pow(-2 * zoomRaw + 2, 2) / 2;
+
+  const x = Math.round(p1X + (0 - p1X) * zoomT);
+  const y = Math.round(p1Y + (0 - p1Y) * zoomT);
+  const w = Math.round(openW + (screenW - openW) * zoomT);
+  const h = Math.round(openH + (screenH - openH) * zoomT);
+
+  // Hinged front cover swings from 0 rad (closed) -> 2.95 rad (open flat to the left) over t = 0..0.34
+  const coverRaw = Math.min(1, t / 0.34);
+  const coverEase = coverRaw < 0.5
+    ? 2 * coverRaw * coverRaw
+    : 1 - Math.pow(-2 * coverRaw + 2, 2) / 2;
+  const coverAngle = coverEase * (Math.PI * 0.94);
+
+  const cosA = Math.cos(coverAngle);
+  const sinA = Math.sin(coverAngle);
+  const frontCoverRightW = cosA > 0 ? Math.round(cosA * w) : 0;
+  const frontCoverLiftPx = cosA > 0 ? Math.round(sinA * Math.min(12, h * 0.1)) : 0;
+  const leftSpreadW = cosA < 0 ? Math.round(Math.abs(cosA) * w * 0.94) : 0;
+
+  // Three staggered crisp paper leaves flutter across the open spine during Phase 1 (t = 0.22..0.64)
+  const starts = [0.22, 0.32, 0.42];
+  const leafDur = 0.23;
+  const flutterPages: BookOpenFlutterPage[] = [];
+  if (zoomT < 0.55) {
+    for (let i = 0; i < starts.length; i++) {
+      const localT = (t - starts[i]) / leafDur;
+      if (localT > 0.02 && localT < 0.98) {
+        const p = localT < 0.5 ? 2 * localT * localT : 1 - Math.pow(-2 * localT + 2, 2) / 2;
+        const angle = p * Math.PI;
+        const sine = Math.sin(angle);
+        const tipOffsetX = Math.round(Math.cos(angle) * w * 0.94);
+        const archPx = Math.max(2, Math.round(sine * Math.min(14, h * 0.11)));
+        const shadowW = Math.max(2, Math.round(sine * 7));
+        flutterPages.push({ progress: p, tipOffsetX, archPx, shadowW });
+      }
+    }
+  }
+
+  // Stacked paper fore-edge lines on the right rim of the open book (fade as we zoom into the page)
+  const foreEdgeLines = zoomT < 0.65 ? Math.max(1, Math.round((1 - zoomT / 0.65) * 3)) : 0;
+  const veilOpacity = Math.min(0.45, liftEase * 0.18 + zoomT * 0.28);
+
+  return {
+    x,
+    y,
+    w,
+    h,
+    zoomT,
+    coverAngle,
+    frontCoverRightW,
+    frontCoverLiftPx,
+    leftSpreadW,
+    foreEdgeLines,
+    flutterPages,
+    veilOpacity,
+  };
+}
+
+/**
+ * Builds the ordered list of stacked horizontal shelf rows for Cover Shelf mode.
+ * Mirrors `ui.getShelfRows` in `source/main.lua`:
+ * - Active search filter collapses to a single filtered "Search Results" row
+ * - Reading row appears at top once at least one book is in progress
+ * - All Books + custom folders follow in order, ending with "+ New Folder" when slots remain
+ */
+export function buildLibraryShelfRows(
+  allBooks: BookEntry[],
+  folders: string[],
+  folderMap: Record<string, string>,
+  booksState: Record<string, BookProgressState>,
+  sortMode: LibrarySortMode,
+  filterQuery: string
+): LibraryShelfRow[] {
+  const trimmed = filterQuery.trim();
+  if (trimmed.length > 0) {
+    const allSorted = getBooksForTab(
+      TAB_ALL_BOOKS,
+      allBooks,
+      booksState,
+      folders,
+      folderMap,
+      sortMode
+    );
+    return [
+      {
+        tabIdx: TAB_ALL_BOOKS,
+        label: `Search: "${trimmed}"`,
+        books: filterBooksByQuery(allSorted, trimmed),
+        isSearchRow: true,
+      },
+    ];
+  }
+
+  const rows: LibraryShelfRow[] = [];
+  const readingBooks = getBooksForTab(
+    TAB_READING,
+    allBooks,
+    booksState,
+    folders,
+    folderMap,
+    sortMode
+  );
+  if (readingBooks.length > 0) {
+    rows.push({
+      tabIdx: TAB_READING,
+      label: 'Reading',
+      books: readingBooks,
+    });
+  }
+
+  rows.push({
+    tabIdx: TAB_ALL_BOOKS,
+    label: 'All Books',
+    books: getBooksForTab(
+      TAB_ALL_BOOKS,
+      allBooks,
+      booksState,
+      folders,
+      folderMap,
+      sortMode
+    ),
+  });
+
+  folders.forEach((folderName, idx) => {
+    const tabIdx = idx + 1;
+    rows.push({
+      tabIdx,
+      label: folderName,
+      books: getBooksForTab(tabIdx, allBooks, booksState, folders, folderMap, sortMode),
+    });
+  });
+
+  if (folders.length < MAX_CUSTOM_FOLDERS) {
+    rows.push({
+      tabIdx: folders.length + 1,
+      label: '+ New Folder',
+      books: [],
+      isNewFolder: true,
+    });
+  }
+
+  return rows;
+}
+
+/**
+ * Mirrors `ui.isFooterSettingRow` in `source/main.lua`:
+ * Row 0 (Footer HUD) and Row 1 (HUD Size) dock the live Typography bar to the top
+ * so the bottom reading HUD stays completely unobstructed; all other rows dock at the bottom.
+ */
+export function isFooterSettingIndex(rowIndex: number): boolean {
+  return rowIndex === 0 || rowIndex === 1;
+}
+
+/**
+ * Filters a library shelf by case-insensitive substring on title or author.
+ */
+export function filterBooksByQuery(books: BookEntry[], rawQuery: string): BookEntry[] {
+  const needle = rawQuery.trim().toLowerCase();
+  if (!needle) return books;
+  return books.filter((book) => {
+    if (book.name.toLowerCase().includes(needle)) return true;
+    if (book.author && book.author.toLowerCase().includes(needle)) return true;
+    if (book.series && book.series.toLowerCase().includes(needle)) return true;
+    return false;
+  });
+}
+
+function cleanSnippetText(raw: string): string {
+  return raw
+    .replace(/\u0006IMG:[^\n]*/g, ' ')
+    .replace(/[\u0001-\u0006]/g, '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Case-insensitive plain substring search over a parsed book body, mirroring Folio's
+ * chunked Lua scanner (`MAX_RESULTS = 50`, 24-char hit deduplication, concise context snippets).
+ */
+export function searchBookBody(
+  body: string,
+  rawQuery: string,
+  maxResults = 50
+): BookSearchMatch[] {
+  const needle = rawQuery.trim().toLowerCase();
+  if (!body || !needle) return [];
+
+  const haystack = body.toLowerCase();
+  const totalLen = Math.max(1, body.length);
+  const results: BookSearchMatch[] = [];
+  let pos = 0;
+  let lastHitEnd = -25;
+
+  while (results.length < maxResults && pos < haystack.length) {
+    const found = haystack.indexOf(needle, pos);
+    if (found === -1) break;
+
+    // Skip matches inside internal inline image token lines (\x06IMG:...)
+    const lineStart = body.lastIndexOf('\n', found) + 1;
+    if (body.startsWith('\u0006IMG:', lineStart)) {
+      pos = found + needle.length;
+      continue;
+    }
+
+    if (found > lastHitEnd + 24) {
+      const ctxStart = Math.max(0, found - 18);
+      const ctxEnd = Math.min(body.length, found + needle.length + 28);
+      let snippet = cleanSnippetText(body.slice(ctxStart, ctxEnd));
+      if (ctxStart > 0 && snippet) snippet = `...${snippet}`;
+      if (ctxEnd < body.length && snippet) snippet = `${snippet}...`;
+      const progress = Math.max(0, Math.min(1, found / totalLen));
+      results.push({
+        charIndex: found,
+        progress,
+        pct: Math.floor(progress * 100),
+        snippet: snippet || rawQuery.trim(),
+      });
+      lastHitEnd = found + needle.length;
+    }
+
+    pos = found + needle.length;
+  }
+
+  return results;
+}
+
+function isRasterCoverItem(item: { href: string; mediaType: string }): boolean {
+  const mt = item.mediaType.toLowerCase();
+  if (mt.includes('svg')) return false;
+  if (mt.startsWith('image/')) return true;
+  return /\.(?:jpe?g|png|gif|bmp|webp)$/i.test(item.href);
+}
+
+/**
+ * Discovers the EPUB cover image href from OPF XML + manifest in priority order:
+ * 1. EPUB3 `properties="cover-image"`
+ * 2. EPUB2 `<meta name="cover" content="id"/>`
+ * 3. Manifest raster image whose id or href contains "cover"
+ */
+export function extractOpfCoverHref(
+  opfXml: string,
+  manifest: Record<string, { href: string; mediaType: string; properties: string }>
+): string | null {
+  // 1. EPUB3 properties="cover-image"
+  for (const item of Object.values(manifest)) {
+    if (/\bcover-image\b/i.test(item.properties) && isRasterCoverItem(item)) {
+      return item.href;
+    }
+  }
+
+  // 2. EPUB2 <meta name="cover" content="..."/>
+  const metaRe = /<(?:[a-z0-9_-]+:)?meta\b([^>]*?)\/?>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = metaRe.exec(opfXml)) !== null) {
+    const attrs = m[1];
+    const nameMatch = attrs.match(/\bname\s*=\s*["']([^"']+)["']/i);
+    const contentMatch = attrs.match(/\bcontent\s*=\s*["']([^"']+)["']/i);
+    if (nameMatch && contentMatch && nameMatch[1].trim().toLowerCase() === 'cover') {
+      const id = contentMatch[1].trim();
+      const target = manifest[id];
+      if (target && isRasterCoverItem(target)) {
+        return target.href;
+      }
+    }
+  }
+
+  // 3. Filename / ID heuristic
+  for (const [id, item] of Object.entries(manifest)) {
+    if (!isRasterCoverItem(item)) continue;
+    if (/cover/i.test(id) || /cover/i.test(item.href)) {
+      return item.href;
+    }
+  }
+
+  return null;
+}

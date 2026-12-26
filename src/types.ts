@@ -6,6 +6,8 @@ export type MarginPreset = 'compact' | 'normal' | 'wide';
 export type SpacingPreset = 'tight' | 'normal' | 'relaxed';
 export type RenderFormat = 'reflow' | 'xtc2';
 export type LibrarySortMode = 'az' | 'recent';
+export type LibraryViewMode = 'shelf' | 'list';
+export type NavTab = 'bookmarks' | 'chapters' | 'search';
 
 export interface JumpOrigin {
   charIndex: number;
@@ -67,6 +69,7 @@ export interface BookEntry {
   series?: string;
   seriesIndex?: number;
   tags?: string[];
+  cover?: BookImage;
 }
 
 export interface Chapter {
@@ -94,6 +97,7 @@ export interface ParsedBook {
   chapters: Chapter[];
   notes: Footnote[];
   images: BookImage[];
+  cover?: BookImage;
   totalChars: number;
 }
 
@@ -134,6 +138,7 @@ export interface PersistedState extends FolioSettings {
   fontDefaultV4?: boolean;
   tutorialSeen?: boolean;
   libSort: LibrarySortMode;
+  libViewMode: LibraryViewMode;
   readSeq: number;
   books: Record<string, BookProgressState>;
   lastBookKey: string | null;
@@ -149,6 +154,7 @@ export interface PersistedState extends FolioSettings {
     series?: string;
     seriesIndex?: number;
     tags?: string[];
+    cover?: BookImage;
   }>;
 }
 

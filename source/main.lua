@@ -4043,8 +4043,8 @@ function ui.drawTutorialModal(now)
         local activePreset = ui.wizard.typoPresets[ui.wizard.typoIdx] or ui.wizard.typoPresets[1]
         local activeSrc = ui.wizard.bookSources[ui.wizard.bookSourceIdx] or ui.wizard.bookSources[1]
         gfx.drawRoundRect(24, 44 + my, 352, 54, 4)
-        gfx.drawText("*Style:* " .. activePreset.name .. " (" .. activePreset.summary .. ")", 32, 51 + my)
-        gfx.drawText("*Books:* " .. activeSrc.label, 32, 72 + my)
+        gfx.drawTextInRect("*Style:* " .. activePreset.name .. " (" .. activePreset.summary .. ")", 32, 51 + my, 336, UI_META_H + 2, nil, "...")
+        gfx.drawTextInRect("*Books:* " .. activeSrc.label, 32, 72 + my, 336, UI_META_H + 2, nil, "...")
         ui.drawRichTextWrapped(card.body, 26, 105 + my, 348, 2)
         gfx.drawRoundRect(24, 144 + my, 352, 22, 3)
         ui.drawRichText("[A] " .. activeSrc.launchLabel .. " · [B] Library", SCREEN_W / 2, 147 + my, kTextAlignment.center)
@@ -6347,7 +6347,7 @@ function ui.getBookOptionRows(targetBook)
     insert(rows, { kind = "storage", label = "Storage & Space" })
     insert(rows, { kind = "toggleBuiltIn", label = state.hideBuiltIn and "Show Built-in Books" or "Hide Built-in Books" })
     insert(rows, { kind = "store", label = "Gutenberg Store" })
-    insert(rows, { kind = "tutorial", label = "Folio Tutorial" })
+    insert(rows, { kind = "tutorial", label = "Setup Wizard" })
     return rows
 end
 
@@ -7099,7 +7099,7 @@ function ui.storeSelectTab(idx, forceRefresh)
             if not top then
                 ui.calibreConnectRoot(forceRefresh)
             else
-                ui.storeQueueCatalog(top.path, 1, "Loading " .. (top.label or "Calibre") .. "...", forceRefresh)
+                ui.storeQueueCatalog(top.path, 1, "Loading " .. (top.label or "OPDS") .. "...", forceRefresh)
             end
         end
         return
@@ -7959,9 +7959,12 @@ function ui.drawStoreDetailCard(now)
 
     -- Catalogue metadata + summary/genre tag
     local metaLine, tagStr
+    local catName = "OPDS"
     if isCalibre then
-        metaLine = format("Calibre · %s · %s", item.formatLabel or "EPUB", sanitizeDisplayText(st.calibreDisplayHost or "Server"))
-        tagStr = (item.summary and #item.summary > 0) and item.summary or "From your Calibre Content Server."
+        local cat = ui.getActiveOpdsCatalogue()
+        catName = sanitizeDisplayText((cat and cat.name) or "OPDS")
+        metaLine = format("%s · %s · %s", catName, item.formatLabel or "EPUB", sanitizeDisplayText(st.calibreDisplayHost or "Server"))
+        tagStr = (item.summary and #item.summary > 0) and item.summary or ("From " .. catName .. ".")
     else
         metaLine = (item.downloads and item.downloads > 0)
             and format("PG #%d · %s · %s downloads", item.id, item.lang or "EN", ui.storeFormatCount(item.downloads))
@@ -7996,7 +7999,7 @@ function ui.drawStoreDetailCard(now)
         gfx.drawTextInRect(sanitizeDisplayText(msg), 40, boxY + 8, 320, 18, nil, "...")
         ui.drawRichText("Press [A] to open & start reading.", 40, boxY + 28, kTextAlignment.left)
     else
-        gfx.drawTextInRect(isCalibre and ("Calibre " .. (item.formatLabel or "EPUB") .. " Download") or "Free Public-Domain EPUB", 40, boxY + 8, 320, 18, nil, "...")
+        gfx.drawTextInRect(isCalibre and ((item.formatLabel or "EPUB") .. " Download") or "Free Public-Domain EPUB", 40, boxY + 8, 320, 18, nil, "...")
         gfx.drawTextInRect("Saves to books/ for offline reading.", 40, boxY + 28, 320, 18, nil, "...")
     end
 
@@ -8016,15 +8019,16 @@ function ui.drawStore(now)
 
     -- Top Header (18px): Title + Wi-Fi/Host status
     setUiMetaFont()
+    local opdsBaseName = "OPDS Catalogue"
     if isCalibre then
         local cat = ui.getActiveOpdsCatalogue()
-        local baseName = (cat and cat.name) or "OPDS Catalogue"
-        local hdrTitle = "*" .. sanitizeDisplayText(baseName) .. "*"
+        opdsBaseName = (cat and cat.name) or "OPDS Catalogue"
+        local hdrTitle = "*" .. sanitizeDisplayText(opdsBaseName) .. "*"
         local topCrumb = st.calibreStack[#st.calibreStack]
         if tabs[st.tabIdx] and tabs[st.tabIdx].isPresets and st.presetAddMode then
             hdrTitle = "*Add OPDS Catalogue*"
         elseif tabs[st.tabIdx] and not tabs[st.tabIdx].isSetup and not tabs[st.tabIdx].isPresets and not tabs[st.tabIdx].isSearch and topCrumb and #st.calibreStack > 1 then
-            hdrTitle = "*" .. sanitizeDisplayText(baseName) .. "* · " .. sanitizeDisplayText(topCrumb.label or "")
+            hdrTitle = "*" .. sanitizeDisplayText(opdsBaseName) .. "* · " .. sanitizeDisplayText(topCrumb.label or "")
         end
         gfx.drawTextInRect(hdrTitle, 12, 2, 230, UI_META_H + 2, nil, "...")
     else
@@ -8038,7 +8042,7 @@ function ui.drawStore(now)
     else
         rightStatus = "Wi-Fi: " .. ui.netWifiLabel()
     end
-    gfx.drawTextAligned(rightStatus, SCREEN_W - 12, 2, kTextAlignment.right)
+    gfx.drawTextInRect(rightStatus, 246, 2, 142, UI_META_H + 2, nil, "...", kTextAlignment.right)
 
     -- Category Tab Strip (y = 19..37) — measure active bold text with gfx.getTextSize(lbl)
     local tx = 10
@@ -8082,9 +8086,9 @@ function ui.drawStore(now)
     elseif #rows == 0 or (activeTab and activeTab.isSearch and #st.searchQuery == 0) then
         if activeTab and activeTab.isSearch and #st.searchQuery == 0 then
             setUiFont()
-            gfx.drawTextAligned(isCalibre and "*Search Calibre Library*" or "*Search Project Gutenberg*", SCREEN_W / 2, 84, kTextAlignment.center)
+            gfx.drawTextInRect(isCalibre and ("*Search " .. sanitizeDisplayText(opdsBaseName) .. "*") or "*Search Project Gutenberg*", 24, 84, 352, UI_FONT_H + 4, nil, "...", kTextAlignment.center)
             setUiMetaFont()
-            gfx.drawTextAligned(isCalibre and ("Query " .. sanitizeDisplayText(st.calibreDisplayHost or "your Calibre server")) or "Browse 70,000+ free public-domain EPUBs.", SCREEN_W / 2, 110, kTextAlignment.center)
+            gfx.drawTextInRect(isCalibre and ("Query " .. sanitizeDisplayText(st.calibreDisplayHost or "your OPDS catalogue")) or "Browse 70,000+ free public-domain EPUBs.", 24, 110, 352, UI_META_H + 4, nil, "...", kTextAlignment.center)
             ui.drawRichText("Press [A] to type a title or author.", SCREEN_W / 2, 134, kTextAlignment.center)
         else
             setUiFont()
@@ -8146,7 +8150,7 @@ function ui.drawStore(now)
                     gfx.drawTextInRect(isSel and ("*" .. nav.title .. "*") or nav.title, 16, y + 2, SCREEN_W - 44 - bw, UI_FONT_H + 2, nil, "...")
                     setUiMetaFont()
                     gfx.drawTextAligned(badge, SCREEN_W - 22, y + 4, kTextAlignment.right)
-                    local subTxt = (#(nav.subtitle or "") > 0) and nav.subtitle or "Calibre OPDS section"
+                    local subTxt = (#(nav.subtitle or "") > 0) and nav.subtitle or "OPDS catalogue section"
                     gfx.drawTextInRect(subTxt, 16, y + 21, SCREEN_W - 42, UI_META_H + 2, nil, "...")
                 elseif r.kind == "opdsPreset" then
                     local badge = r.badge or "OPDS"
@@ -8184,7 +8188,9 @@ function ui.drawStore(now)
     if st.busy and st.mode == "catalog" then
         footerHint = "[B] Cancel"
     elseif isCalibre and activeTab and activeTab.isPresets then
-        footerHint = "[U/D] Presets · [A] Use Preset · [B] Library"
+        footerHint = st.presetAddMode
+            and "[U/D] Presets · [A] Add Catalogue · [B] Library"
+            or "[U/D] Presets · [A] Use Preset · [B] Library"
     elseif isCalibre and activeTab and activeTab.isSetup then
         footerHint = "[A] Edit/Connect · [L/R] Tabs · [B] Library"
     elseif isCalibre then
@@ -8974,7 +8980,7 @@ function ui.drawLibrary(now)
         gfx.setColor(gfx.kColorBlack)
         gfx.drawLine(0, 30, SCREEN_W, 30)
 
-        if hasFilter then
+        if hasFilter and currentTabIdx ~= ui.TAB_STORES_HUB then
             setUiMetaFont()
             gfx.drawTextInRect('Filter: "' .. sanitizeDisplayText(ui.libFilter) .. '" (' .. #visibleBooks .. ')', 12, 33, 286, UI_META_H + 2, nil, "...")
             ui.drawRichText("[B] Clear", SCREEN_W - 12, 33, kTextAlignment.right)
@@ -8986,9 +8992,9 @@ function ui.drawLibrary(now)
             -- 4-Row Editorial Stores & Sync List (full parity with Home Stores & Sync shelf)
             local cards = ui.storeHubCards or {}
             local endIdx = min(#cards, libScrollTop + LIB_VISIBLE_ROWS - 1)
-            local rowH = hasFilter and 36 or 40
-            local rowPitch = hasFilter and 40 or 44
-            local yStart = hasFilter and 52 or 35
+            local rowH = 40
+            local rowPitch = 44
+            local yStart = 35
 
             for i = libScrollTop, endIdx do
                 local vis = i - libScrollTop
@@ -9029,9 +9035,7 @@ function ui.drawLibrary(now)
             end
 
             if #cards > 0 then
-                local selY = hasFilter
-                    and (yStart + (selectedBookIdx - libScrollTop) * rowPitch)
-                    or floor(evalTween(anim.libSelY, now))
+                local selY = floor(evalTween(anim.libSelY, now))
                 gfx.setColor(gfx.kColorXOR)
                 gfx.fillRoundRect(10, selY, SCREEN_W - 24, rowH, 5)
                 gfx.setColor(gfx.kColorBlack)
@@ -9521,10 +9525,19 @@ function pd.update()
         end
     end
 
-    if scene == SCENE_LIBRARY and isHoldingA and not aHoldTriggered then
+    if scene == SCENE_LIBRARY and activeModal == MODAL_NONE and isHoldingA and not aHoldTriggered then
         if now - aHoldStart >= 600 then
             aHoldTriggered = true
-            if visibleBooks[selectedBookIdx] and currentTabIdx <= #state.folders then
+            local canHoldBook = (currentTabIdx ~= ui.TAB_STORES_HUB)
+                and (currentTabIdx <= #state.folders)
+                and (visibleBooks[selectedBookIdx] ~= nil)
+            if canHoldBook and state.libViewMode ~= "list" then
+                local activeRow = ui.getActiveShelfRow and ui.getActiveShelfRow() or nil
+                if activeRow and (activeRow.isStore or activeRow.isNewFolder or ui.isViewAllSelected(activeRow, selectedBookIdx)) then
+                    canHoldBook = false
+                end
+            end
+            if canHoldBook then
                 folderSelectedRow = 1
                 folderScrollTop = 1
                 openModal(MODAL_FOLDER)
@@ -9875,6 +9888,9 @@ function pd.AButtonDown()
             refreshVisibleBooks()
             return
         end
+        if #visibleBooks == 0 then
+            return
+        end
         aHoldStart = pd.getCurrentTimeMilliseconds()
         isHoldingA = true
         aHoldTriggered = false
@@ -9907,7 +9923,7 @@ function pd.AButtonUp()
     if pd.keyboard.isVisible() then return end
     if scene == SCENE_LIBRARY and isHoldingA then
         isHoldingA = false
-        if not aHoldTriggered and visibleBooks[selectedBookIdx] then
+        if activeModal == MODAL_NONE and not aHoldTriggered and currentTabIdx ~= ui.TAB_STORES_HUB and visibleBooks[selectedBookIdx] then
             if state.libViewMode ~= "list" and not ui.openAnim.active then
                 ui.startBookOpenAnim(visibleBooks[selectedBookIdx])
             else

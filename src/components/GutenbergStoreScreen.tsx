@@ -158,83 +158,89 @@ export const GutenbergStoreScreen = forwardRef<GutenbergStoreHandle, GutenbergSt
     }
   };
 
+  const handleActionsRef = useRef<GutenbergStoreHandle>({
+    up: () => {},
+    down: () => {},
+    left: () => {},
+    right: () => {},
+    a: () => {},
+    b: () => {},
+    crankDelta: () => {},
+  });
+  handleActionsRef.current = {
+    up: () => {
+      if (showSearchInput || detailBook || rows.length === 0) return;
+      setSelectedRow((r) => (r - 1 + rows.length) % rows.length);
+    },
+    down: () => {
+      if (showSearchInput || detailBook || rows.length === 0) return;
+      setSelectedRow((r) => (r + 1) % rows.length);
+    },
+    left: () => {
+      if (showSearchInput || detailBook) return;
+      setTabIdx((i) => (i - 1 + GUTENBERG_STORE_TABS.length) % GUTENBERG_STORE_TABS.length);
+    },
+    right: () => {
+      if (showSearchInput || detailBook) return;
+      setTabIdx((i) => (i + 1) % GUTENBERG_STORE_TABS.length);
+    },
+    a: () => {
+      if (showSearchInput || loading) return;
+      if (detailBook) {
+        const inst = findInstalled(detailBook);
+        if (inst) {
+          onOpenInstalledBook(inst);
+        } else {
+          setDetailNote('Streams directly to books/ over Wi-Fi on Playdate OS 2.7+.');
+        }
+      } else if (errorMsg) {
+        if (activeTab.isSearch && searchQuery.trim()) {
+          loadPath(buildGutenbergSearchPath(searchQuery), 1, true);
+        } else if (activeTab.path) {
+          loadPath(activeTab.path, pageNum, true);
+        }
+      } else if (activeTab.isSearch && !searchQuery.trim()) {
+        setDraftQuery(searchQuery);
+        setShowSearchInput(true);
+      } else {
+        activateRow(rows[safeSel]);
+      }
+    },
+    b: () => {
+      if (showSearchInput) {
+        setShowSearchInput(false);
+        return;
+      }
+      if (detailBook) {
+        setDetailBook(null);
+        setDetailNote(null);
+      } else {
+        onClose();
+      }
+    },
+    crankDelta: (deltaDeg: number) => {
+      if (showSearchInput || detailBook || rows.length === 0) return;
+      crankAccumRef.current += deltaDeg;
+      if (Math.abs(crankAccumRef.current) >= 40) {
+        const dir = crankAccumRef.current > 0 ? 1 : -1;
+        crankAccumRef.current = 0;
+        setSelectedRow((r) => (r + dir + rows.length) % rows.length);
+      }
+    },
+  };
+
   useImperativeHandle(
     ref,
     () => ({
-      up: () => {
-        if (showSearchInput || detailBook || rows.length === 0) return;
-        setSelectedRow((r) => (r - 1 + rows.length) % rows.length);
-      },
-      down: () => {
-        if (showSearchInput || detailBook || rows.length === 0) return;
-        setSelectedRow((r) => (r + 1) % rows.length);
-      },
-      left: () => {
-        if (showSearchInput || detailBook) return;
-        setTabIdx((i) => (i - 1 + GUTENBERG_STORE_TABS.length) % GUTENBERG_STORE_TABS.length);
-      },
-      right: () => {
-        if (showSearchInput || detailBook) return;
-        setTabIdx((i) => (i + 1) % GUTENBERG_STORE_TABS.length);
-      },
-      a: () => {
-        if (showSearchInput || loading) return;
-        if (detailBook) {
-          const inst = findInstalled(detailBook);
-          if (inst) {
-            onOpenInstalledBook(inst);
-          } else {
-            setDetailNote('Streams directly to books/ over Wi-Fi on Playdate OS 2.7+.');
-          }
-        } else if (errorMsg) {
-          if (activeTab.isSearch && searchQuery.trim()) {
-            loadPath(buildGutenbergSearchPath(searchQuery), 1, true);
-          } else if (activeTab.path) {
-            loadPath(activeTab.path, pageNum, true);
-          }
-        } else if (activeTab.isSearch && !searchQuery.trim()) {
-          setDraftQuery(searchQuery);
-          setShowSearchInput(true);
-        } else {
-          activateRow(rows[safeSel]);
-        }
-      },
-      b: () => {
-        if (showSearchInput) {
-          setShowSearchInput(false);
-          return;
-        }
-        if (detailBook) {
-          setDetailBook(null);
-          setDetailNote(null);
-        } else {
-          onClose();
-        }
-      },
-      crankDelta: (deltaDeg: number) => {
-        if (showSearchInput || detailBook || rows.length === 0) return;
-        crankAccumRef.current += deltaDeg;
-        if (Math.abs(crankAccumRef.current) >= 40) {
-          const dir = crankAccumRef.current > 0 ? 1 : -1;
-          crankAccumRef.current = 0;
-          setSelectedRow((r) => (r + dir + rows.length) % rows.length);
-        }
-      },
+      up: () => handleActionsRef.current.up(),
+      down: () => handleActionsRef.current.down(),
+      left: () => handleActionsRef.current.left(),
+      right: () => handleActionsRef.current.right(),
+      a: () => handleActionsRef.current.a(),
+      b: () => handleActionsRef.current.b(),
+      crankDelta: (deltaDeg: number) => handleActionsRef.current.crankDelta(deltaDeg),
     }),
-    [
-      showSearchInput,
-      detailBook,
-      rows,
-      safeSel,
-      loading,
-      errorMsg,
-      activeTab,
-      searchQuery,
-      pageNum,
-      installedBooks,
-      onClose,
-      onOpenInstalledBook,
-    ]
+    []
   );
 
   const installedDetail = detailBook ? findInstalled(detailBook) : null;
@@ -490,6 +496,13 @@ export const GutenbergStoreScreen = forwardRef<GutenbergStoreHandle, GutenbergSt
               autoFocus
               value={draftQuery}
               onChange={(e) => setDraftQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setShowSearchInput(false);
+                }
+              }}
               placeholder="Title or author..."
               className="w-full px-2 py-1 text-[12px] bg-transparent border border-current rounded-[3px] outline-none"
             />

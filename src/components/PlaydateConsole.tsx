@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { DEVICE_HEIGHT, DEVICE_WIDTH } from '../types';
 
 export interface PlaydateConsoleProps {
@@ -38,9 +38,27 @@ export const PlaydateConsole: React.FC<PlaydateConsoleProps> = ({
   onMenu,
   children,
 }) => {
+  const viewportRef = useRef<HTMLDivElement | null>(null);
   const crankTrackRef = useRef<HTMLDivElement | null>(null);
   const lastDragY = useRef<number | null>(null);
+  const lastDragX = useRef<number | null>(null);
+  const onCrankDeltaRef = useRef(onCrankDelta);
+  onCrankDeltaRef.current = onCrankDelta;
   const [pressedKey, setPressedKey] = useState<string | null>(null);
+
+  // Attach a non-passive wheel listener so mouse-wheel cranking smoothly turns the crank
+  // without scrolling the surrounding page or triggering passive-listener warnings.
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const onNativeWheel = (e: WheelEvent) => {
+      if (e.defaultPrevented) return;
+      e.preventDefault();
+      onCrankDeltaRef.current(e.deltaY * 0.45);
+    };
+    el.addEventListener('wheel', onNativeWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onNativeWheel);
+  }, []);
 
   const handleCrankPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -60,14 +78,28 @@ export const PlaydateConsole: React.FC<PlaydateConsoleProps> = ({
     lastDragY.current = null;
   };
 
-  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    onCrankDelta(e.deltaY * 0.45);
+  const handleMobileCrankPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.currentTarget.setPointerCapture(e.pointerId);
+    lastDragX.current = e.clientX;
   };
 
-  // Compute physical handle height along the crank track for tactile visual rotation
+  const handleMobileCrankPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (lastDragX.current === null) return;
+    const dx = e.clientX - lastDragX.current;
+    lastDragX.current = e.clientX;
+    if (Math.abs(dx) > 0.5) {
+      onCrankDelta(dx * 2.2);
+    }
+  };
+
+  const handleMobileCrankPointerUp = () => {
+    lastDragX.current = null;
+  };
+
+  // Compute physical handle offset along the crank track for tactile visual rotation
   const rad = (crankAngle * Math.PI) / 180;
   const knobOffsetPx = Math.sin(rad) * 44;
+  const mobileKnobOffsetPx = Math.sin(rad) * 34;
 
   return (
     <div className="flex items-center justify-center select-none">
@@ -92,12 +124,12 @@ export const PlaydateConsole: React.FC<PlaydateConsoleProps> = ({
           {/* Dark Bezel + Exact 400x240 Logical Screen */}
           <div className="playdate-bezel rounded-[10px] sm:rounded-[12px] p-1.5 sm:p-3">
             <div
+              ref={viewportRef}
               className="relative overflow-hidden rounded-[4px] lcd-shadow"
               style={{
                 width: `${DEVICE_WIDTH * scale}px`,
                 height: `${DEVICE_HEIGHT * scale}px`,
               }}
-              onWheel={handleWheel}
               data-testid="playdate-screen-viewport"
               data-inverted={inverted ? 'true' : 'false'}
             >
@@ -118,9 +150,9 @@ export const PlaydateConsole: React.FC<PlaydateConsoleProps> = ({
           </div>
 
           {/* Lower Tactile Hardware Controls Row */}
-          <div className="mt-5 flex items-center justify-between gap-4 px-2 sm:px-4">
+          <div className="mt-4 sm:mt-5 flex items-center justify-between gap-3 sm:gap-4 px-1.5 sm:px-4">
             {/* D-Pad */}
-            <div className="relative w-[108px] h-[108px] shrink-0" role="group" aria-label="D-Pad">
+            <div className="relative w-[108px] h-[108px] shrink-0 touch-none" role="group" aria-label="D-Pad">
               {/* Up */}
               <button
                 type="button"
@@ -225,7 +257,7 @@ export const PlaydateConsole: React.FC<PlaydateConsoleProps> = ({
             </div>
 
             {/* B & A Buttons */}
-            <div className="flex items-center gap-4 shrink-0" role="group" aria-label="Action Buttons">
+            <div className="flex items-center gap-3 sm:gap-4 shrink-0 touch-none" role="group" aria-label="Action Buttons">
               <div className="flex flex-col items-center gap-1.5 mt-3">
                 <button
                   type="button"
@@ -281,6 +313,51 @@ export const PlaydateConsole: React.FC<PlaydateConsoleProps> = ({
               </div>
             </div>
           </div>
+
+          {/* Compact Mobile Crank Strip (<sm screens where the side crank dock is hidden) */}
+          <div
+            className="mt-4 pt-3 border-t border-[#D4A400]/50 flex sm:hidden items-center justify-between gap-2.5 px-1 touch-none"
+            data-testid="mobile-crank-dock"
+          >
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-[#5A4700] shrink-0">
+              Crank
+            </span>
+            <button
+              type="button"
+              aria-label="Crank Backward"
+              onClick={() => onCrankDelta(-45)}
+              className="w-8 h-7 rounded-md border border-[#C99B00] bg-[#FFE066] text-[#1C1B18] text-xs font-bold cursor-pointer flex items-center justify-center shrink-0"
+            >
+              −
+            </button>
+            <div
+              onPointerDown={handleMobileCrankPointerDown}
+              onPointerMove={handleMobileCrankPointerMove}
+              onPointerUp={handleMobileCrankPointerUp}
+              onPointerCancel={handleMobileCrankPointerUp}
+              role="slider"
+              aria-label="Mobile Playdate Rotary Crank"
+              aria-valuemin={0}
+              aria-valuemax={360}
+              aria-valuenow={Math.round(((crankAngle % 360) + 360) % 360)}
+              tabIndex={0}
+              className="relative flex-1 h-7 rounded-full bg-[#E5B80B]/70 border border-[#B89000] shadow-inner cursor-ew-resize flex items-center justify-center touch-none"
+            >
+              <div className="w-[78%] h-1.5 rounded-full bg-[#7A5E00]/35" />
+              <div
+                className="absolute w-7 h-5 rounded-sm bg-gradient-to-b from-[#2E2D29] to-[#1A1916] border border-[#0E0E0D] shadow-sm pointer-events-none"
+                style={{ transform: `translateX(${mobileKnobOffsetPx}px)` }}
+              />
+            </div>
+            <button
+              type="button"
+              aria-label="Crank Forward"
+              onClick={() => onCrankDelta(45)}
+              className="w-8 h-7 rounded-md border border-[#C99B00] bg-[#FFE066] text-[#1C1B18] text-xs font-bold cursor-pointer flex items-center justify-center shrink-0"
+            >
+              +
+            </button>
+          </div>
         </div>
 
         {/* Interactive Side Crank Dock */}
@@ -316,7 +393,7 @@ export const PlaydateConsole: React.FC<PlaydateConsoleProps> = ({
               }
             }}
             title="Drag vertically or use mouse wheel to turn the Playdate Crank"
-            className="relative w-11 h-32 rounded-full bg-[#DEDAD0] border border-[#BEB8AA] shadow-inner cursor-ns-resize flex items-center justify-center focus-visible:outline-2 focus-visible:outline-[#1C1B18]"
+            className="relative w-11 h-32 rounded-full bg-[#DEDAD0] border border-[#BEB8AA] shadow-inner cursor-ns-resize touch-none flex items-center justify-center focus-visible:outline-2 focus-visible:outline-[#1C1B18]"
           >
             {/* Metallic crank arm */}
             <div className="w-2.5 h-24 rounded-full bg-gradient-to-b from-[#A8A399] via-[#D8D4CB] to-[#8C877D]" />

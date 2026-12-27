@@ -367,6 +367,25 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
     onFootnoteMaxScrollChange,
   ]);
 
+  const onFootnoteScrollDeltaRef = useRef(onFootnoteScrollDelta);
+  onFootnoteScrollDeltaRef.current = onFootnoteScrollDelta;
+  const footnoteMaxScrollLocalRef = useRef(footnoteMaxScroll);
+  footnoteMaxScrollLocalRef.current = footnoteMaxScroll;
+
+  useEffect(() => {
+    if (modal !== 'footnote') return;
+    const el = footnoteBodyRef.current;
+    if (!el) return;
+    const onNativeWheel = (e: WheelEvent) => {
+      if (footnoteMaxScrollLocalRef.current <= 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onFootnoteScrollDeltaRef.current?.(Math.round(e.deltaY * 0.6));
+    };
+    el.addEventListener('wheel', onNativeWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onNativeWheel);
+  }, [modal]);
+
   if (modal === 'none') return null;
 
   const modalShellBaseClass =
@@ -1204,7 +1223,7 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
       },
       {
         kind: 'tutorial',
-        label: 'Folio Tutorial',
+        label: 'Setup Wizard',
         testId: 'book-opt-tutorial',
       },
     ];
@@ -1903,11 +1922,6 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
           <div className="relative flex-1 min-h-0 my-1">
             <div
               ref={footnoteBodyRef}
-              onWheel={(e) => {
-                if (footnoteMaxScroll <= 0) return;
-                e.preventDefault();
-                onFootnoteScrollDelta?.(Math.round(e.deltaY * 0.6));
-              }}
               className={`h-full overflow-hidden ${hasScroll ? 'pr-[10px]' : ''}`}
               style={{
                 fontFamily: activeFont?.fontFamily ?? "'DejaVu Serif', Georgia, serif",

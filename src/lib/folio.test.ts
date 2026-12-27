@@ -1588,8 +1588,8 @@ test('c_src/epub_bridge.c uses streaming XHTML extraction, chunked PDB finalizat
   );
 
   const pdxinfo = fs.readFileSync(path.resolve(process.cwd(), 'source/pdxinfo'), 'utf-8');
-  assert.match(pdxinfo, /version=1\.1\.6-a9/);
-  assert.match(pdxinfo, /buildNumber=45/);
+  assert.match(pdxinfo, /version=1\.1\.6-a10/);
+  assert.match(pdxinfo, /buildNumber=46/);
 });
 
 test('parseEpubArrayBuffer extracts EPUB2 (Discworld-style) and EPUB3 footnotes, skips back-links, and round-trips through parseBookContent', async () => {
@@ -2608,7 +2608,7 @@ test('Large-library (119+ books) Cover Shelf performance optimizations are wired
   assert.ok(luaSrc.includes('ui.cover.scanCursor') && luaSrc.includes('ui.cover.scannedSet'), 'ui.stepShelfCoverScan must advance a monotonic cursor instead of O(N^2) Flash rescans');
 
   const pdxinfoRaw = fs.readFileSync(path.resolve(process.cwd(), 'source/pdxinfo'), 'utf-8');
-  assert.ok(pdxinfoRaw.includes('version=1.1.6-a9') && pdxinfoRaw.includes('buildNumber=45'), 'source/pdxinfo must be bumped to 1.1.6-a9 (build 45)');
+  assert.ok(pdxinfoRaw.includes('version=1.1.6-a10') && pdxinfoRaw.includes('buildNumber=46'), 'source/pdxinfo must be bumped to 1.1.6-a10 (build 46)');
 });
 
 test('Folio Storage & Book Deletion (1.1.6-a5) validates safe delete paths, formats sizes, sorts largest-first, and wires Playdate ui.MODAL_STORAGE', () => {
@@ -3040,6 +3040,45 @@ test('Customisable OPDS catalogues with presets & auth + expanded interactive Se
   assert.ok(luaSrc.includes('ui.wizard = {'), 'Playdate Lua must define interactive Setup Wizard state & presets');
   assert.ok(luaSrc.includes('function ui.applyWizardTypography('), 'Playdate Lua must apply live typography presets during Setup Wizard');
   assert.ok(luaSrc.includes('function ui.finishTutorial(launchChoice)'), 'Playdate Lua must launch the chosen book source on Setup Wizard finish');
+});
+
+test('Cleanup pass: UI consistency, responsiveness, and bug/perf regression guards (1.1.6-a10)', () => {
+  const luaSrc = fs.readFileSync(path.resolve(process.cwd(), 'source/main.lua'), 'utf-8');
+  const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf-8');
+  const consoleSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/PlaydateConsole.tsx'), 'utf-8');
+  const calibreSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/CalibreSyncScreen.tsx'), 'utf-8');
+  const modalsSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/ScreenModals.tsx'), 'utf-8');
+  const workbenchSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/WorkbenchPanel.tsx'), 'utf-8');
+
+  // 1. Playdate Lua Hold-A guard must prevent Book Options opening on Stores & Sync, View All, or open modals
+  assert.ok(
+    luaSrc.includes('activeModal == MODAL_NONE and isHoldingA and not aHoldTriggered'),
+    'Playdate Hold-A check must require activeModal == MODAL_NONE'
+  );
+  assert.ok(
+    luaSrc.includes('currentTabIdx ~= ui.TAB_STORES_HUB'),
+    'Playdate Hold-A & Tap-A must guard against ui.TAB_STORES_HUB'
+  );
+  assert.ok(
+    luaSrc.includes('activeRow.isStore or activeRow.isNewFolder or ui.isViewAllSelected(activeRow, selectedBookIdx)'),
+    'Playdate Hold-A must exclude store rows, new folder rows, and View All cards'
+  );
+
+  // 2. Playdate Lua & Web consistent naming (Setup Wizard + generic OPDS copy + British English)
+  assert.ok(!luaSrc.includes('"Folio Tutorial"'), 'Playdate Book Options must use Setup Wizard');
+  assert.ok(!modalsSrc.includes("'Folio Tutorial'"), 'Web Book Options must use Setup Wizard');
+  assert.ok(!luaSrc.includes('*Search Calibre Library*'), 'Playdate OPDS search empty state must use active catalogue name');
+  assert.ok(!luaSrc.includes('"Calibre OPDS section"'), 'Playdate OPDS nav subtitle fallback must be generic OPDS');
+  assert.ok(luaSrc.includes('"[U/D] Presets · [A] Add Catalogue · [B] Library"'), 'Playdate Presets footer must reflect presetAddMode');
+  assert.ok(workbenchSrc.includes('Crank Behaviour') && !workbenchSrc.includes('Crank Behavior'), 'Workbench must use British English Crank Behaviour');
+
+  // 3. Web performance & responsiveness invariants
+  assert.ok(appSrc.includes("window.addEventListener('pagehide', flush)"), 'App must debounce localStorage saves with pagehide flush');
+  assert.ok(appSrc.includes('if (e.metaKey || e.ctrlKey || e.altKey) return;'), 'Keyboard shortcuts must ignore Ctrl/Cmd/Alt combinations');
+  assert.ok(consoleSrc.includes("{ passive: false }"), 'PlaydateConsole wheel listener must be non-passive for smooth cranking');
+  assert.ok(consoleSrc.includes('data-testid="mobile-crank-dock"'), 'PlaydateConsole must expose compact crank strip on narrow/mobile screens');
+  assert.ok(calibreSrc.includes('skipNextEffectLoadRef'), 'CalibreSyncScreen must avoid duplicate OPDS fetch on Connect/Preset switch');
+  assert.ok(calibreSrc.includes('handleActionsRef'), 'CalibreSyncScreen imperative handle must avoid stale closures');
 });
 
 

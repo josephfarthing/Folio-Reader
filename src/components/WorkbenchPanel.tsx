@@ -356,7 +356,7 @@ export const WorkbenchPanel: React.FC<WorkbenchPanelProps> = ({
 
           {/* Crank Mode (Smooth Scroll vs. Page Flip Detent) */}
           <div className="flex flex-col gap-1.5">
-            <span className="text-xs font-semibold text-[#1C1917]">Crank Behavior</span>
+            <span className="text-xs font-semibold text-[#1C1917]">Crank Behaviour</span>
             <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#F2EEE6] rounded-lg">
               {CRANK_MODE_OPTIONS.map((opt) => (
                 <button

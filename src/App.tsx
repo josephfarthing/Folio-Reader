@@ -230,10 +230,36 @@ export function App() {
     };
   }, []);
 
-  // Persist to localStorage
+  // Debounced persistence to localStorage so large imported books never stall
+  // page turns, crank scrolling, or slider drags; always flushed on page unload.
+  const latestPersistedRef = useRef(persisted);
+  latestPersistedRef.current = persisted;
+  const persistDirtyRef = useRef(false);
+
   useEffect(() => {
-    savePersistedState(persisted);
+    persistDirtyRef.current = true;
+    const timer = window.setTimeout(() => {
+      persistDirtyRef.current = false;
+      savePersistedState(latestPersistedRef.current);
+    }, 350);
+    return () => window.clearTimeout(timer);
   }, [persisted]);
+
+  useEffect(() => {
+    const flush = () => {
+      if (persistDirtyRef.current) {
+        persistDirtyRef.current = false;
+        savePersistedState(latestPersistedRef.current);
+      }
+    };
+    window.addEventListener('pagehide', flush);
+    window.addEventListener('beforeunload', flush);
+    return () => {
+      window.removeEventListener('pagehide', flush);
+      window.removeEventListener('beforeunload', flush);
+      flush();
+    };
+  }, []);
 
   const settings: FolioSettings = useMemo(
     () => ({
@@ -2051,6 +2077,7 @@ export function App() {
   // Keyboard shortcuts mapped to Playdate controls
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (
         e.target instanceof HTMLInputElement ||
         e.target instanceof HTMLTextAreaElement ||
@@ -2449,7 +2476,7 @@ export function App() {
         ]
           .filter(Boolean)
           .join(' · ')
-      : `Library · ${masterLibrary.length} titles · ${persisted.folders.length} shelves`;
+      : `Library · ${masterLibrary.length} ${masterLibrary.length === 1 ? 'title' : 'titles'} · ${resolvedShelves.folders.length} ${resolvedShelves.folders.length === 1 ? 'shelf' : 'shelves'}`;
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F7F4EE] text-[#1C1917]">

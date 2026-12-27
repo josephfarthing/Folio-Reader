@@ -182,10 +182,11 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     )
   );
 
-  const listRowH = hasFilter ? 36 : ROW_H;
-  const listRowPitch = hasFilter ? 40 : ROW_PITCH;
+  const showFilterBanner = hasFilter && (isShelfMode || !isStoresHubTab);
+  const listRowH = showFilterBanner ? 36 : ROW_H;
+  const listRowPitch = showFilterBanner ? 40 : ROW_PITCH;
   const showScrollbar = !isShelfMode && listItemTotal > LIB_VISIBLE_ROWS && !isNewFolderTab;
-  const trackH = hasFilter ? 154 : 170;
+  const trackH = showFilterBanner ? 154 : 170;
   const thumbH = Math.max(18, Math.floor((LIB_VISIBLE_ROWS / Math.max(1, listItemTotal)) * trackH));
   const maxScroll = Math.max(1, listItemTotal - LIB_VISIBLE_ROWS);
   const thumbY = Math.floor((startIdx / maxScroll) * (trackH - thumbH));
@@ -260,7 +261,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
       )}
 
       {/* Active Search Filter Strip */}
-      {hasFilter && (
+      {showFilterBanner && (
         <div
           className="h-[18px] px-2.5 border-b border-current/40 flex items-center justify-between text-[11px] font-semibold shrink-0"
           data-testid="library-filter-banner"

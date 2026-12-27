@@ -142,6 +142,7 @@ export const CalibreSyncScreen = forwardRef<CalibreSyncHandle, CalibreSyncScreen
     const cacheRef = useRef<Map<string, CalibreOpdsFeed>>(new Map());
     const abortRef = useRef<AbortController | null>(null);
     const crankAccumRef = useRef<number>(0);
+    const skipNextEffectLoadRef = useRef<boolean>(false);
 
     const password = passwordsByCat[activeCat.id] ?? '';
     const activeTab = OPDS_TABS[tabIdx] ?? OPDS_TABS[0];
@@ -224,6 +225,9 @@ export const CalibreSyncScreen = forwardRef<CalibreSyncHandle, CalibreSyncScreen
       }
       const rootStack = [{ label: targetCat.name, path: targetSrv.opdsPath }];
       setStack(rootStack);
+      if (tabIdx !== 0 || targetCat.id !== activeCat.id) {
+        skipNextEffectLoadRef.current = true;
+      }
       setTabIdx(0);
       loadPath(
         targetSrv,
@@ -236,6 +240,10 @@ export const CalibreSyncScreen = forwardRef<CalibreSyncHandle, CalibreSyncScreen
     };
 
     useEffect(() => {
+      if (skipNextEffectLoadRef.current) {
+        skipNextEffectLoadRef.current = false;
+        return;
+      }
       if (activeTab.id === 'server' || activeTab.id === 'presets') {
         abortRef.current?.abort();
         setLoading(false);
@@ -501,96 +509,97 @@ export const CalibreSyncScreen = forwardRef<CalibreSyncHandle, CalibreSyncScreen
       }
     };
 
+    const handleActionsRef = useRef<CalibreSyncHandle>({
+      up: () => {},
+      down: () => {},
+      left: () => {},
+      right: () => {},
+      a: () => {},
+      b: () => {},
+      crankDelta: () => {},
+    });
+    handleActionsRef.current = {
+      up: () => {
+        if (editModal || detailBook || rows.length === 0) return;
+        setSelectedRow((r) => (r - 1 + rows.length) % rows.length);
+      },
+      down: () => {
+        if (editModal || detailBook || rows.length === 0) return;
+        setSelectedRow((r) => (r + 1) % rows.length);
+      },
+      left: () => {
+        if (editModal || detailBook) return;
+        setTabIdx((i) => (i - 1 + OPDS_TABS.length) % OPDS_TABS.length);
+      },
+      right: () => {
+        if (editModal || detailBook) return;
+        setTabIdx((i) => (i + 1) % OPDS_TABS.length);
+      },
+      a: () => {
+        if (editModal || loading) return;
+        if (detailBook) {
+          const inst = findInstalled(detailBook);
+          if (inst) {
+            onOpenInstalledBook(inst);
+          } else {
+            void handleDownloadDetailBook(detailBook);
+          }
+        } else if (errorMsg && activeTab.id !== 'server' && activeTab.id !== 'presets') {
+          if (server) {
+            if (activeTab.id === 'search' && searchQuery.trim()) {
+              loadPath(server, buildCalibreSearchPath(server, searchQuery, feed?.searchTemplate), 1, true);
+            } else {
+              const top = stack[stack.length - 1] ?? { label: activeCat.name, path: server.opdsPath };
+              loadPath(server, top.path, pageNum, true);
+            }
+          }
+        } else if (activeTab.id === 'search' && !searchQuery.trim()) {
+          openFieldEditor('search');
+        } else {
+          activateRow(rows[safeSel]);
+        }
+      },
+      b: () => {
+        if (editModal) {
+          setEditModal(null);
+          return;
+        }
+        if (detailBook) {
+          if (!downloading) {
+            setDetailBook(null);
+            setDetailMsg(null);
+            setDetailError(null);
+          }
+          return;
+        }
+        if (activeTab.id === 'browse' && popStack()) {
+          return;
+        }
+        onClose();
+      },
+      crankDelta: (deltaDeg: number) => {
+        if (editModal || detailBook || rows.length === 0) return;
+        crankAccumRef.current += deltaDeg;
+        if (Math.abs(crankAccumRef.current) >= 40) {
+          const dir = crankAccumRef.current > 0 ? 1 : -1;
+          crankAccumRef.current = 0;
+          setSelectedRow((r) => (r + dir + rows.length) % rows.length);
+        }
+      },
+    };
+
     useImperativeHandle(
       ref,
       () => ({
-        up: () => {
-          if (editModal || detailBook || rows.length === 0) return;
-          setSelectedRow((r) => (r - 1 + rows.length) % rows.length);
-        },
-        down: () => {
-          if (editModal || detailBook || rows.length === 0) return;
-          setSelectedRow((r) => (r + 1) % rows.length);
-        },
-        left: () => {
-          if (editModal || detailBook) return;
-          setTabIdx((i) => (i - 1 + OPDS_TABS.length) % OPDS_TABS.length);
-        },
-        right: () => {
-          if (editModal || detailBook) return;
-          setTabIdx((i) => (i + 1) % OPDS_TABS.length);
-        },
-        a: () => {
-          if (editModal || loading) return;
-          if (detailBook) {
-            const inst = findInstalled(detailBook);
-            if (inst) {
-              onOpenInstalledBook(inst);
-            } else {
-              void handleDownloadDetailBook(detailBook);
-            }
-          } else if (errorMsg && activeTab.id !== 'server' && activeTab.id !== 'presets') {
-            if (server) {
-              if (activeTab.id === 'search' && searchQuery.trim()) {
-                loadPath(server, buildCalibreSearchPath(server, searchQuery, feed?.searchTemplate), 1, true);
-              } else {
-                const top = stack[stack.length - 1] ?? { label: activeCat.name, path: server.opdsPath };
-                loadPath(server, top.path, pageNum, true);
-              }
-            }
-          } else if (activeTab.id === 'search' && !searchQuery.trim()) {
-            openFieldEditor('search');
-          } else {
-            activateRow(rows[safeSel]);
-          }
-        },
-        b: () => {
-          if (editModal) {
-            setEditModal(null);
-            return;
-          }
-          if (detailBook) {
-            if (!downloading) {
-              setDetailBook(null);
-              setDetailMsg(null);
-              setDetailError(null);
-            }
-            return;
-          }
-          if (activeTab.id === 'browse' && popStack()) {
-            return;
-          }
-          onClose();
-        },
-        crankDelta: (deltaDeg: number) => {
-          if (editModal || detailBook || rows.length === 0) return;
-          crankAccumRef.current += deltaDeg;
-          if (Math.abs(crankAccumRef.current) >= 40) {
-            const dir = crankAccumRef.current > 0 ? 1 : -1;
-            crankAccumRef.current = 0;
-            setSelectedRow((r) => (r + dir + rows.length) % rows.length);
-          }
-        },
+        up: () => handleActionsRef.current.up(),
+        down: () => handleActionsRef.current.down(),
+        left: () => handleActionsRef.current.left(),
+        right: () => handleActionsRef.current.right(),
+        a: () => handleActionsRef.current.a(),
+        b: () => handleActionsRef.current.b(),
+        crankDelta: (deltaDeg: number) => handleActionsRef.current.crankDelta(deltaDeg),
       }),
-      [
-        editModal,
-        detailBook,
-        downloading,
-        rows,
-        safeSel,
-        loading,
-        errorMsg,
-        activeTab.id,
-        searchQuery,
-        server,
-        stack,
-        feed,
-        pageNum,
-        activeCat,
-        installedBooks,
-        onClose,
-        onOpenInstalledBook,
-      ]
+      []
     );
 
     const installedDetail = detailBook ? findInstalled(detailBook) : null;
@@ -950,6 +959,13 @@ export const CalibreSyncScreen = forwardRef<CalibreSyncHandle, CalibreSyncScreen
                 autoFocus
                 value={draftInput}
                 onChange={(e) => setDraftInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setEditModal(null);
+                  }
+                }}
                 placeholder={editModal.placeholder}
                 className="w-full px-2 py-1 text-[12px] bg-transparent border border-current rounded-[3px] outline-none"
               />

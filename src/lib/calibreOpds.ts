@@ -443,7 +443,7 @@ export function parseCalibreOpdsXml(
   const feedHead = firstEntryIdx >= 0 ? xml.slice(0, firstEntryIdx) : xml;
 
   const titleMatch = feedHead.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-  const feedTitle = titleMatch ? unescapeXml(titleMatch[1]) : 'Calibre Library';
+  const feedTitle = titleMatch ? unescapeXml(titleMatch[1]) : 'OPDS Library';
 
   const headLinks = extractLinkTags(feedHead);
   let nextPath: string | null = null;
@@ -579,7 +579,7 @@ export async function fetchCalibreOpdsFeed(
 ): Promise<CalibreOpdsFeed> {
   const resolved = resolveCalibreOpdsUrl(server, path);
   if (!resolved) {
-    throw new Error('Blocked untrusted Calibre redirect address.');
+    throw new Error('Blocked untrusted OPDS redirect address.');
   }
 
   const headers: Record<string, string> = {
@@ -616,13 +616,13 @@ export async function fetchCalibreOpdsFeed(
     throw new Error('Authentication required (HTTP 401). Add username & password in Server tab.');
   }
   if (!resp.ok) {
-    throw new Error(`Calibre server returned HTTP ${resp.status}.`);
+    throw new Error(`OPDS server returned HTTP ${resp.status}.`);
   }
 
   const xml = await resp.text();
   const parsed = parseCalibreOpdsXml(xml, server, resolved.path);
   if (!parsed) {
-    throw new Error('Server did not return a valid Calibre OPDS XML catalogue.');
+    throw new Error('Server did not return a valid OPDS XML catalogue.');
   }
   return parsed;
 }

@@ -74,20 +74,28 @@ import {
   assignBookToFolder,
   buildMasterLibrary,
   createFolder,
+  cycleSortMode,
   deleteFolderAt,
   getBooksForTab,
+  getSortModeLabel,
   getTabName,
   isRangeBookmarked,
   MAX_CUSTOM_FOLDERS,
   resetBookProgress,
+  sortBooks,
   TAB_ALL_BOOKS,
   TAB_READING,
   toggleBookFinished,
   toggleBookmarkForPage,
 } from './libraryLogic';
 import {
+  buildGetBooksRows,
+  buildHomeRows,
+  buildLibraryRows,
   buildLibraryShelfRows,
   buildListTabs,
+  buildShelfDrillRows,
+  buildShelvesIndexRows,
   buildStoreHubCards,
   computeBookOpenFrame,
   computeShelfScrollX,
@@ -97,12 +105,15 @@ import {
   getEditorialJacketStyle,
   getShelfRowItemCount,
   hashBookTitle,
+  HEADER_TOOLS,
   HOME_SHELF_LIMIT,
   HOME_STORE_HUB_CARDS,
   isFooterSettingIndex,
   searchBookBody,
   stepListTabIndex,
+  stepUnifiedTab,
   TAB_STORES_HUB,
+  UNIFIED_TABS,
 } from './folioV11';
 import {
   buildFlatEpubCacheKey,
@@ -995,12 +1006,12 @@ test('source/main.lua stays strictly under Playdate Lua 220-local chunk limit wi
   assert.ok(luaSrc.includes('pd.getPowerStatus and pd.getPowerStatus()'));
   assert.ok(luaSrc.includes('pd.getSecondsSinceEpoch and pd.getSecondsSinceEpoch()'));
 
-  // Ensure current chapter highlighting & Up/Down list wrap-around are wired in source/main.lua
+  // Ensure current chapter highlighting, unified library header-focus stepping, & modal Up/Down wrap-around are wired in source/main.lua
   assert.ok(luaSrc.includes('function ui.getCurrentChapterIdx('));
   assert.ok(luaSrc.includes('function ui.focusNavTab('));
   assert.ok(luaSrc.includes('isCurrent = (navTab == 2 and i == curChapIdx)'));
-  assert.ok(luaSrc.includes('((selectedBookIdx - 2) % listTotal) + 1'));
-  assert.ok(luaSrc.includes('(selectedBookIdx % listTotal) + 1'));
+  assert.ok(luaSrc.includes('ui.lib.focusZone = "header"'));
+  assert.ok(luaSrc.includes('if listTotal > 0 and selectedBookIdx < listTotal then'));
   assert.ok(luaSrc.includes('((folderSelectedRow - 2) % totalRows) + 1'));
   assert.ok(luaSrc.includes('(folderSelectedRow % totalRows) + 1'));
   assert.ok(luaSrc.includes('((navSelectedRow - 2) % #list) + 1'));
@@ -1588,8 +1599,8 @@ test('c_src/epub_bridge.c uses streaming XHTML extraction, chunked PDB finalizat
   );
 
   const pdxinfo = fs.readFileSync(path.resolve(process.cwd(), 'source/pdxinfo'), 'utf-8');
-  assert.match(pdxinfo, /version=1\.1\.6-a10/);
-  assert.match(pdxinfo, /buildNumber=46/);
+  assert.match(pdxinfo, /version=1\.1\.6-a12/);
+  assert.match(pdxinfo, /buildNumber=48/);
 });
 
 test('parseEpubArrayBuffer extracts EPUB2 (Discworld-style) and EPUB3 footnotes, skips back-links, and round-trips through parseBookContent', async () => {
@@ -1712,7 +1723,7 @@ test('Code review regression invariants across C, Lua, Python, and Web Simulator
   assert.ok(tutorialTs.includes('[Right]'), 'Web tutorialSteps.ts must mention [Right] footnotes');
 
   const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf-8');
-  assert.ok(appSrc.includes('currentTabIdx === resolvedShelves.folders.length + 1'), 'Library [A] tab check must use resolvedShelves.folders.length + 1');
+  assert.ok(appSrc.includes('handleActivateUnifiedRow'), 'Unified library must dispatch row activation through handleActivateUnifiedRow');
   assert.ok(appSrc.includes('saveProgressForBook(cleanName, 0, parsed.totalChars, true, true)'), 'EPUB import must save initial progress under cleanName');
 
   const pySrc = fs.readFileSync(path.resolve(process.cwd(), 'build_pdb.py'), 'utf-8');
@@ -2193,7 +2204,7 @@ test('Folio v1.1.0 C and Lua invariants for Cover Shelf, Live Typography Bar, an
   assert.ok(cSrc.includes('"cover"'), 'C bridge must emit cover phase and PDB header cover key');
 
   const luaSrc = fs.readFileSync(path.resolve(process.cwd(), 'source/main.lua'), 'utf-8');
-  assert.ok(luaSrc.includes('libViewMode = "shelf"'), 'Lua state must default to Cover Shelf view mode');
+  assert.ok(luaSrc.includes('ui.lib = {') && luaSrc.includes('tab = "home"'), 'Lua unified library must initialise on the Home tab');
   assert.ok(luaSrc.includes('ui.drawBookCoverCard') && luaSrc.includes('ui.drawEditorialCover'), 'Lua must render real 1-bit covers and procedural fallback jackets');
   assert.ok(luaSrc.includes('ui.rebuildShelfRows') && luaSrc.includes('ui.selectShelfRow') && luaSrc.includes('ui.computeShelfScrollX'), 'Lua must implement stacked shelf rows with smooth 2D scroll');
   assert.ok(luaSrc.includes('ui.drawProceduralMotif') && luaSrc.includes('ui.coverPatterns') && luaSrc.includes('ui.coverPatternsInv'), 'Lua must precompute inverted procedural cover patterns');
@@ -2370,13 +2381,12 @@ test('Playdate Home Screen pause safety and end-to-end shelf cover loading invar
     );
   }
 
-  // Vertical shelf row transitions must preserve anim.shelfScrollY and switch rows in O(1) without full library re-sorts
+  // Unified library row rebuilds & tab switching keep per-tab selection intact cleanly
   assert.ok(
-    luaSrc.includes('refreshVisibleBooks = function(keepShelfScrollY)') &&
-      luaSrc.includes('if not keepShelfScrollY and ui and ui.syncShelfRowScroll then') &&
-      luaSrc.includes('visibleBooks = row.books or {}') &&
-      luaSrc.includes('ui.syncShelfRowScroll(true)'),
-    'ui.selectShelfRow must switch directly to pre-sorted ui.shelfRowsCache rows so vertical shelf glide animates cleanly at 50fps'
+    luaSrc.includes('function ui.rebuildUnifiedLibraryRows()') &&
+      luaSrc.includes('function ui.selectUnifiedTab(tabId)') &&
+      luaSrc.includes('ui.rebuildUnifiedLibraryRows()'),
+    'Unified library must rebuild rows via ui.rebuildUnifiedLibraryRows and switch tabs via ui.selectUnifiedTab'
   );
 
   // Typography dock must match Web Simulator 2-row horizontal layout with pixel-art arrows and safe vertical clearance
@@ -2489,7 +2499,7 @@ test('Built-in books ship with embedded 68x96 1-bit covers and support Hide Buil
   assert.ok(luaSrc.includes('function ui.needsCoverScan('), 'Lua must detect and refresh stale empty cover sentinels when a .pdb changes');
   assert.ok(luaSrc.includes('function calibre.isBookVisible('), 'Lua must filter built-in books when hidden');
   assert.ok(luaSrc.includes('"Built-in Books"') && luaSrc.includes('kind = "toggleBuiltIn"'), 'Lua must expose Built-in Books toggle in Display bar and Book Options');
-  assert.ok(luaSrc.includes('Built-in books are hidden.'), 'Lua must offer clear empty-library recovery when built-in books are hidden');
+  assert.ok(luaSrc.includes('Built-in books hidden'), 'Lua must offer clear empty-library recovery when built-in books are hidden');
 });
 
 test('Project Gutenberg Storefront (1.1.6-a3) validates hosts/filenames/catalog parsing and wires Playdate SCENE_STORE safely', () => {
@@ -2596,19 +2606,19 @@ test('Project Gutenberg Storefront (1.1.6-a3) validates hosts/filenames/catalog 
   assert.ok(luaSrc.includes('byte(head4, 1) == 80 and byte(head4, 2) == 75'), 'EPUB downloader must verify ZIP magic header before renaming into books/');
 });
 
-test('Large-library (119+ books) Cover Shelf performance optimizations are wired cleanly in Playdate Lua', () => {
+test('Large-library (119+ books) unified Split-Pane cover cache & performance optimizations are wired cleanly in Playdate Lua', () => {
   const luaSrc = fs.readFileSync(path.resolve(process.cwd(), 'source/main.lua'), 'utf-8');
-  assert.ok(luaSrc.includes('maxItems = 96') && luaSrc.includes('maxItems = 64'), 'Cover and procedural cover LRU caches must be sized for large libraries');
-  assert.ok(luaSrc.includes('function ui.fitCoverToCard(') && luaSrc.includes('coverEntry.img:draw(rx + 1, ry + 1)'), 'Covers must be pre-scaled once to 66x94 so shelf drawing uses 1:1 DMA draw without per-frame drawScaled');
-  assert.ok(luaSrc.includes('function ui.stepCoverPrewarm()') && luaSrc.includes('if not ui.stepCoverPrewarm() then'), 'Idle Library frames must pre-warm visible and neighbor covers before scanning disk');
+  assert.ok(luaSrc.includes('maxItems = 24'), 'Split-pane cover and procedural cover LRU caches must be sized tightly to 24 entries for low RAM');
+  assert.ok(luaSrc.includes('function ui.fitCoverToCard(') && luaSrc.includes('coverEntry.img:draw(covX + 1, covY + 1)'), 'Covers must be pre-scaled once to 82x116 so split-pane drawing uses 1:1 DMA draw without per-frame drawScaled');
+  assert.ok(luaSrc.includes('function ui.stepCoverPrewarm()') && luaSrc.includes('if not ui.stepCoverPrewarm() then'), 'Idle Library frames must pre-warm focused and ±2 neighbor covers before scanning disk');
   assert.ok(luaSrc.includes('function ui.trimCoverCaches()') && luaSrc.includes('ui.trimCoverCaches()'), 'Cover caches must trim cleanly before C EPUB indexing');
   assert.ok(luaSrc.includes('if book._covPath then return book._covPath end'), 'ui.getBookCoverPath must memoize cache paths per book');
   assert.ok(luaSrc.includes('sortKey = lower(displayTitle)'), 'calibre.scanDir must precompute lowercase sort keys');
-  assert.ok(luaSrc.includes('local firstBi = max(1, floor((rowScrollX - padX - cardW - 6) / pitchX) + 1)'), 'ui.drawLibrary must cull shelf cards to the O(1) visible window');
-  assert.ok(luaSrc.includes('ui.cover.scanCursor') && luaSrc.includes('ui.cover.scannedSet'), 'ui.stepShelfCoverScan must advance a monotonic cursor instead of O(N^2) Flash rescans');
+  assert.ok(luaSrc.includes('local offsets = { 0, 1, -1, 2, -2 }'), 'ui.stepCoverPrewarm and ui.stepShelfCoverScan must scan only focused and ±2 neighbor covers on demand');
+  assert.ok(luaSrc.includes('ui.cover.scannedSet'), 'ui.stepShelfCoverScan must track scanned books to avoid repeated Flash rescans');
 
   const pdxinfoRaw = fs.readFileSync(path.resolve(process.cwd(), 'source/pdxinfo'), 'utf-8');
-  assert.ok(pdxinfoRaw.includes('version=1.1.6-a10') && pdxinfoRaw.includes('buildNumber=46'), 'source/pdxinfo must be bumped to 1.1.6-a10 (build 46)');
+  assert.ok(pdxinfoRaw.includes('version=1.1.6-a12') && pdxinfoRaw.includes('buildNumber=48'), 'source/pdxinfo must be bumped to 1.1.6-a12 (build 48)');
 });
 
 test('Folio Storage & Book Deletion (1.1.6-a5) validates safe delete paths, formats sizes, sorts largest-first, and wires Playdate ui.MODAL_STORAGE', () => {
@@ -2759,7 +2769,7 @@ test('Unified Hybrid Home Screen (1.1.6-a6) caps Home cover shelves, surfaces Re
   assert.ok(luaSrc.includes('function ui.openListForShelf('), 'Playdate Lua must support drilling straight from View All into Full Catalogue List');
   assert.ok(luaSrc.includes('function ui.activateStoreHubCard('), 'Playdate Lua must dispatch Stores & Sync card actions');
   assert.ok(luaSrc.includes('label = "Recently Added"'), 'Playdate Lua must build Recently Added shelf sorted by file modtime');
-  assert.ok(luaSrc.includes('local homeBooks = {}'), 'Background cover scan must only scan books visible on curated Home shelves');
+  assert.ok(luaSrc.includes('local offsets = { 0, 1, -1, 2, -2 }'), 'Background cover scan must only scan focused and ±2 neighbor books on demand');
 });
 
 test('Calibre Content Server OPDS integration (1.1.6-a7), full-text Stores & Sync cards, and Playdate Lua bare-global guard', () => {
@@ -2943,13 +2953,13 @@ test('Stores & Sync tab parity in Compact List view (1.1.6-a8) across Web Simula
     'Playdate list view must step left/right through ordered tabs via ui.stepListTab'
   );
   assert.ok(
-    luaSrc.includes('if currentTabIdx == ui.TAB_STORES_HUB then') &&
+    luaSrc.includes('if focused.kind == "store-card" and focused.card then') &&
       luaSrc.includes('local cards = ui.storeHubCards or {}'),
-    'Playdate list view must render the 4-row Stores & Sync service list'
+    'Playdate unified Get Books tab must render and dispatch Stores & Sync service rows'
   );
   assert.ok(
-    luaSrc.includes('ui.stepListTab(-1)') && luaSrc.includes('ui.stepListTab(1)'),
-    'Playdate left/right buttons in list mode must use ui.stepListTab'
+    luaSrc.includes('ui.stepUnifiedTab(-1)') && luaSrc.includes('ui.stepUnifiedTab(1)'),
+    'Playdate left/right buttons in Library must switch unified tabs via ui.stepUnifiedTab'
   );
 });
 
@@ -3056,12 +3066,8 @@ test('Cleanup pass: UI consistency, responsiveness, and bug/perf regression guar
     'Playdate Hold-A check must require activeModal == MODAL_NONE'
   );
   assert.ok(
-    luaSrc.includes('currentTabIdx ~= ui.TAB_STORES_HUB'),
-    'Playdate Hold-A & Tap-A must guard against ui.TAB_STORES_HUB'
-  );
-  assert.ok(
-    luaSrc.includes('activeRow.isStore or activeRow.isNewFolder or ui.isViewAllSelected(activeRow, selectedBookIdx)'),
-    'Playdate Hold-A must exclude store rows, new folder rows, and View All cards'
+    luaSrc.includes('if ui.lib.focusZone == "list" and ui.getFocusedLibraryBook() ~= nil then'),
+    'Playdate Hold-A must guard against header focus, store rows, shelf rows, and non-book entries'
   );
 
   // 2. Playdate Lua & Web consistent naming (Setup Wizard + generic OPDS copy + British English)
@@ -3081,6 +3087,167 @@ test('Cleanup pass: UI consistency, responsiveness, and bug/perf regression guar
   assert.ok(calibreSrc.includes('handleActionsRef'), 'CalibreSyncScreen imperative handle must avoid stale closures');
 });
 
+test('Pre-beta battery, efficiency, and OPDS copy polish pass (1.1.6-a11)', () => {
+  const luaSrc = fs.readFileSync(path.resolve(process.cwd(), 'source/main.lua'), 'utf-8');
+  const opdsSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/calibreOpds.ts'), 'utf-8');
 
+  // 1. Wi-Fi idle timeout & lock-screen teardown
+  assert.ok(luaSrc.includes('WIFI_IDLE_OFF_MS <const>   = 35000'), 'Playdate governor must auto-disable Wi-Fi after 35s of inactivity');
+  assert.ok(luaSrc.includes('ui.store.wifiActive'), 'Playdate store must track active Wi-Fi state across requests');
+  const lockBlock = luaSrc.slice(luaSrc.indexOf('function pd.deviceWillLock()'), luaSrc.lastIndexOf('loadState()'));
+  assert.ok(lockBlock.includes('ui.storeCancelRequest(true)'), 'pd.deviceWillLock must cancel active store requests and disable Wi-Fi');
 
+  // 2. Multi-stage deep-idle refresh governor (4Hz Library/Store/Modals, 2Hz Reader, 15Hz Store busy)
+  assert.ok(luaSrc.includes('STORE_BUSY_HZ <const>      = 15'), 'Active network waits must cap refresh rate at 15Hz instead of 50Hz');
+  assert.ok(luaSrc.includes('READER_DEEP_IDLE_HZ <const> = 2'), 'Static Reader deep idle must step down to 2Hz');
+  assert.ok(luaSrc.includes('setRefreshHz(DEEP_IDLE_HZ)'), 'Idle Library, Store, and Modals must drop to 4Hz deep idle');
+  assert.ok(luaSrc.includes('nowMs - st.lastPaintMs >= 220'), 'Store download progress repaints must throttle to >=220ms');
 
+  // 3. Per-book pageLUT sidecar persistence + 8s debounce + cache cleanup
+  assert.ok(luaSrc.includes('SAVE_DEBOUNCE_MS <const>    = 8000'), 'Reading Flash save debounce should be 8s');
+  assert.ok(luaSrc.includes('function ui.saveBookLut(') && luaSrc.includes('function ui.loadBookLut('), 'pageLUT must persist to per-book cache/<slug>.lut sidecar files');
+  assert.ok(!luaSrc.includes('bEntry.lut = pageLUT'), 'flushStateToDisk must not embed full pageLUT arrays in folio_state.json');
+  assert.ok(luaSrc.includes('ext4 == ".pdb" or ext4 == ".cov" or ext4 == ".lut"'), 'clearFolioCache must clear .lut sidecars too');
+  assert.ok(luaSrc.includes('ui.cover.lru = {}') && !luaSrc.includes('ui.cover.cache = {}'), 'clearFolioCache must reset active ui.cover.lru fields');
+
+  // 4. Indexing redraw guard & on-demand ±2 cover scan
+  assert.ok(luaSrc.includes('indexProgress.lastDrawnPhase'), 'SCENE_INDEXING must skip redundant redraws when progress is unchanged');
+  assert.ok(luaSrc.includes('local offsets = { 0, 1, -1, 2, -2 }'), 'stepShelfCoverScan must scan only focused and ±2 neighbor covers on demand');
+
+  // 5. Generic OPDS catalogue copy (no Calibre strings leaking into Standard Ebooks or custom OPDS)
+  assert.ok(luaSrc.includes('function ui.getActiveOpdsName()'), 'Playdate store must resolve active OPDS catalogue display name');
+  assert.ok(!luaSrc.includes('"Connecting to Calibre..."'), 'Playdate store must not hardcode "Connecting to Calibre..."');
+  assert.ok(!luaSrc.includes('"Browse your Calibre Content Server"'), 'Playdate network permission reason must use active catalogue name');
+  assert.ok(!luaSrc.includes('"Search Calibre"'), 'Playdate search prompt must use active catalogue name');
+  assert.ok(!luaSrc.includes('"Download book from Calibre server"'), 'Playdate download reason must use active catalogue name');
+  assert.ok(!luaSrc.includes('or "Calibre Library"'), 'Playdate OPDS parser fallback title must use active catalogue name');
+  assert.ok(!opdsSrc.includes("'Calibre Library'"), 'Web OPDS parser fallback title must be generic OPDS Library');
+  assert.ok(!opdsSrc.includes('Calibre server returned HTTP'), 'Web OPDS HTTP errors must not hardcode Calibre');
+  assert.ok(!opdsSrc.includes('Blocked untrusted Calibre redirect'), 'Web OPDS redirect errors must not hardcode Calibre');
+});
+
+test('Unified 400x240 Split-Pane Library UI (1.1.6-a12) across Web Simulator and Playdate Lua', () => {
+  // 1. Four fixed Kobo-style tabs + 4 compact header tools
+  assert.deepEqual(
+    UNIFIED_TABS.map((t) => t.id),
+    ['home', 'library', 'shelves', 'stores']
+  );
+  assert.deepEqual(
+    UNIFIED_TABS.map((t) => t.label),
+    ['Home', 'Library', 'Shelves', 'Get Books']
+  );
+  assert.deepEqual(
+    HEADER_TOOLS.map((t) => t.id),
+    ['search', 'sort', 'storage', 'settings']
+  );
+  assert.equal(stepUnifiedTab('home', -1), 'home');
+  assert.equal(stepUnifiedTab('home', 1), 'library');
+  assert.equal(stepUnifiedTab('library', 1), 'shelves');
+  assert.equal(stepUnifiedTab('shelves', 1), 'stores');
+  assert.equal(stepUnifiedTab('stores', 1), 'stores');
+
+  // 2. 4-mode Sort cycling & sorting behaviour (Recent -> A-Z -> Author -> Unread)
+  assert.equal(cycleSortMode('recent'), 'az');
+  assert.equal(cycleSortMode('az'), 'author');
+  assert.equal(cycleSortMode('author'), 'unread');
+  assert.equal(cycleSortMode('unread'), 'recent');
+  assert.equal(getSortModeLabel('recent'), 'Recent');
+  assert.equal(getSortModeLabel('az'), 'A–Z');
+  assert.equal(getSortModeLabel('author'), 'Author');
+  assert.equal(getSortModeLabel('unread'), 'Unread');
+
+  const sampleBooks = [
+    { name: 'Zeta', filename: 'zeta.pdb', ext: '.pdb' as const, path: '', isPDB: true, author: 'Alice Smith', addedAt: 100 },
+    { name: 'Alpha', filename: 'alpha.pdb', ext: '.pdb' as const, path: '', isPDB: true, author: 'Zoe Brown', addedAt: 300 },
+    { name: 'Middle', filename: 'middle.pdb', ext: '.pdb' as const, path: '', isPDB: true, author: 'Bob Jones', addedAt: 200 },
+  ];
+  const progressMap = {
+    Zeta: { readIndex: 250, progress: 0.4, bookmarks: [], lastReadAt: 500 },
+    Alpha: { readIndex: 1000, progress: 1.0, bookmarks: [], lastReadAt: 900, finished: true },
+  };
+
+  assert.deepEqual(
+    sortBooks(sampleBooks, progressMap, 'recent').map((b) => b.name),
+    ['Alpha', 'Zeta', 'Middle']
+  );
+  assert.deepEqual(
+    sortBooks(sampleBooks, progressMap, 'az').map((b) => b.name),
+    ['Alpha', 'Middle', 'Zeta']
+  );
+  assert.deepEqual(
+    sortBooks(sampleBooks, progressMap, 'author').map((b) => b.name),
+    ['Zeta', 'Middle', 'Alpha']
+  );
+  assert.deepEqual(
+    sortBooks(sampleBooks, progressMap, 'unread').map((b) => b.name),
+    ['Middle', 'Zeta', 'Alpha']
+  );
+
+  // 3. Home, Library, Shelves (with preview books), Shelf Drill, and Get Books builders
+  const homeRows = buildHomeRows(sampleBooks, progressMap, '');
+  assert.equal(homeRows.length, 2, 'Home lists in-progress books plus recent unread books');
+  assert.equal(homeRows[0].kind, 'book');
+  if (homeRows[0].kind === 'book') {
+    assert.equal(homeRows[0].book.name, 'Zeta', 'In-progress reading books must float to the top of Home');
+  }
+
+  const libRows = buildLibraryRows(sampleBooks, progressMap, 'az', 'alpha');
+  assert.equal(libRows.length, 1);
+  assert.equal(libRows[0].kind, 'book');
+
+  const shelvesRows = buildShelvesIndexRows(
+    sampleBooks,
+    progressMap,
+    ['Sci-Fi'],
+    { Zeta: 'Sci-Fi', Middle: 'Sci-Fi' }
+  );
+  assert.equal(shelvesRows[0].kind, 'shelf');
+  if (shelvesRows[0].kind === 'shelf') {
+    assert.equal(shelvesRows[0].target.label, 'Reading');
+    assert.equal(shelvesRows[0].totalCount, 1);
+  }
+  assert.equal(shelvesRows[1].kind, 'shelf');
+  if (shelvesRows[1].kind === 'shelf') {
+    assert.equal(shelvesRows[1].target.label, 'Unread');
+    assert.equal(shelvesRows[1].totalCount, 1);
+  }
+  assert.equal(shelvesRows[2].kind, 'shelf');
+  if (shelvesRows[2].kind === 'shelf') {
+    assert.equal(shelvesRows[2].target.label, 'Finished');
+    assert.equal(shelvesRows[2].totalCount, 1);
+  }
+  const customShelf = shelvesRows.find((r) => r.kind === 'shelf' && r.target.label === 'Sci-Fi');
+  assert.ok(customShelf && customShelf.kind === 'shelf');
+  assert.equal(customShelf.totalCount, 2);
+  assert.equal(customShelf.books.length, 2);
+  assert.equal(shelvesRows[shelvesRows.length - 1].kind, 'newShelf');
+
+  const drilledRows = buildShelfDrillRows(
+    { kind: 'folder', name: 'Sci-Fi', label: 'Sci-Fi' },
+    sampleBooks,
+    progressMap,
+    { Zeta: 'Sci-Fi', Middle: 'Sci-Fi' },
+    'az',
+    ''
+  );
+  assert.equal(drilledRows.length, 2);
+
+  const getBooksRows = buildGetBooksRows(HOME_STORE_HUB_CARDS);
+  assert.equal(getBooksRows.length, HOME_STORE_HUB_CARDS.length);
+  assert.equal(getBooksRows[0].kind, 'store');
+
+  // 4. Playdate Lua unified split-pane invariants & retirement of dual libViewMode
+  const luaSrc = fs.readFileSync(path.resolve(process.cwd(), 'source/main.lua'), 'utf-8');
+  assert.ok(!luaSrc.includes('libViewMode'), 'Dual libViewMode must be fully retired from source/main.lua');
+  assert.ok(luaSrc.includes('ui.lib = {'), 'Playdate Lua must define unified ui.lib state');
+  assert.ok(luaSrc.includes('function ui.drawHeaderToolIcon('), 'Playdate Lua must render 4 compact 1-bit header tool icons');
+  assert.ok(luaSrc.includes('function ui.rebuildUnifiedLibraryRows()'), 'Playdate Lua must build unified rows for all 4 tabs');
+  assert.ok(luaSrc.includes('function ui.cycleLibSort()'), 'Playdate Lua must support cycling 4 sort modes with toast feedback');
+  assert.ok(luaSrc.includes('function ui.activateHeaderTool('), 'Playdate Lua must dispatch Search, Sort, Storage, and Settings header icons');
+  assert.ok(luaSrc.includes('82, 116'), 'Playdate split-pane covers must target 82x116 inside the 84x118 frame');
+  assert.ok(luaSrc.includes('sysMenu:addMenuItem("Del Shelf"'), 'Playdate System Menu must expose Del Shelf when drilled into a custom shelf');
+  assert.ok(
+    luaSrc.includes('sysMenu:addOptionsMenuItem("Sort", { "Recent", "A-Z", "Author", "Unread" }'),
+    'Playdate System Menu Sort must expose all 4 sort modes'
+  );
+});

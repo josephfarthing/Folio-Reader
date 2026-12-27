@@ -1,7 +1,7 @@
 {
   "name": "folio-reader",
   "private": true,
-  "version": "1.1.6-a10",
+  "version": "1.1.6-a12",
   "type": "module",
   "scripts": {
     "dev": "vite",

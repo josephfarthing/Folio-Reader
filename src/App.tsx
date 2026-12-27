@@ -12,6 +12,7 @@ import {
   SPACING_PRESET_MAP,
   type BookEntry,
   type FolioSettings,
+  type HeaderToolId,
   type JumpOrigin,
   type LayoutLine,
   type MarginPreset,
@@ -19,20 +20,23 @@ import {
   type ParsedBook,
   type PersistedState,
   type Scene,
+  type ShelfDrillTarget,
   type SpacingPreset,
+  type UnifiedLibraryTab,
 } from './types';
 import {
-  buildLibraryShelfRows,
+  buildGetBooksRows,
+  buildHomeRows,
+  buildLibraryRows,
+  buildShelfDrillRows,
+  buildShelvesIndexRows,
   buildStoreHubCards,
-  computeShelfScrollX,
-  filterBooksByQuery,
-  getShelfRowItemCount,
+  HEADER_TOOLS,
   searchBookBody,
-  stepListTabIndex,
-  TAB_RECENTLY_ADDED,
-  TAB_STORES_HUB,
+  stepUnifiedTab,
   type BookOpenRect,
   type StoreHubCard,
+  type UnifiedLibraryRow,
 } from './lib/folioV11';
 import {
   findCurrentChapter,
@@ -50,12 +54,11 @@ import {
   assignBookToFolder,
   buildMasterLibrary,
   createFolder,
+  cycleSortMode,
   deleteFolderAt,
-  getBooksForTab,
+  getSortModeLabel,
   isRangeBookmarked,
   resetBookProgress,
-  TAB_ALL_BOOKS,
-  TAB_READING,
   toggleBookFinished,
   toggleBookmarkForPage,
 } from './lib/libraryLogic';
@@ -107,7 +110,6 @@ import {
   type CalibreSyncHandle,
   type OpdsTabId,
 } from './components/CalibreSyncScreen';
-import { SHELF_COVER_H, SHELF_COVER_W } from './components/BookCoverCard';
 
 const HOLD_BOOKMARK_MS = 500;
 const HOLD_FOLDER_MS = 600;
@@ -135,20 +137,25 @@ export function App() {
   const [screenScale, setScreenScale] = useState<number>(1.25);
   const [fontsReadyTick, setFontsReadyTick] = useState<number>(0);
 
-  // Library state (land on Reading shelf when books are in progress, else All Books)
-  const [currentTabIdx, setCurrentTabIdx] = useState<number>(() => {
-    const hasInProgress = Object.values(persisted.books).some(
-      (st) => st && !st.finished && st.progress > 0.005 && st.progress < 0.995
-    );
-    return hasInProgress ? TAB_READING : TAB_ALL_BOOKS;
+  // Unified Library UI state (4 fixed tabs + split-pane live cover preview)
+  const [activeUnifiedTab, setActiveUnifiedTab] = useState<UnifiedLibraryTab>('home');
+  const [shelfDrillTarget, setShelfDrillTarget] = useState<ShelfDrillTarget | null>(null);
+  const [libraryFocusZone, setLibraryFocusZone] = useState<'list' | 'header'>('list');
+  const [headerToolIndex, setHeaderToolIndex] = useState<number>(0);
+  const [selectedIndexByTab, setSelectedIndexByTab] = useState<Record<UnifiedLibraryTab, number>>({
+    home: 0,
+    library: 0,
+    shelves: 0,
+    stores: 0,
   });
-  const [highlightedIdx, setHighlightedIdx] = useState<number>(0);
+  const [drillSelectedIdx, setDrillSelectedIdx] = useState<number>(0);
+  const [sortToast, setSortToast] = useState<string | null>(null);
+  const sortToastTimerRef = useRef<number | null>(null);
   const [assignTargetBook, setAssignTargetBook] = useState<string | null>(null);
   const [storageConfirmBook, setStorageConfirmBook] = useState<BookEntry | null>(null);
   const [storageConfirmChoice, setStorageConfirmChoice] = useState<0 | 1>(0);
   const [storageReturnToList, setStorageReturnToList] = useState<boolean>(true);
   const [storageStatusMsg, setStorageStatusMsg] = useState<string | null>(null);
-  const [shelfBookIndices, setShelfBookIndices] = useState<Record<number, number>>({});
   const [libraryFilterQuery, setLibraryFilterQuery] = useState<string>('');
   const [bookSearchQuery, setBookSearchQuery] = useState<string>('');
   const [openingTransition, setOpeningTransition] = useState<{
@@ -315,30 +322,6 @@ export function App() {
     [masterLibrary, persisted.folders, persisted.folderMap]
   );
 
-  const visibleBooks = useMemo(
-    () =>
-      filterBooksByQuery(
-        getBooksForTab(
-          currentTabIdx,
-          masterLibrary,
-          persisted.books,
-          resolvedShelves.folders,
-          resolvedShelves.effectiveFolderMap,
-          persisted.libSort
-        ),
-        libraryFilterQuery
-      ),
-    [
-      currentTabIdx,
-      masterLibrary,
-      persisted.books,
-      resolvedShelves.folders,
-      resolvedShelves.effectiveFolderMap,
-      persisted.libSort,
-      libraryFilterQuery,
-    ]
-  );
-
   const assignTargetEntry = useMemo(
     () => (assignTargetBook ? masterLibrary.find((b) => b.name === assignTargetBook) ?? null : null),
     [assignTargetBook, masterLibrary]
@@ -442,70 +425,102 @@ export function App() {
     [savedOpdsCatalogues]
   );
 
-  const shelfRows = useMemo(
-    () =>
-      buildLibraryShelfRows(
+  const unifiedRows: UnifiedLibraryRow[] = useMemo(() => {
+    if (activeUnifiedTab === 'home') {
+      return buildHomeRows(masterLibrary, persisted.books, libraryFilterQuery);
+    }
+    if (activeUnifiedTab === 'library') {
+      return buildLibraryRows(
         masterLibrary,
-        resolvedShelves.folders,
-        resolvedShelves.effectiveFolderMap,
         persisted.books,
         persisted.libSort,
-        libraryFilterQuery,
-        storeHubCards
-      ),
-    [
-      masterLibrary,
-      resolvedShelves.folders,
-      resolvedShelves.effectiveFolderMap,
-      persisted.books,
-      persisted.libSort,
-      libraryFilterQuery,
-      storeHubCards,
-    ]
-  );
-
-  const activeShelfRowIndex = useMemo(() => {
-    const idx = shelfRows.findIndex((row) => row.tabIdx === currentTabIdx);
-    return idx >= 0 ? idx : 0;
-  }, [shelfRows, currentTabIdx]);
-
-  const activeShelfRow = shelfRows[activeShelfRowIndex] ?? null;
-
-  const setActiveBookIndex = useCallback(
-    (nextIdx: number, tabOverride?: number) => {
-      const targetTab = tabOverride ?? currentTabIdx;
-      const clamped = Math.max(0, nextIdx);
-      setHighlightedIdx(clamped);
-      setShelfBookIndices((prev) =>
-        prev[targetTab] === clamped ? prev : { ...prev, [targetTab]: clamped }
+        libraryFilterQuery
       );
+    }
+    if (activeUnifiedTab === 'shelves') {
+      if (shelfDrillTarget) {
+        return buildShelfDrillRows(
+          shelfDrillTarget,
+          masterLibrary,
+          persisted.books,
+          resolvedShelves.effectiveFolderMap,
+          persisted.libSort,
+          libraryFilterQuery
+        );
+      }
+      return buildShelvesIndexRows(
+        masterLibrary,
+        persisted.books,
+        resolvedShelves.folders,
+        resolvedShelves.effectiveFolderMap,
+        libraryFilterQuery
+      );
+    }
+    return buildGetBooksRows(storeHubCards);
+  }, [
+    activeUnifiedTab,
+    shelfDrillTarget,
+    masterLibrary,
+    persisted.books,
+    persisted.libSort,
+    libraryFilterQuery,
+    resolvedShelves.folders,
+    resolvedShelves.effectiveFolderMap,
+    storeHubCards,
+  ]);
+
+  const rawSelectedRowIdx =
+    activeUnifiedTab === 'shelves' && shelfDrillTarget
+      ? drillSelectedIdx
+      : selectedIndexByTab[activeUnifiedTab] ?? 0;
+
+  const selectedRowIdx =
+    unifiedRows.length > 0
+      ? Math.max(0, Math.min(unifiedRows.length - 1, rawSelectedRowIdx))
+      : 0;
+
+  const setSelectedRowIdx = useCallback(
+    (nextIdx: number) => {
+      const clamped = Math.max(0, nextIdx);
+      if (activeUnifiedTab === 'shelves' && shelfDrillTarget) {
+        setDrillSelectedIdx(clamped);
+      } else {
+        setSelectedIndexByTab((prev) =>
+          prev[activeUnifiedTab] === clamped
+            ? prev
+            : { ...prev, [activeUnifiedTab]: clamped }
+        );
+      }
     },
-    [currentTabIdx]
+    [activeUnifiedTab, shelfDrillTarget]
   );
 
-  const selectShelfRow = useCallback(
-    (nextRowIdx: number) => {
-      if (shelfRows.length === 0) return;
-      const clampedRow = Math.max(0, Math.min(shelfRows.length - 1, nextRowIdx));
-      const row = shelfRows[clampedRow];
-      if (!row) return;
-      setCurrentTabIdx(row.tabIdx);
-      const savedIdx = shelfBookIndices[row.tabIdx] ?? 0;
-      const maxIdx = Math.max(0, getShelfRowItemCount(row) - 1);
-      setHighlightedIdx(Math.max(0, Math.min(maxIdx, savedIdx)));
-    },
-    [shelfRows, shelfBookIndices]
-  );
+  const selectUnifiedTab = useCallback((nextTab: UnifiedLibraryTab) => {
+    setActiveUnifiedTab(nextTab);
+    setShelfDrillTarget(null);
+    setLibraryFocusZone('list');
+  }, []);
+
+  const drilledCustomFolderPauseIdx = useMemo(() => {
+    if (activeUnifiedTab !== 'shelves' || shelfDrillTarget?.kind !== 'folder') return 0;
+    const idx = persisted.folders.indexOf(shelfDrillTarget.name);
+    return idx >= 0 ? idx + 1 : 0;
+  }, [activeUnifiedTab, shelfDrillTarget, persisted.folders]);
 
   useEffect(() => {
-    const activeLen =
-      persisted.libViewMode !== 'list'
-        ? getShelfRowItemCount(activeShelfRow)
-        : currentTabIdx === TAB_STORES_HUB
-          ? storeHubCards.length
-          : visibleBooks.length;
-    setHighlightedIdx((prev) => Math.max(0, Math.min(prev, Math.max(0, activeLen - 1))));
-  }, [visibleBooks.length, activeShelfRow, persisted.libViewMode, currentTabIdx, storeHubCards.length]);
+    if (unifiedRows.length === 0) return;
+    if (rawSelectedRowIdx >= unifiedRows.length) {
+      setSelectedRowIdx(unifiedRows.length - 1);
+    }
+  }, [unifiedRows.length, rawSelectedRowIdx, setSelectedRowIdx]);
+
+  useEffect(() => {
+    return () => {
+      if (sortToastTimerRef.current) {
+        window.clearTimeout(sortToastTimerRef.current);
+      }
+    };
+  }, []);
 
   // Active font & layout metrics
   const activeFont = useMemo(
@@ -764,45 +779,21 @@ export function App() {
     [persisted.books, saveProgressForBook]
   );
 
-  // Launch a book from Cover Shelf with a crisp 240ms hardcover-open animation while preloading in parallel
+  // Launch a book from the split-pane preview cover with a crisp hardcover-open transition
   const launchBookFromShelf = useCallback(
     (book: BookEntry) => {
       if (openingTransition) return;
-      if (scene !== 'LIBRARY' || persisted.libViewMode === 'list') {
+      if (scene !== 'LIBRARY') {
         void openBook(book, false);
         return;
       }
-      const rowBooks = activeShelfRow?.books ?? [];
-      const bIdx = Math.max(
-        0,
-        rowBooks.findIndex((b) => b.name === book.name)
-      );
-      const scrollX = computeShelfScrollX(
-        bIdx,
-        rowBooks.length,
-        SHELF_COVER_W,
-        12,
-        DEVICE_WIDTH,
-        16
-      );
-      const startX = 16 + bIdx * (SHELF_COVER_W + 12) - scrollX;
-      const filterOffset = libraryFilterQuery.trim().length > 0 ? 18 : 0;
-      // Exact lifted vertical position of the focused cover inside the 400x240 LCD
-      const startY = filterOffset + 25;
       setOpeningTransition({
         book,
-        startRect: { x: startX, y: startY, w: SHELF_COVER_W, h: SHELF_COVER_H },
+        startRect: { x: 24, y: 34, w: 84, h: 118 },
       });
       openLoadPromiseRef.current = openBook(book, true);
     },
-    [
-      openingTransition,
-      scene,
-      persisted.libViewMode,
-      activeShelfRow,
-      libraryFilterQuery,
-      openBook,
-    ]
+    [openingTransition, scene, openBook]
   );
 
   const handleCompleteBookOpenAnim = useCallback(() => {
@@ -997,13 +988,16 @@ export function App() {
 
   // Folder management
   const handleCreateFolder = useCallback((name: string) => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
     setPersisted((prev) => {
-      const nextFolders = createFolder(prev.folders, name);
-      if (nextFolders.length > prev.folders.length) {
-        setCurrentTabIdx(nextFolders.length);
-      }
+      const nextFolders = createFolder(prev.folders, trimmed);
       return { ...prev, folders: nextFolders };
     });
+    setActiveUnifiedTab('shelves');
+    setShelfDrillTarget({ kind: 'folder', name: trimmed, label: trimmed });
+    setDrillSelectedIdx(0);
+    setLibraryFocusZone('list');
   }, []);
 
   const handleAssignFolder = useCallback((bookName: string, folderName: string | null) => {
@@ -1030,35 +1024,43 @@ export function App() {
     }));
   }, []);
 
-  const handleToggleLibSort = useCallback(() => {
-    setPersisted((prev) => ({
-      ...prev,
-      libSort: prev.libSort === 'recent' ? 'az' : 'recent',
-    }));
-  }, []);
-
-  const handleOpenViewAll = useCallback((targetTabIdx: number) => {
-    const safeTab =
-      targetTabIdx === TAB_RECENTLY_ADDED ? TAB_ALL_BOOKS : targetTabIdx;
-    setCurrentTabIdx(safeTab);
-    setHighlightedIdx(0);
-    setPersisted((prev) => ({
-      ...prev,
-      libViewMode: 'list',
-    }));
-  }, []);
-
-  const handleToggleLibViewMode = useCallback(() => {
-    if (persisted.libViewMode === 'list') {
-      setPersisted((prev) => ({
+  const handleCycleLibSort = useCallback(() => {
+    setPersisted((prev) => {
+      const nextSort = cycleSortMode(prev.libSort);
+      const label = getSortModeLabel(nextSort);
+      setSortToast(`Sorted: ${label}`);
+      if (sortToastTimerRef.current) window.clearTimeout(sortToastTimerRef.current);
+      sortToastTimerRef.current = window.setTimeout(() => {
+        setSortToast(null);
+      }, 1600);
+      return {
         ...prev,
-        libViewMode: 'shelf',
-      }));
-      return;
-    }
-    const targetTab = activeShelfRow?.viewAllTargetTabIdx ?? currentTabIdx;
-    handleOpenViewAll(targetTab);
-  }, [persisted.libViewMode, activeShelfRow?.viewAllTargetTabIdx, currentTabIdx, handleOpenViewAll]);
+        libSort: nextSort,
+      };
+    });
+  }, []);
+
+  const handleActivateHeaderTool = useCallback(
+    (tool: HeaderToolId, keepHeaderFocusOnSort = false) => {
+      if (tool === 'search') {
+        setLibraryFocusZone('list');
+        setActiveModal('library-search');
+      } else if (tool === 'sort') {
+        if (!keepHeaderFocusOnSort) {
+          setLibraryFocusZone('list');
+        }
+        handleCycleLibSort();
+      } else if (tool === 'storage') {
+        setLibraryFocusZone('list');
+        handleOpenStorage();
+      } else if (tool === 'settings') {
+        setLibraryFocusZone('list');
+        setModalSelectedIdx(0);
+        setActiveModal('settings');
+      }
+    },
+    [handleCycleLibSort, handleOpenStorage]
+  );
 
   const handleActivateStoreCard = useCallback(
     (card: StoreHubCard) => {
@@ -1178,17 +1180,40 @@ export function App() {
       ...prev,
       hideBuiltInBooks: !prev.hideBuiltInBooks,
     }));
-    setHighlightedIdx(0);
-  }, []);
+    setSelectedRowIdx(0);
+  }, [setSelectedRowIdx]);
 
   const handleDeleteCurrentFolder = useCallback(() => {
-    setPersisted((prev) => {
-      const res = deleteFolderAt(prev.folders, prev.folderMap, currentTabIdx);
-      return { ...prev, folders: res.folders, folderMap: res.folderMap };
-    });
-    setCurrentTabIdx(TAB_ALL_BOOKS);
+    if (shelfDrillTarget?.kind === 'folder') {
+      const folderName = shelfDrillTarget.name;
+      setPersisted((prev) => {
+        const idx = prev.folders.indexOf(folderName);
+        if (idx < 0) return prev;
+        const res = deleteFolderAt(prev.folders, prev.folderMap, idx + 1);
+        return { ...prev, folders: res.folders, folderMap: res.folderMap };
+      });
+      setShelfDrillTarget(null);
+      setDrillSelectedIdx(0);
+    }
     setActiveModal('none');
-  }, [currentTabIdx]);
+  }, [shelfDrillTarget]);
+
+  const handleActivateUnifiedRow = useCallback(
+    (row: UnifiedLibraryRow) => {
+      if (row.kind === 'book') {
+        launchBookFromShelf(row.book);
+      } else if (row.kind === 'shelf') {
+        setShelfDrillTarget(row.target);
+        setDrillSelectedIdx(0);
+        setLibraryFocusZone('list');
+      } else if (row.kind === 'newShelf') {
+        setActiveModal('new-folder');
+      } else if (row.kind === 'store') {
+        handleActivateStoreCard(row.card);
+      }
+    },
+    [launchBookFromShelf, handleActivateStoreCard]
+  );
 
   const adjustSettingRow = useCallback(
     (rowIdx: number, delta: number) => {
@@ -1343,15 +1368,12 @@ export function App() {
         if (Math.abs(crankAccumRef.current) >= 36) {
           const dir = crankAccumRef.current > 0 ? 1 : -1;
           crankAccumRef.current = 0;
-          const activeCount =
-            persisted.libViewMode !== 'list'
-              ? getShelfRowItemCount(activeShelfRow)
-              : currentTabIdx === TAB_STORES_HUB
-                ? storeHubCards.length
-                : visibleBooks.length;
-          if (activeCount > 0) {
-            setActiveBookIndex(
-              Math.max(0, Math.min(activeCount - 1, highlightedIdx + dir))
+          if (libraryFocusZone === 'header') {
+            setLibraryFocusZone('list');
+          }
+          if (unifiedRows.length > 0) {
+            setSelectedRowIdx(
+              Math.max(0, Math.min(unifiedRows.length - 1, selectedRowIdx + dir))
             );
           }
         }
@@ -1413,13 +1435,11 @@ export function App() {
       lastJumpOrigin,
       bookOptionsCount,
       persisted.crankMode,
-      persisted.libViewMode,
       scene,
-      activeShelfRow,
-      currentTabIdx,
-      visibleBooks.length,
-      highlightedIdx,
-      setActiveBookIndex,
+      libraryFocusZone,
+      unifiedRows.length,
+      selectedRowIdx,
+      setSelectedRowIdx,
       parsedBook,
       isSkimming,
       progress,
@@ -1431,7 +1451,6 @@ export function App() {
       showCalibreSync,
       storageConfirmBook,
       storageSummary.items.length,
-      storeHubCards.length,
       modalSelectedIdx,
       wizardTypoIdx,
       handleSelectWizardTypo,
@@ -1498,14 +1517,12 @@ export function App() {
     }
     if (activeModal !== 'none') return;
     if (scene === 'LIBRARY') {
-      if (persisted.libViewMode !== 'list') {
-        if (shelfRows.length > 1) {
-          selectShelfRow(Math.max(0, activeShelfRowIndex - 1));
+      if (libraryFocusZone === 'list') {
+        if (unifiedRows.length === 0 || selectedRowIdx <= 0) {
+          setLibraryFocusZone('header');
+        } else {
+          setSelectedRowIdx(selectedRowIdx - 1);
         }
-      } else {
-        const listLen =
-          currentTabIdx === TAB_STORES_HUB ? storeHubCards.length : visibleBooks.length;
-        setHighlightedIdx((i) => wrapListIndex(i, -1, listLen));
       }
     } else {
       goToPrevPage();
@@ -1521,18 +1538,15 @@ export function App() {
     lastJumpOrigin,
     parsedBook?.chapters.length,
     scene,
-    persisted.libViewMode,
-    shelfRows.length,
-    activeShelfRowIndex,
-    selectShelfRow,
-    currentTabIdx,
-    visibleBooks.length,
+    libraryFocusZone,
+    unifiedRows.length,
+    selectedRowIdx,
+    setSelectedRowIdx,
     goToPrevPage,
     showGutenbergStore,
     showCalibreSync,
     storageConfirmBook,
     storageSummary.items.length,
-    storeHubCards.length,
     modalSelectedIdx,
     wizardTypoIdx,
     handleSelectWizardTypo,
@@ -1592,14 +1606,10 @@ export function App() {
     }
     if (activeModal !== 'none') return;
     if (scene === 'LIBRARY') {
-      if (persisted.libViewMode !== 'list') {
-        if (shelfRows.length > 1) {
-          selectShelfRow(Math.min(shelfRows.length - 1, activeShelfRowIndex + 1));
-        }
-      } else {
-        const listLen =
-          currentTabIdx === TAB_STORES_HUB ? storeHubCards.length : visibleBooks.length;
-        setHighlightedIdx((i) => wrapListIndex(i, 1, listLen));
+      if (libraryFocusZone === 'header') {
+        setLibraryFocusZone('list');
+      } else if (unifiedRows.length > 0) {
+        setSelectedRowIdx(Math.min(unifiedRows.length - 1, selectedRowIdx + 1));
       }
     } else {
       goToNextPage();
@@ -1615,18 +1625,15 @@ export function App() {
     lastJumpOrigin,
     parsedBook?.chapters.length,
     scene,
-    persisted.libViewMode,
-    shelfRows.length,
-    activeShelfRowIndex,
-    selectShelfRow,
-    currentTabIdx,
-    visibleBooks.length,
+    libraryFocusZone,
+    unifiedRows.length,
+    selectedRowIdx,
+    setSelectedRowIdx,
     goToNextPage,
     showGutenbergStore,
     showCalibreSync,
     storageConfirmBook,
     storageSummary.items.length,
-    storeHubCards.length,
     modalSelectedIdx,
     wizardTypoIdx,
     handleSelectWizardTypo,
@@ -1661,12 +1668,10 @@ export function App() {
     }
     if (activeModal !== 'none') return;
     if (scene === 'LIBRARY') {
-      if (persisted.libViewMode !== 'list') {
-        if (getShelfRowItemCount(activeShelfRow) > 0) {
-          setActiveBookIndex(Math.max(0, highlightedIdx - 1));
-        }
+      if (libraryFocusZone === 'header') {
+        setHeaderToolIndex((i) => (i + HEADER_TOOLS.length - 1) % HEADER_TOOLS.length);
       } else {
-        setCurrentTabIdx((t) => stepListTabIndex(t, -1, resolvedShelves.folders));
+        selectUnifiedTab(stepUnifiedTab(activeUnifiedTab, -1));
       }
     } else {
       leftHeldRef.current = true;
@@ -1681,11 +1686,9 @@ export function App() {
     navTab,
     focusNavTab,
     scene,
-    persisted.libViewMode,
-    activeShelfRow,
-    highlightedIdx,
-    setActiveBookIndex,
-    resolvedShelves.folders,
+    libraryFocusZone,
+    activeUnifiedTab,
+    selectUnifiedTab,
     progress,
     showGutenbergStore,
     showCalibreSync,
@@ -1735,13 +1738,10 @@ export function App() {
     }
     if (activeModal !== 'none') return;
     if (scene === 'LIBRARY') {
-      if (persisted.libViewMode !== 'list') {
-        const count = getShelfRowItemCount(activeShelfRow);
-        if (count > 0) {
-          setActiveBookIndex(Math.min(count - 1, highlightedIdx + 1));
-        }
+      if (libraryFocusZone === 'header') {
+        setHeaderToolIndex((i) => (i + 1) % HEADER_TOOLS.length);
       } else {
-        setCurrentTabIdx((t) => stepListTabIndex(t, 1, resolvedShelves.folders));
+        selectUnifiedTab(stepUnifiedTab(activeUnifiedTab, 1));
       }
     } else if (scene === 'READER' && !isSkimming && pageFootnotes.length > 0) {
       handleOpenFootnotes();
@@ -1754,11 +1754,9 @@ export function App() {
     navTab,
     focusNavTab,
     scene,
-    persisted.libViewMode,
-    activeShelfRow,
-    highlightedIdx,
-    setActiveBookIndex,
-    resolvedShelves.folders,
+    libraryFocusZone,
+    activeUnifiedTab,
+    selectUnifiedTab,
     isSkimming,
     pageFootnotes.length,
     handleOpenFootnotes,
@@ -1873,47 +1871,27 @@ export function App() {
     }
     if (activeModal !== 'none') return;
     if (scene === 'LIBRARY') {
-      if (
-        (persisted.libViewMode !== 'list' && activeShelfRow?.isStoreHub) ||
-        (persisted.libViewMode === 'list' && currentTabIdx === TAB_STORES_HUB)
-      ) {
-        const cards =
-          persisted.libViewMode !== 'list'
-            ? activeShelfRow?.storeCards ?? storeHubCards
-            : storeHubCards;
-        const chosenCard = cards[Math.max(0, Math.min(cards.length - 1, highlightedIdx))];
-        if (chosenCard) {
-          handleActivateStoreCard(chosenCard);
+      if (libraryFocusZone === 'header') {
+        const tool = HEADER_TOOLS[headerToolIndex];
+        if (tool) {
+          handleActivateHeaderTool(tool.id, true);
         }
         return;
       }
-      if (
-        persisted.libViewMode !== 'list' &&
-        activeShelfRow?.hasViewAll &&
-        highlightedIdx === activeShelfRow.books.length
-      ) {
-        handleOpenViewAll(activeShelfRow.viewAllTargetTabIdx ?? TAB_ALL_BOOKS);
+      if (unifiedRows.length === 0) {
+        if (
+          persisted.hideBuiltInBooks &&
+          (activeUnifiedTab === 'home' || activeUnifiedTab === 'library') &&
+          !libraryFilterQuery.trim()
+        ) {
+          handleToggleHideBuiltInBooks();
+        }
         return;
       }
-      const isNewFolderActive =
-        persisted.libViewMode !== 'list'
-          ? Boolean(activeShelfRow?.isNewFolder)
-          : currentTabIdx === resolvedShelves.folders.length + 1;
-      if (isNewFolderActive) {
-        setActiveModal('new-folder');
-        return;
-      }
-      const activeListForA =
-        persisted.libViewMode !== 'list' ? activeShelfRow?.books ?? [] : visibleBooks;
-      const activeTabForA =
-        persisted.libViewMode !== 'list' ? activeShelfRow?.tabIdx ?? currentTabIdx : currentTabIdx;
-      if (
-        activeListForA.length === 0 &&
-        persisted.hideBuiltInBooks &&
-        activeTabForA === TAB_ALL_BOOKS &&
-        !libraryFilterQuery.trim()
-      ) {
-        handleToggleHideBuiltInBooks();
+      const focused = unifiedRows[selectedRowIdx];
+      if (!focused) return;
+      if (focused.kind !== 'book') {
+        handleActivateUnifiedRow(focused);
         return;
       }
       aPressActiveRef.current = true;
@@ -1922,14 +1900,9 @@ export function App() {
       aHoldTimerRef.current = window.setTimeout(() => {
         aHoldTriggeredRef.current = true;
         aPressActiveRef.current = false;
-        const activeList =
-          persisted.libViewMode !== 'list' ? activeShelfRow?.books ?? [] : visibleBooks;
-        const target = activeList[highlightedIdx];
-        if (target) {
-          setAssignTargetBook(target.name);
-          setModalSelectedIdx(0);
-          setActiveModal('folder-assign');
-        }
+        setAssignTargetBook(focused.book.name);
+        setModalSelectedIdx(0);
+        setActiveModal('folder-assign');
       }, HOLD_FOLDER_MS);
     } else if (scene === 'READER' && !isSkimming) {
       goToNextPage();
@@ -1952,13 +1925,15 @@ export function App() {
     parsedBook,
     jumpToCharIndex,
     scene,
-    persisted.libViewMode,
+    libraryFocusZone,
+    headerToolIndex,
+    handleActivateHeaderTool,
+    unifiedRows,
+    selectedRowIdx,
+    activeUnifiedTab,
     persisted.hideBuiltInBooks,
     libraryFilterQuery,
-    activeShelfRow,
-    currentTabIdx,
-    visibleBooks,
-    highlightedIdx,
+    handleActivateUnifiedRow,
     isSkimming,
     goToNextPage,
     handleCompleteTutorial,
@@ -1972,9 +1947,6 @@ export function App() {
     storageConfirmBook,
     storageConfirmChoice,
     storageSummary.items,
-    handleActivateStoreCard,
-    handleOpenViewAll,
-    storeHubCards,
   ]);
 
   const handleAUp = useCallback(() => {
@@ -1984,12 +1956,17 @@ export function App() {
     }
     if (!aPressActiveRef.current) return;
     aPressActiveRef.current = false;
-    if (scene === 'LIBRARY' && !showGutenbergStore && !showCalibreSync && activeModal === 'none' && !aHoldTriggeredRef.current) {
-      const activeList =
-        persisted.libViewMode !== 'list' ? activeShelfRow?.books ?? [] : visibleBooks;
-      const target = activeList[highlightedIdx];
-      if (target) {
-        launchBookFromShelf(target);
+    if (
+      scene === 'LIBRARY' &&
+      !showGutenbergStore &&
+      !showCalibreSync &&
+      activeModal === 'none' &&
+      libraryFocusZone === 'list' &&
+      !aHoldTriggeredRef.current
+    ) {
+      const focused = unifiedRows[selectedRowIdx];
+      if (focused?.kind === 'book') {
+        launchBookFromShelf(focused.book);
       }
     }
   }, [
@@ -1997,10 +1974,9 @@ export function App() {
     showGutenbergStore,
     showCalibreSync,
     activeModal,
-    persisted.libViewMode,
-    activeShelfRow,
-    visibleBooks,
-    highlightedIdx,
+    libraryFocusZone,
+    unifiedRows,
+    selectedRowIdx,
     launchBookFromShelf,
   ]);
 
@@ -2026,11 +2002,14 @@ export function App() {
       return;
     }
     if (scene === 'LIBRARY') {
-      if (libraryFilterQuery.trim()) {
+      if (libraryFocusZone === 'header') {
+        setLibraryFocusZone('list');
+      } else if (activeUnifiedTab === 'shelves' && shelfDrillTarget) {
+        setShelfDrillTarget(null);
+        setDrillSelectedIdx(0);
+      } else if (libraryFilterQuery.trim()) {
         setLibraryFilterQuery('');
-        setHighlightedIdx(0);
-      } else {
-        handleToggleLibViewMode();
+        setSelectedRowIdx(0);
       }
       return;
     }
@@ -2047,8 +2026,11 @@ export function App() {
   }, [
     activeModal,
     scene,
+    libraryFocusZone,
+    activeUnifiedTab,
+    shelfDrillTarget,
     libraryFilterQuery,
-    handleToggleLibViewMode,
+    setSelectedRowIdx,
     isSkimming,
     handleToggleBookmark,
     handleCompleteTutorial,
@@ -2642,52 +2624,43 @@ export function App() {
                 />
               ) : scene === 'LIBRARY' ? (
                 <LibraryScreen
-                  books={visibleBooks}
-                  shelfRows={shelfRows}
-                  storeHubCards={storeHubCards}
-                  activeShelfRowIndex={activeShelfRowIndex}
-                  shelfBookIndices={shelfBookIndices}
-                  highlightedIndex={highlightedIdx}
-                  currentTabIndex={currentTabIdx}
-                  folders={resolvedShelves.folders}
+                  activeTab={activeUnifiedTab}
+                  shelfDrillTarget={shelfDrillTarget}
+                  focusZone={libraryFocusZone}
+                  headerToolIndex={headerToolIndex}
+                  rows={unifiedRows}
+                  selectedIndex={selectedRowIdx}
+                  sortMode={persisted.libSort}
+                  sortToast={sortToast}
+                  filterQuery={libraryFilterQuery}
                   folderMap={resolvedShelves.effectiveFolderMap}
                   booksState={persisted.books}
-                  viewMode={persisted.libViewMode}
-                  filterQuery={libraryFilterQuery}
+                  hideBuiltInBooks={Boolean(persisted.hideBuiltInBooks)}
                   darkMode={persisted.darkMode}
                   launchingBookName={openingTransition?.book.name ?? null}
-                  onSelectTab={(tabIdx) => {
-                    setCurrentTabIdx(tabIdx);
-                    setHighlightedIdx(0);
+                  onSelectTab={selectUnifiedTab}
+                  onSelectRow={(idx) => {
+                    setLibraryFocusZone('list');
+                    setSelectedRowIdx(idx);
                   }}
-                  onHighlightBook={(idx) => {
-                    setActiveBookIndex(idx);
-                  }}
-                  onSelectShelfBook={(rowIdx, bookIdx) => {
-                    const row = shelfRows[rowIdx];
-                    if (!row) return;
-                    setCurrentTabIdx(row.tabIdx);
-                    setActiveBookIndex(bookIdx, row.tabIdx);
-                  }}
-                  onSelectShelfRow={(rowIdx) => {
-                    selectShelfRow(rowIdx);
-                  }}
-                  onOpenBook={(book) => launchBookFromShelf(book)}
-                  onOpenViewAll={handleOpenViewAll}
-                  onActivateStoreCard={handleActivateStoreCard}
-                  onAssignFolderForBook={(book) => {
+                  onActivateRow={handleActivateUnifiedRow}
+                  onOpenBookOptions={(book) => {
                     setAssignTargetBook(book.name);
                     setModalSelectedIdx(0);
                     setActiveModal('folder-assign');
                   }}
-                  onRequestNewFolder={() => setActiveModal('new-folder')}
-                  onToggleViewMode={handleToggleLibViewMode}
-                  hideBuiltInBooks={Boolean(persisted.hideBuiltInBooks)}
-                  onShowBuiltInBooks={handleToggleHideBuiltInBooks}
+                  onActivateHeaderTool={(tool) => handleActivateHeaderTool(tool, false)}
+                  onPopShelfDrill={() => {
+                    setShelfDrillTarget(null);
+                    setDrillSelectedIdx(0);
+                    setLibraryFocusZone('list');
+                  }}
                   onClearFilter={() => {
                     setLibraryFilterQuery('');
-                    setHighlightedIdx(0);
+                    setSelectedRowIdx(0);
                   }}
+                  onOpenSetupWizard={handleOpenTutorial}
+                  onShowBuiltInBooks={handleToggleHideBuiltInBooks}
                 />
               ) : (
                 <ReaderScreen
@@ -2754,15 +2727,15 @@ export function App() {
                 onOpenLibrarySearch={() => setActiveModal('library-search')}
                 onApplyLibraryFilter={(query) => {
                   setLibraryFilterQuery(query.trim());
-                  setHighlightedIdx(0);
+                  setSelectedRowIdx(0);
                 }}
                 onClearLibraryFilter={() => {
                   setLibraryFilterQuery('');
-                  setHighlightedIdx(0);
+                  setSelectedRowIdx(0);
                 }}
                 settings={settings}
                 folders={resolvedShelves.folders}
-                currentTabIndex={currentTabIdx}
+                currentTabIndex={drilledCustomFolderPauseIdx}
                 libSort={persisted.libSort}
                 hideBuiltInBooks={Boolean(persisted.hideBuiltInBooks)}
                 libraryBookCount={masterLibrary.length}
@@ -2815,7 +2788,7 @@ export function App() {
                 onSelectWizardTypo={handleSelectWizardTypo}
                 wizardBookSourceIdx={wizardBookSourceIdx}
                 onSelectWizardBookSource={setWizardBookSourceIdx}
-                onToggleLibSort={handleToggleLibSort}
+                onToggleLibSort={handleCycleLibSort}
                 onToggleHideBuiltInBooks={handleToggleHideBuiltInBooks}
                 onJumpToIndex={jumpToCharIndex}
                 onDeleteBookmark={handleDeleteBookmark}
@@ -2885,11 +2858,11 @@ export function App() {
                   <>
                     <button
                       type="button"
-                      onClick={handleToggleLibViewMode}
-                      data-testid="quick-view-toggle-btn"
+                      onClick={handleCycleLibSort}
+                      data-testid="quick-sort-btn"
                       className="px-3 py-1.5 rounded-md border border-[#D9D3C7] bg-white text-[#1C1917] font-medium hover:bg-[#F2EEE6] cursor-pointer whitespace-nowrap"
                     >
-                      {persisted.libViewMode === 'list' ? 'Hybrid Home' : 'Full List'}
+                      Sort: {getSortModeLabel(persisted.libSort)}
                     </button>
                     <button
                       type="button"
@@ -2904,7 +2877,7 @@ export function App() {
                       onClick={() => setActiveModal('new-folder')}
                       className="px-3 py-1.5 rounded-md border border-[#D9D3C7] bg-white text-[#1C1917] font-medium hover:bg-[#F2EEE6] cursor-pointer whitespace-nowrap"
                     >
-                      New Folder
+                      New Shelf
                     </button>
                     <button
                       type="button"

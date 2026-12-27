@@ -68,10 +68,10 @@ local XTC_PAGE_BYTES <const> = 11200   -- 50 bytes/row * 224 rows
 local ACTIVE_REFRESH_HZ <const> = 50
 local MENU_REFRESH_HZ <const>   = 30   -- Snappy zero-lag input in Library & open modals
 local READ_WAIT_HZ <const>      = 10   -- Fast page-turn responsiveness while reading
-local DEEP_IDLE_HZ <const>      = 4    -- Low-power static reader idle (<125ms avg wake, 0 SPI writes)
+local DEEP_IDLE_HZ <const>      = 4    -- Low-power idle for Library, Store & Modals (0 SPI writes)
 local ACTIVE_HOLD_MS <const>    = 2000
 local DEEP_IDLE_MS <const>      = 8000
-local SAVE_DEBOUNCE_MS <const>    = 3000
+local SAVE_DEBOUNCE_MS <const>    = 8000 -- Light Flash writes during reading; pause/sleep/lock/exit flush immediately
 local MAX_CUSTOM_FOLDERS <const>  = 5
 local CRANK_TICK_DEG <const>      = 45   -- Deliberate 45-degree twist per menu row
 local CRANK_MENU_DEADZONE <const> = 2.0  -- Filter Hall-effect jitter & button-press vibration
@@ -237,9 +237,8 @@ local state = {
     hyphenate = true,
     guideDots = false,
     crankMode = 1,      -- 1 = Smooth scroll, 2 = Page Flip (45 deg detent)
-    libSort = LIB_SORT_AZ, -- 1 = A-Z, 2 = Recently Read
-    libViewMode = "shelf", -- "shelf" (Cover Shelf) | "list" (Compact List)
-    hideBuiltIn = false,   -- Hide bundled .pdx books from Library shelves & lists
+    libSort = LIB_SORT_RECENT, -- 1 = A-Z, 2 = Recent, 3 = Author, 4 = Unread
+    hideBuiltIn = false,   -- Hide bundled .pdx books from Library
     readSeq = 0,        -- Monotonic sequence counter for Recently Read sorting
     charsPerMin = 1350, -- Adaptive EMA reading pace for reflowable books
     pagesPerMin = 1.4,  -- Adaptive EMA reading pace for XTC2 books
@@ -533,8 +532,9 @@ local function formatChapterTimeRemaining()
     return format("%dm in ch.", minsLeft)
 end
 
--- Writes full `state` to flash. Called on pause/sleep/terminate, explicit actions
--- (bookmarks/folders), or by `updatePowerGovernor()` after `SAVE_DEBOUNCE_MS` idle.
+-- Writes compact `state` to flash (per-book `pageLUT` arrays are persisted separately
+-- in `cache/<slug>.lut` so `folio_state.json` stays small and fast as libraries grow).
+-- Called on pause/sleep/lock/terminate, explicit actions, or after `SAVE_DEBOUNCE_MS` idle.
 local function flushStateToDisk()
     if currentBook and state.books[currentBook.title] and currPageMeta.startByte then
         local bEntry = state.books[currentBook.title]
@@ -548,8 +548,12 @@ local function flushStateToDisk()
             bEntry.lutKey = "xtc"
             bEntry.lut = nil
         else
-            bEntry.lutKey = getLayoutSignature()
-            bEntry.lut = pageLUT
+            local sig = getLayoutSignature()
+            bEntry.lutKey = sig
+            bEntry.lut = nil
+            if ui and ui.saveBookLut and pageLUT and #pageLUT > 0 then
+                ui.saveBookLut(currentBook, sig, pageLUT)
+            end
         end
     end
     pd.datastore.write(state, "folio_state")
@@ -601,11 +605,8 @@ local function loadState()
         if loaded.hyphenate ~= nil then state.hyphenate = loaded.hyphenate end
         if loaded.guideDots ~= nil then state.guideDots = loaded.guideDots end
         if loaded.crankMode then state.crankMode = loaded.crankMode end
-        if loaded.libSort == LIB_SORT_AZ or loaded.libSort == LIB_SORT_RECENT then
-            state.libSort = loaded.libSort
-        end
-        if loaded.libViewMode == "shelf" or loaded.libViewMode == "list" then
-            state.libViewMode = loaded.libViewMode
+        if type(loaded.libSort) == "number" and loaded.libSort >= 1 and loaded.libSort <= 4 then
+            state.libSort = floor(loaded.libSort)
         end
         if loaded.hideBuiltIn ~= nil then state.hideBuiltIn = loaded.hideBuiltIn end
         if loaded.builtinCoversV1 ~= nil then state.builtinCoversV1 = loaded.builtinCoversV1 end
@@ -906,13 +907,34 @@ end
 
 -- Multi-stage battery governor executed at the start of every `pd.update()` tick:
 --   - Active animation / indexing / hold gesture / pre-render -> 50Hz
---   - Library or open modal (>2s idle)                        -> 30Hz (zero-lag menus)
---   - Static Reader (>2s idle -> >8s idle)                    -> 10Hz -> 4Hz (0 SPI writes)
--- Also flushes debounced `folio_state` writes once the user pauses for >3s.
+--   - Store / OPDS active HTTP transfer                       -> 15Hz (throttled progress repaints)
+--   - Library / Modals (>2s -> >8s idle)                      -> 30Hz -> 4Hz (0 SPI writes)
+--   - Store (>2s -> >8s idle)                                 -> 10Hz -> 4Hz (0 SPI writes)
+--   - Static Reader (>2s -> >8s idle)                         -> 10Hz -> 2Hz (0 SPI writes)
+--   - Wi-Fi radio auto-off after 35s of network inactivity
+-- Also flushes debounced `folio_state` writes once the user pauses for >8s.
 local function updatePowerGovernor()
+    local STORE_BUSY_HZ <const>      = 15
+    local READER_DEEP_IDLE_HZ <const> = 2
+    local WIFI_IDLE_OFF_MS <const>   = 35000
+
     local now = pd.getCurrentTimeMilliseconds()
     local kbOpen = pd.keyboard.isVisible()
     local animating = hasActiveAnimations()
+
+    -- Automatically power down the ESP32 Wi-Fi radio after 35s of network inactivity
+    if ui.store and ui.store.wifiActive
+        and not ui.store.busy and not ui.store.pendingReq and not ui.store.pendingRedirect
+        and (now - (ui.store.lastNetMs or 0) > WIFI_IDLE_OFF_MS) then
+        if pd.network and pd.network.setEnabled then
+            pcall(function() pd.network.setEnabled(false) end)
+        end
+        ui.store.wifiActive = false
+        ui.store.lastNetMs = 0
+        if scene == SCENE_STORE then
+            isDirty = true
+        end
+    end
 
     if animating then
         animWasRunning = true
@@ -926,10 +948,16 @@ local function updatePowerGovernor()
         isDirty = true
     end
 
-    if scene == SCENE_INDEXING or kbOpen or isHoldingB or isHoldingA or isSkimming or pendingPreRender or (ui.search and ui.search.scanning) or (ui.store and (ui.store.busy or ui.store.pendingReq or ui.store.pendingRedirect)) then
+    if scene == SCENE_INDEXING or kbOpen or isHoldingB or isHoldingA or isSkimming or pendingPreRender or (ui.search and ui.search.scanning) or (ui.store and (ui.store.pendingReq or ui.store.pendingRedirect)) then
         lastInputTime = now
         setRefreshHz(ACTIVE_REFRESH_HZ)
         if kbOpen then isDirty = true end
+        return
+    end
+
+    if ui.store and ui.store.busy then
+        lastInputTime = now
+        setRefreshHz(STORE_BUSY_HZ)
         return
     end
 
@@ -939,25 +967,25 @@ local function updatePowerGovernor()
         flushStateToDisk()
     end
 
-    -- Keep Library, Store & open modals snappy while easing down on deep inactivity (50Hz -> 30Hz -> 10Hz, 0 SPI writes)
+    -- Library, Store & open modals: snappy on interaction, then drop all the way to 4Hz deep idle (0 SPI writes)
     if scene == SCENE_LIBRARY or scene == SCENE_STORE or activeModal ~= MODAL_NONE then
         if scene == SCENE_LIBRARY and activeModal == MODAL_NONE and ui and ui.cover and ui.cover.prewarmPending then
             setRefreshHz(ACTIVE_REFRESH_HZ)
             return
         end
         if idleMs > DEEP_IDLE_MS then
-            setRefreshHz(READ_WAIT_HZ)
+            setRefreshHz(DEEP_IDLE_HZ)
         elseif idleMs > ACTIVE_HOLD_MS then
-            setRefreshHz(MENU_REFRESH_HZ)
+            setRefreshHz((scene == SCENE_STORE) and READ_WAIT_HZ or MENU_REFRESH_HZ)
         else
             setRefreshHz(ACTIVE_REFRESH_HZ)
         end
         return
     end
 
-    -- Static Reader: ease down in two stages so page flips stay snappy while saving battery
+    -- Static Reader: 50Hz -> 10Hz -> 2Hz deep idle (hardware input callbacks still wake instantly to 50Hz)
     if idleMs > DEEP_IDLE_MS then
-        setRefreshHz(DEEP_IDLE_HZ)
+        setRefreshHz(READER_DEEP_IDLE_HZ)
     elseif idleMs > ACTIVE_HOLD_MS then
         setRefreshHz(READ_WAIT_HZ)
     else
@@ -2868,56 +2896,50 @@ local function parsePdbChaptersOnly(file)
 end
 
 local function syncLibrarySelection(animate)
-    local isShelf = (state.libViewMode ~= "list")
-    local activeRow = (isShelf and ui and ui.getActiveShelfRow) and ui.getActiveShelfRow() or nil
-    local total
-    if isShelf and activeRow and ui.getShelfRowItemCount then
-        total = ui.getShelfRowItemCount(activeRow)
-    elseif (not isShelf) and ui and currentTabIdx == ui.TAB_STORES_HUB then
-        total = #(ui.storeHubCards or {})
-    else
-        total = #visibleBooks
-    end
+    local lib = ui and ui.lib
+    local rows = (lib and lib.rows) or {}
+    local total = #rows
     if total == 0 then
         selectedBookIdx = 1
         libScrollTop = 1
-        snapTween(anim.shelfIdx, 1)
-        snapTween(anim.shelfScrollX, 0)
-        snapTween(anim.shelfLift, 4)
+        if lib then
+            lib.scrollTop = 1
+        end
+        snapTween(anim.libSelY, 26)
         return
     end
     local prevScroll = libScrollTop
     selectedBookIdx = max(1, min(selectedBookIdx, total))
-    if ui and ui.shelfBookIndices then
-        ui.shelfBookIndices[currentTabIdx] = selectedBookIdx
-    end
-    if not isShelf then
-        if selectedBookIdx < libScrollTop then
-            libScrollTop = selectedBookIdx
-        elseif selectedBookIdx > libScrollTop + LIB_VISIBLE_ROWS - 1 then
-            libScrollTop = selectedBookIdx - LIB_VISIBLE_ROWS + 1
-        end
-        libScrollTop = max(1, min(libScrollTop, max(1, total - LIB_VISIBLE_ROWS + 1)))
-
-        local now = pd.getCurrentTimeMilliseconds()
-        local targetY = 35 + (selectedBookIdx - libScrollTop) * 44
-        if animate and (prevScroll == libScrollTop) then
-            startTween(anim.libSelY, evalTween(anim.libSelY, now), targetY, 135)
+    if lib then
+        if lib.tab == "shelves" and lib.drill then
+            lib.drillSel = selectedBookIdx
         else
-            snapTween(anim.libSelY, targetY)
+            lib.selByTab[lib.tab] = selectedBookIdx
         end
+    end
+    local hasStrip = (lib and lib.sortToast ~= nil)
+        or (lib and lib.tab == "shelves" and lib.drill ~= nil)
+        or (ui and ui.libFilter ~= nil and #ui.libFilter > 0)
+    local visCount = hasStrip and 4 or 5
+    local listTop = hasStrip and 43 or 26
+    local rowPitch = hasStrip and 42 or 37
+
+    if selectedBookIdx < libScrollTop then
+        libScrollTop = selectedBookIdx
+    elseif selectedBookIdx > libScrollTop + visCount - 1 then
+        libScrollTop = selectedBookIdx - visCount + 1
+    end
+    libScrollTop = max(1, min(libScrollTop, max(1, total - visCount + 1)))
+    if lib then
+        lib.scrollTop = libScrollTop
     end
 
     local now = pd.getCurrentTimeMilliseconds()
-    local targetScrollX = (ui and ui.computeShelfScrollX) and ui.computeShelfScrollX(selectedBookIdx, total) or 0
-    if animate then
-        startTween(anim.shelfIdx, evalTween(anim.shelfIdx, now), selectedBookIdx, 210)
-        startTween(anim.shelfScrollX, evalTween(anim.shelfScrollX, now), targetScrollX, 230)
-        startTween(anim.shelfLift, 0, 4, 180)
+    local targetY = listTop + (selectedBookIdx - libScrollTop) * rowPitch
+    if animate and (prevScroll == libScrollTop) then
+        startTween(anim.libSelY, evalTween(anim.libSelY, now), targetY, 120)
     else
-        snapTween(anim.shelfIdx, selectedBookIdx)
-        snapTween(anim.shelfScrollX, targetScrollX)
-        snapTween(anim.shelfLift, 4)
+        snapTween(anim.libSelY, targetY)
     end
     if ui and ui.cover then
         ui.cover.prewarmPending = true
@@ -3318,82 +3340,26 @@ do
     end
 end
 
-refreshVisibleBooks = function(keepShelfScrollY)
-    visibleBooks = {}
-    if currentTabIdx == 0 then
+refreshVisibleBooks = function()
+    if ui and ui.rebuildUnifiedLibraryRows then
+        ui.rebuildUnifiedLibraryRows()
+    else
+        visibleBooks = {}
         for i = 1, #masterLibrary do
             local b = masterLibrary[i]
             if calibre.isBookVisible(b) then insert(visibleBooks, b) end
         end
-    elseif currentTabIdx == -1 then
-        for i = 1, #masterLibrary do
-            local b = masterLibrary[i]
-            if calibre.isBookVisible(b) then
-                local bState = state.books[b.title]
-                if bState and not bState.finished and bState.pct and bState.pct > 0.005 and bState.pct < 0.995 then
-                    insert(visibleBooks, b)
-                end
-            end
-        end
-    elseif currentTabIdx > 0 and currentTabIdx <= #state.folders then
-        local folderName = state.folders[currentTabIdx]
-        for i = 1, #masterLibrary do
-            local b = masterLibrary[i]
-            if calibre.isBookVisible(b) and calibre.getBookFolder(b.title) == folderName then
-                insert(visibleBooks, b)
-            end
-        end
     end
-
-    if ui.libFilter and #ui.libFilter > 0 then
-        local needle = lower(ui.libFilter)
-        local filtered = {}
-        for i = 1, #visibleBooks do
-            local b = visibleBooks[i]
-            local hay = lower((b.title or "") .. " " .. (b.subtitle or "") .. " " .. (b.author or ""))
-            if find(hay, needle, 1, true) then
-                insert(filtered, b)
-            end
-        end
-        visibleBooks = filtered
-    end
-
-    if state.libSort == LIB_SORT_RECENT then
-        table.sort(visibleBooks, function(a, b)
-            local sa = state.books[a.title]
-            local sb = state.books[b.title]
-            local ra = (sa and sa.lastReadAt) or 0
-            local rb = (sb and sb.lastReadAt) or 0
-            if ra ~= rb then return ra > rb end
-            return (a.sortKey or lower(a.title)) < (b.sortKey or lower(b.title))
-        end)
+    local rows = (ui and ui.lib and ui.lib.rows) or {}
+    if ui and ui.lib then
+        local savedSel = (ui.lib.tab == "shelves" and ui.lib.drill)
+            and (ui.lib.drillSel or 1)
+            or (ui.lib.selByTab[ui.lib.tab] or 1)
+        selectedBookIdx = max(1, min(max(1, #rows), savedSel))
     else
-        table.sort(visibleBooks, function(a, b)
-            return (a.sortKey or lower(a.title)) < (b.sortKey or lower(b.title))
-        end)
-    end
-
-    if ui and ui.rebuildShelfRows then
-        ui.rebuildShelfRows()
-    end
-    if state.libViewMode ~= "list" and ui and ui.getActiveShelfRow then
-        local activeRow = ui.getActiveShelfRow()
-        if activeRow then
-            currentTabIdx = activeRow.tabIdx
-            visibleBooks = activeRow.books or {}
-            local itemTotal = ui.getShelfRowItemCount(activeRow)
-            selectedBookIdx = max(1, min(selectedBookIdx, max(1, itemTotal)))
-        else
-            selectedBookIdx = 1
-        end
-    else
-        local listTotal = (ui and currentTabIdx == ui.TAB_STORES_HUB) and #(ui.storeHubCards or {}) or #visibleBooks
-        selectedBookIdx = max(1, min(selectedBookIdx, max(1, listTotal)))
+        selectedBookIdx = max(1, min(max(1, #visibleBooks), selectedBookIdx))
     end
     syncLibrarySelection(false)
-    if not keepShelfScrollY and ui and ui.syncShelfRowScroll then
-        ui.syncShelfRowScroll(false)
-    end
     setupMenus()
     wakeDisplay()
 end
@@ -3526,9 +3492,16 @@ local function openBookStream(book, filePath)
     local bEntry = state.books[book.title]
     local savedByte = (bEntry and bEntry.byte) or 1
     local currentSig = getLayoutSignature()
+    local restoredLut = (ui and ui.loadBookLut) and ui.loadBookLut(book, currentSig) or nil
+    if not restoredLut and bEntry and bEntry.lutKey == currentSig and type(bEntry.lut) == "table" and #bEntry.lut > 0 then
+        restoredLut = bEntry.lut
+        bEntry.lut = nil -- Migrate legacy inline LUT out of folio_state.json into per-book cache/<slug>.lut
+    elseif bEntry and bEntry.lut ~= nil then
+        bEntry.lut = nil
+    end
 
-    if bEntry and bEntry.lutKey == currentSig and type(bEntry.lut) == "table" and #bEntry.lut > 0 then
-        pageLUT = bEntry.lut
+    if restoredLut and #restoredLut > 0 then
+        pageLUT = restoredLut
         currentPageIdx = 1
         for i = 1, #pageLUT do
             if pageLUT[i] == savedByte then
@@ -3592,14 +3565,23 @@ local function openBook(book, forceReindex, skipImages)
         if pd.file.exists(cachePath) then
             pd.file.delete(cachePath)
         end
-        if forceReindex and ui.getBookCoverPath then
-            local covPath = ui.getBookCoverPath(book)
-            if covPath and pd.file.exists(covPath) then
-                pd.file.delete(covPath)
+        if forceReindex then
+            if ui.getBookCoverPath then
+                local covPath = ui.getBookCoverPath(book)
+                if covPath and pd.file.exists(covPath) then
+                    pd.file.delete(covPath)
+                end
+                ui.invalidateBookCover(book.path)
+                ui.cover.scanDone = false
+                ui.cover.scanCursor = 1
+                ui.cover.scanQueue = nil
             end
-            ui.invalidateBookCover(book.path)
-            ui.cover.scanDone = false
-            ui.cover.scanCursor = 1
+            if ui.getBookLutPath then
+                local lutPath = ui.getBookLutPath(book)
+                if lutPath and pd.file.exists(lutPath) then
+                    pd.file.delete(lutPath)
+                end
+            end
         end
         if folio_c and folio_c.beginEpubIndex then
             if ui and ui.trimCoverCaches then
@@ -3623,6 +3605,9 @@ local function openBook(book, forceReindex, skipImages)
                 indexProgress.curr = 0
                 indexProgress.total = max(1, totalOrErr)
                 indexProgress.phase = "chapters"
+                indexProgress.lastDrawnPhase = nil
+                indexProgress.lastDrawnCurr = -1
+                indexProgress.lastDrawnTotal = -1
                 scene = SCENE_INDEXING
                 return
             else
@@ -3664,7 +3649,12 @@ local function promptCreateFolder()
                 name = gsub(name, "^%s*(.-)%s*$", "%1")
                 if #name > 18 then name = sub(name, 1, 18) end
                 insert(state.folders, name)
-                currentTabIdx = #state.folders
+                if ui and ui.lib then
+                    ui.lib.tab = "shelves"
+                    ui.lib.drill = { kind = "custom", name = name }
+                    ui.lib.drillSel = 1
+                    ui.lib.focusZone = "list"
+                end
                 flushStateToDisk()
                 refreshVisibleBooks()
             end
@@ -4285,31 +4275,308 @@ ui.cover = {
     used = {},
     count = 0,
     tick = 0,
-    maxItems = 96,
+    maxItems = 24,
     scanDone = false,
     scanCursor = 1,
+    scanQueue = nil,
     scannedSet = {},
     lastScanMs = 0,
     prewarmPending = true,
 }
 
--- Off-screen 1-bit bitmap cache for procedural covers (eliminates 50fps text/shape redraws)
+-- Off-screen 1-bit bitmap cache for procedural covers (capped at 24 for low RAM footprint)
 ui.procCover = {
     lru = {},
     used = {},
     count = 0,
     tick = 0,
-    maxItems = 64,
+    maxItems = 24,
 }
 
 ui.openAnim = {
     active = false,
     book = nil,
-    x = 16,
-    y = 22,
-    w = 68,
-    h = 96,
+    x = 24,
+    y = 32,
+    w = 84,
+    h = 118,
 }
+
+-- Unified 400x240 Split-Pane Library UI state (Kobo tabs + live cover preview + 4-icon header strip)
+ui.LIB_SORT_AUTHOR = 3
+ui.LIB_SORT_UNREAD = 4
+ui.SORT_ORDER = { LIB_SORT_RECENT, LIB_SORT_AZ, 3, 4 }
+ui.SORT_LABELS = {
+    [1] = "A-Z",
+    [2] = "Recent",
+    [3] = "Author",
+    [4] = "Unread",
+}
+
+ui.lib = {
+    tabs = {
+        { id = "home",    label = "Home" },
+        { id = "library", label = "Library" },
+        { id = "shelves", label = "Shelves" },
+        { id = "stores",  label = "Get Books" },
+    },
+    headerTools = {
+        { id = "search",   label = "Search" },
+        { id = "sort",     label = "Sort" },
+        { id = "storage",  label = "Storage" },
+        { id = "settings", label = "Settings" },
+    },
+    tab = "home",
+    drill = nil,
+    focusZone = "list",
+    headerToolIdx = 1,
+    selByTab = { home = 1, library = 1, shelves = 1, stores = 1 },
+    drillSel = 1,
+    rows = {},
+    scrollTop = 1,
+    sortToast = nil,
+    sortToastUntil = 0,
+}
+
+function ui.getFocusedLibraryRow()
+    local rows = ui.lib.rows
+    if not rows or #rows == 0 then return nil end
+    local idx = max(1, min(#rows, selectedBookIdx or 1))
+    return rows[idx]
+end
+
+function ui.getFocusedLibraryBook()
+    local row = ui.getFocusedLibraryRow()
+    if row and row.kind == "book" then
+        return row.book
+    end
+    return nil
+end
+
+function ui.isBookFinished(book)
+    if not book then return false end
+    local st = state.books[book.title]
+    return (st ~= nil) and (st.finished == true or (st.pct or 0) >= 0.995)
+end
+
+function ui.isBookReading(book)
+    if not book then return false end
+    local st = state.books[book.title]
+    return (st ~= nil) and (not st.finished) and ((st.pct or 0) > 0.005) and ((st.pct or 0) < 0.995)
+end
+
+function ui.isBookUnread(book)
+    if not book then return true end
+    return (not ui.isBookFinished(book)) and (not ui.isBookReading(book))
+end
+
+function ui.matchesLibFilter(book)
+    if not ui.libFilter or #ui.libFilter == 0 then return true end
+    local needle = lower(ui.libFilter)
+    local hay = lower((book.title or "") .. " " .. (book.subtitle or "") .. " " .. (book.author or ""))
+    return find(hay, needle, 1, true) ~= nil
+end
+
+function ui.selectUnifiedTab(tabId)
+    ui.lib.tab = tabId
+    ui.lib.drill = nil
+    ui.lib.focusZone = "list"
+    libScrollTop = 1
+    refreshVisibleBooks()
+end
+
+function ui.stepUnifiedTab(delta)
+    local tabs = ui.lib.tabs
+    local cur = 1
+    for i = 1, #tabs do
+        if tabs[i].id == ui.lib.tab then
+            cur = i
+            break
+        end
+    end
+    local nextIdx = ((cur - 1 + delta) % #tabs) + 1
+    ui.selectUnifiedTab(tabs[nextIdx].id)
+end
+
+function ui.cycleLibSort()
+    local curIdx = 1
+    for i = 1, #ui.SORT_ORDER do
+        if ui.SORT_ORDER[i] == state.libSort then
+            curIdx = i
+            break
+        end
+    end
+    local nextSort = ui.SORT_ORDER[(curIdx % #ui.SORT_ORDER) + 1]
+    state.libSort = nextSort
+    ui.lib.sortToast = "Sorted: " .. (ui.SORT_LABELS[nextSort] or "A-Z")
+    ui.lib.sortToastUntil = pd.getCurrentTimeMilliseconds() + 1600
+    flushStateToDisk()
+    refreshVisibleBooks()
+end
+
+function ui.activateHeaderTool(toolId, keepHeaderFocusOnSort)
+    if toolId == "search" then
+        ui.lib.focusZone = "list"
+        ui.promptLibrarySearch()
+    elseif toolId == "sort" then
+        if not keepHeaderFocusOnSort then
+            ui.lib.focusZone = "list"
+        end
+        ui.cycleLibSort()
+    elseif toolId == "storage" then
+        ui.lib.focusZone = "list"
+        ui.openStorageModal()
+    elseif toolId == "settings" then
+        ui.lib.focusZone = "list"
+        settingsSelectedRow = 1
+        settingsScrollTop = 1
+        openModal(MODAL_SETTINGS)
+    end
+end
+
+function ui.rebuildUnifiedLibraryRows()
+    local lib = ui.lib
+    local rows = {}
+    local flatBooks = {}
+    local allVis = {}
+    for i = 1, #masterLibrary do
+        local b = masterLibrary[i]
+        if calibre.isBookVisible(b) then
+            insert(allVis, b)
+        end
+    end
+
+    if lib.tab == "home" then
+        local reading = {}
+        local rest = {}
+        for i = 1, #allVis do
+            local b = allVis[i]
+            if ui.matchesLibFilter(b) then
+                if ui.isBookReading(b) then
+                    insert(reading, b)
+                else
+                    insert(rest, b)
+                end
+            end
+        end
+        table.sort(reading, function(a, b)
+            local ra = (state.books[a.title] and state.books[a.title].lastReadAt) or 0
+            local rb = (state.books[b.title] and state.books[b.title].lastReadAt) or 0
+            if ra ~= rb then return ra > rb end
+            return (a.sortKey or lower(a.title)) < (b.sortKey or lower(b.title))
+        end)
+        table.sort(rest, function(a, b)
+            local ra = (state.books[a.title] and state.books[a.title].lastReadAt) or 0
+            local rb = (state.books[b.title] and state.books[b.title].lastReadAt) or 0
+            if ra ~= rb then return ra > rb end
+            local aa = a.addedAt or 0
+            local ab = b.addedAt or 0
+            if aa ~= ab then return aa > ab end
+            return (a.sortKey or lower(a.title)) < (b.sortKey or lower(b.title))
+        end)
+        for i = 1, #reading do
+            if #rows >= 12 then break end
+            insert(rows, { kind = "book", book = reading[i], tag = "Reading" })
+            insert(flatBooks, reading[i])
+        end
+        for i = 1, #rest do
+            if #rows >= 12 then break end
+            insert(rows, { kind = "book", book = rest[i], tag = "Recent" })
+            insert(flatBooks, rest[i])
+        end
+    elseif lib.tab == "library" then
+        local list = {}
+        for i = 1, #allVis do
+            local b = allVis[i]
+            if ui.matchesLibFilter(b) then
+                insert(list, b)
+            end
+        end
+        ui.sortBookSlice(list)
+        for i = 1, #list do
+            insert(rows, { kind = "book", book = list[i] })
+            insert(flatBooks, list[i])
+        end
+    elseif lib.tab == "shelves" then
+        if lib.drill then
+            local list = {}
+            local dk = lib.drill.kind
+            local dname = lib.drill.name
+            for i = 1, #allVis do
+                local b = allVis[i]
+                if ui.matchesLibFilter(b) then
+                    local ok = false
+                    if dk == "reading" then
+                        ok = ui.isBookReading(b)
+                    elseif dk == "unread" then
+                        ok = ui.isBookUnread(b)
+                    elseif dk == "finished" then
+                        ok = ui.isBookFinished(b)
+                    elseif dk == "custom" then
+                        ok = (calibre.getBookFolder(b.title) == dname)
+                    end
+                    if ok then insert(list, b) end
+                end
+            end
+            ui.sortBookSlice(list)
+            for i = 1, #list do
+                insert(rows, { kind = "book", book = list[i] })
+                insert(flatBooks, list[i])
+            end
+        else
+            local readingList, unreadList, finishedList = {}, {}, {}
+            for i = 1, #allVis do
+                local b = allVis[i]
+                if ui.isBookReading(b) then
+                    insert(readingList, b)
+                elseif ui.isBookFinished(b) then
+                    insert(finishedList, b)
+                else
+                    insert(unreadList, b)
+                end
+            end
+            table.sort(readingList, function(a, b)
+                local ra = (state.books[a.title] and state.books[a.title].lastReadAt) or 0
+                local rb = (state.books[b.title] and state.books[b.title].lastReadAt) or 0
+                if ra ~= rb then return ra > rb end
+                return (a.sortKey or lower(a.title)) < (b.sortKey or lower(b.title))
+            end)
+            local function topThree(arr)
+                local out = {}
+                for k = 1, min(3, #arr) do out[k] = arr[k] end
+                return out
+            end
+            insert(rows, { kind = "shelf", target = { kind = "reading" },  label = "Reading",  subtitle = "In progress", count = #readingList,  previewBooks = topThree(readingList) })
+            insert(rows, { kind = "shelf", target = { kind = "unread" },   label = "Unread",   subtitle = "Not started", count = #unreadList,   previewBooks = topThree(unreadList) })
+            insert(rows, { kind = "shelf", target = { kind = "finished" }, label = "Finished", subtitle = "Completed",   count = #finishedList, previewBooks = topThree(finishedList) })
+            for fi = 1, #state.folders do
+                local fname = state.folders[fi]
+                local fBooks = {}
+                for i = 1, #allVis do
+                    if calibre.getBookFolder(allVis[i].title) == fname then
+                        insert(fBooks, allVis[i])
+                    end
+                end
+                insert(rows, { kind = "shelf", target = { kind = "custom", name = fname }, label = fname, subtitle = "Custom shelf", count = #fBooks, previewBooks = topThree(fBooks) })
+            end
+            if #state.folders < MAX_CUSTOM_FOLDERS then
+                insert(rows, { kind = "new-shelf", label = "+ New Shelf", subtitle = "Create a custom shelf" })
+            end
+        end
+    else
+        local cards = ui.storeHubCards or {}
+        for i = 1, #cards do
+            insert(rows, { kind = "store-card", card = cards[i] })
+        end
+    end
+
+    lib.rows = rows
+    visibleBooks = flatBooks
+    if ui.cover then
+        ui.cover.prewarmPending = true
+        ui.cover.scanDone = false
+    end
+end
 
 ui.search = {
     bookPath = nil,
@@ -4475,33 +4742,12 @@ function ui.promptLibrarySearch()
 end
 
 function ui.openListForShelf(targetTabIdx)
-    state.libViewMode = "list"
-    if targetTabIdx ~= nil then
-        if targetTabIdx == ui.TAB_RECENTLY_ADDED then
-            currentTabIdx = 0
-        else
-            currentTabIdx = targetTabIdx
-        end
-    elseif currentTabIdx == ui.TAB_RECENTLY_ADDED then
-        currentTabIdx = 0
-    end
-    selectedBookIdx = 1
-    libScrollTop = 1
-    anim.tabInit = false
-    flushStateToDisk()
-    refreshVisibleBooks()
+    ui.selectUnifiedTab("library")
 end
 
 function ui.toggleLibraryViewMode()
-    if state.libViewMode == "list" then
-        state.libViewMode = "shelf"
-        flushStateToDisk()
-        refreshVisibleBooks()
-    else
-        local row = ui.getActiveShelfRow and ui.getActiveShelfRow() or nil
-        local targetTab = (row and row.viewAllTargetTabIdx ~= nil) and row.viewAllTargetTabIdx or currentTabIdx
-        ui.openListForShelf(targetTab)
-    end
+    -- Unified split-pane Library UI is always active; cycle Home <-> Library if invoked
+    ui.selectUnifiedTab((ui.lib.tab == "home") and "library" or "home")
 end
 
 function ui.invalidateBookCover(bookPath)
@@ -4534,6 +4780,68 @@ function ui.getBookCoverPath(book)
     local covPath = "cache/" .. calibre.buildCacheSlug(book.path) .. ".cov"
     book._covPath = covPath
     return covPath
+end
+
+ui.lutSaveMeta = { path = nil, sig = nil, len = 0, first = nil, last = nil }
+
+function ui.getBookLutPath(book)
+    if not book or not book.path then return nil end
+    if book._lutPath then return book._lutPath end
+    local lutPath = "cache/" .. calibre.buildCacheSlug(book.path) .. ".lut"
+    book._lutPath = lutPath
+    return lutPath
+end
+
+function ui.saveBookLut(book, sig, lut)
+    if not book or not book.path or type(lut) ~= "table" or #lut == 0 then return end
+    local lutPath = ui.getBookLutPath(book)
+    if not lutPath then return end
+    local n = #lut
+    local m = ui.lutSaveMeta
+    if m.path == lutPath and m.sig == sig and m.len == n and m.first == lut[1] and m.last == lut[n] then
+        return
+    end
+    if not pd.file.isdir("cache") then pd.file.mkdir("cache") end
+    local f = pd.file.open(lutPath, pd.file.kFileWrite)
+    if not f then return end
+    local ok, encoded = pcall(json.encode, { key = sig, lut = lut })
+    if ok and encoded and #encoded > 0 then
+        f:write(encoded)
+        m.path = lutPath
+        m.sig = sig
+        m.len = n
+        m.first = lut[1]
+        m.last = lut[n]
+    end
+    f:close()
+end
+
+function ui.loadBookLut(book, expectedSig)
+    if not book or not book.path or not expectedSig then return nil end
+    local lutPath = ui.getBookLutPath(book)
+    if not lutPath or not pd.file.exists(lutPath) then return nil end
+    local f = pd.file.open(lutPath)
+    if not f then return nil end
+    local sz = pd.file.getSize(lutPath) or 0
+    if sz <= 0 or sz > 65536 then
+        f:close()
+        return nil
+    end
+    local raw = f:read(sz)
+    f:close()
+    if not raw or #raw == 0 then return nil end
+    local ok, dec = pcall(json.decode, raw)
+    if ok and type(dec) == "table" and dec.key == expectedSig and type(dec.lut) == "table" and #dec.lut > 0 then
+        local n = #dec.lut
+        local m = ui.lutSaveMeta
+        m.path = lutPath
+        m.sig = expectedSig
+        m.len = n
+        m.first = dec.lut[1]
+        m.last = dec.lut[n]
+        return dec.lut
+    end
+    return nil
 end
 
 function ui.materializeCoverSidecar(book, coverObj)
@@ -4734,12 +5042,12 @@ function ui.cachePutCover(bookPath, entry)
     c.used[bookPath] = c.tick
 end
 
--- Pre-scales/centers a cover bitmap ONCE into exact 66x94 card art so 50fps shelf scrolling
--- uses pure 1:1 DMA img:draw() instead of slow per-frame software drawScaled().
+-- Pre-scales/centers a cover bitmap ONCE into exact 82x116 split-pane preview art so
+-- rendering uses pure 1:1 DMA img:draw() instead of slow per-frame software drawScaled().
 function ui.fitCoverToCard(srcImg, srcW, srcH, targetW, targetH)
     if not srcImg then return nil end
-    local tw = targetW or 66
-    local th = targetH or 94
+    local tw = targetW or 82
+    local th = targetH or 116
     local sw = max(1, floor(srcW or tw))
     local sh = max(1, floor(srcH or th))
     if sw == tw and sh == th then
@@ -4765,37 +5073,32 @@ function ui.fitCoverToCard(srcImg, srcW, srcH, targetW, targetH)
 end
 
 function ui.stepCoverPrewarm()
-    if state.libViewMode == "list" then
-        ui.cover.prewarmPending = false
-        return false
-    end
     if not ui.cover.prewarmPending then return false end
     if hasActiveAnimations() then return false end
 
-    local rows = ui.shelfRowsCache
+    local rows = ui.lib.rows
     if not rows or #rows == 0 then
         ui.cover.prewarmPending = false
         return false
     end
 
-    local activeRowIdx = ui.getActiveShelfRowIndex()
-    local function tryWarmBook(b, isVisibleCard)
+    local function tryWarmBook(b, isFocused)
         if not b or not b.path then return false end
         local cached = ui.cover.lru[b.path]
         if cached == nil then
             local entry = ui.getCoverImage(b, false)
             if not entry then
-                ui.getProceduralCoverImage(b, 66, 94, false)
+                ui.getProceduralCoverImage(b, 82, 116, false)
             end
-            if isVisibleCard then
+            if isFocused then
                 isDirty = true
             end
             return true
         elseif cached == false then
-            local procKey = (b.title or "Book") .. "|" .. (b.author or "") .. "|66x94"
+            local procKey = (b.title or "Book") .. "|" .. (b.author or "") .. "|82x116"
             if not ui.procCover.lru[procKey] then
-                ui.getProceduralCoverImage(b, 66, 94, false)
-                if isVisibleCard then
+                ui.getProceduralCoverImage(b, 82, 116, false)
+                if isFocused then
                     isDirty = true
                 end
                 return true
@@ -4804,42 +5107,18 @@ function ui.stepCoverPrewarm()
         return false
     end
 
-    -- 1. Active row: warm focused book first, then expand outward (+/- 5 cards)
-    local activeRow = rows[activeRowIdx]
-    if activeRow and activeRow.books and #activeRow.books > 0 then
-        local rBooks = activeRow.books
-        local center = max(1, min(#rBooks, selectedBookIdx or 1))
-        if tryWarmBook(rBooks[center], true) then return true end
-        for d = 1, 5 do
-            local rIdx = center + d
-            if rIdx <= #rBooks then
-                if tryWarmBook(rBooks[rIdx], d <= 3) then return true end
-            end
-            local lIdx = center - d
-            if lIdx >= 1 then
-                if tryWarmBook(rBooks[lIdx], d <= 3) then return true end
-            end
-        end
-    end
-
-    -- 2. Immediate neighbor shelf rows (next row peeking below + previous row above)
-    local rowOffsets = { 1, -1 }
-    for oi = 1, #rowOffsets do
-        local ri = activeRowIdx + rowOffsets[oi]
-        local row = rows[ri]
-        if row and row.books and #row.books > 0 then
-            local rBooks = row.books
-            local center = max(1, min(#rBooks, ui.shelfBookIndices[row.tabIdx] or 1))
-            local isPeeking = (rowOffsets[oi] == 1)
-            if tryWarmBook(rBooks[center], isPeeking) then return true end
-            for d = 1, 3 do
-                local rIdx = center + d
-                if rIdx <= #rBooks then
-                    if tryWarmBook(rBooks[rIdx], isPeeking) then return true end
-                end
-                local lIdx = center - d
-                if lIdx >= 1 then
-                    if tryWarmBook(rBooks[lIdx], isPeeking) then return true end
+    -- On-demand split-pane prewarm: warm ONLY focused row and +/-2 neighbours
+    local center = max(1, min(#rows, selectedBookIdx or 1))
+    local offsets = { 0, 1, -1, 2, -2 }
+    for oi = 1, #offsets do
+        local idx = center + offsets[oi]
+        local r = rows[idx]
+        if r then
+            if r.kind == "book" and r.book then
+                if tryWarmBook(r.book, oi == 1) then return true end
+            elseif oi == 1 and r.kind == "shelf" and r.previewBooks then
+                for pi = 1, #r.previewBooks do
+                    if tryWarmBook(r.previewBooks[pi], true) then return true end
                 end
             end
         end
@@ -4861,57 +5140,36 @@ function ui.stepShelfCoverScan(now)
         ui.cover.scannedSet = scanned
     end
 
-    -- Prioritize currently visible books around the focused card first
+    -- Extract covers strictly on-demand for focused row +/-2 (never scans 119+ Flash files)
     local target = nil
-    if visibleBooks and #visibleBooks > 0 then
-        local totalVis = #visibleBooks
-        local startI = max(1, (selectedBookIdx or 1) - 2)
-        local endI = min(totalVis, (selectedBookIdx or 1) + 4)
-        for i = startI, endI do
-            local b = visibleBooks[i]
-            if b and b.path and not scanned[b.path] then
-                if ui.needsCoverScan(b) then
-                    target = b
+    local rows = ui.lib.rows
+    if rows and #rows > 0 then
+        local center = max(1, min(#rows, selectedBookIdx or 1))
+        local offsets = { 0, 1, -1, 2, -2 }
+        for oi = 1, #offsets do
+            local r = rows[center + offsets[oi]]
+            if r and r.kind == "book" and r.book and r.book.path and not scanned[r.book.path] then
+                if ui.needsCoverScan(r.book) then
+                    target = r.book
                     break
                 else
-                    scanned[b.path] = true
+                    scanned[r.book.path] = true
                 end
-            end
-        end
-    end
-
-    -- Hybrid Home efficiency: only background-scan books actually displayed on Home shelves
-    -- (max 8 covers per shelf row instead of scanning 119+ Flash files).
-    if not target and ui.shelfRowsCache then
-        local homeBooks = {}
-        local seenPath = {}
-        for ri = 1, #ui.shelfRowsCache do
-            local r = ui.shelfRowsCache[ri]
-            if r and r.books then
-                for bi = 1, #r.books do
-                    local b = r.books[bi]
-                    if b and b.path and not seenPath[b.path] then
-                        seenPath[b.path] = true
-                        insert(homeBooks, b)
+            elseif oi == 1 and r and r.kind == "shelf" and r.previewBooks then
+                for pi = 1, #r.previewBooks do
+                    local pb = r.previewBooks[pi]
+                    if pb and pb.path and not scanned[pb.path] then
+                        if ui.needsCoverScan(pb) then
+                            target = pb
+                            break
+                        else
+                            scanned[pb.path] = true
+                        end
                     end
                 end
+                if target then break end
             end
         end
-        local totalHome = #homeBooks
-        local cursor = ui.cover.scanCursor or 1
-        while cursor <= totalHome do
-            local b = homeBooks[cursor]
-            cursor = cursor + 1
-            if b and b.path and not scanned[b.path] then
-                if ui.needsCoverScan(b) then
-                    target = b
-                    break
-                else
-                    scanned[b.path] = true
-                end
-            end
-        end
-        ui.cover.scanCursor = cursor
     end
 
     if not target then
@@ -4958,8 +5216,8 @@ function ui.getCoverImage(book, deferDecode)
                     local ch = max(1, min(160, floor(tonumber(dec.h))))
                     local img = gfx.image.new(cw, ch, gfx.kColorWhite)
                     if img and folio_c.blitPdbImage(dec.b, cw, ch, img, 0, 0) then
-                        local fitted = ui.fitCoverToCard(img, cw, ch, 66, 94)
-                        entry = { img = fitted or img, w = 66, h = 94 }
+                        local fitted = ui.fitCoverToCard(img, cw, ch, 82, 116)
+                        entry = { img = fitted or img, w = 82, h = 116 }
                     end
                 end
             end
@@ -4973,8 +5231,8 @@ function ui.getCoverImage(book, deferDecode)
             local img = gfx.image.new(builtinAsset)
             if img then
                 local bw, bh = img:getSize()
-                local fitted = ui.fitCoverToCard(img, bw or 68, bh or 96, 66, 94)
-                entry = { img = fitted or img, w = 66, h = 94 }
+                local fitted = ui.fitCoverToCard(img, bw or 82, bh or 116, 82, 116)
+                entry = { img = fitted or img, w = 82, h = 116 }
             end
         end
     end
@@ -5015,6 +5273,20 @@ function ui.sortBookSlice(list)
             local ra = (sa and sa.lastReadAt) or 0
             local rb = (sb and sb.lastReadAt) or 0
             if ra ~= rb then return ra > rb end
+            return (a.sortKey or lower(a.title)) < (b.sortKey or lower(b.title))
+        end)
+    elseif state.libSort == ui.LIB_SORT_AUTHOR then
+        table.sort(list, function(a, b)
+            local aa = lower(a.author or a.subtitle or "zzz")
+            local ab = lower(b.author or b.subtitle or "zzz")
+            if aa ~= ab then return aa < ab end
+            return (a.sortKey or lower(a.title)) < (b.sortKey or lower(b.title))
+        end)
+    elseif state.libSort == ui.LIB_SORT_UNREAD then
+        table.sort(list, function(a, b)
+            local ra = ui.isBookUnread(a) and 0 or (ui.isBookReading(a) and 1 or 2)
+            local rb = ui.isBookUnread(b) and 0 or (ui.isBookReading(b) and 1 or 2)
+            if ra ~= rb then return ra < rb end
             return (a.sortKey or lower(a.title)) < (b.sortKey or lower(b.title))
         end)
     else
@@ -5091,6 +5363,11 @@ function ui.rebuildShelfRows()
             isSearchRow = true,
         })
         ui.shelfRowsCache = rows
+        if ui.cover then
+            ui.cover.scanDone = false
+            ui.cover.scanCursor = 1
+            ui.cover.scanQueue = nil
+        end
         return
     end
 
@@ -5211,6 +5488,7 @@ function ui.rebuildShelfRows()
     if ui.cover then
         ui.cover.scanDone = false
         ui.cover.scanCursor = 1
+        ui.cover.scanQueue = nil
     end
 end
 
@@ -5519,20 +5797,13 @@ end
 
 function ui.startBookOpenAnim(book)
     if not book then return end
-    local cardW, cardH, gap, padX = 68, 96, 12, 16
-    local pitchX = cardW + gap
-    local stageTop = (ui.libFilter ~= nil and #ui.libFilter > 0) and 19 or 0
-    local activeScrollX = evalTween(anim.shelfScrollX, pd.getCurrentTimeMilliseconds())
-    local bx = floor(padX + (max(1, selectedBookIdx) - 1) * pitchX - activeScrollX)
-    local by = floor(stageTop + 124 - cardH - 3 - 5)
-
     ui.openAnim.active = true
     ui.openAnim.book = book
-    ui.openAnim.x = max(0, min(SCREEN_W - cardW, bx))
-    ui.openAnim.y = max(0, min(SCREEN_H - cardH, by))
-    ui.openAnim.w = cardW
-    ui.openAnim.h = cardH
-    startTween(anim.bookOpen, 0, 100, 460)
+    ui.openAnim.x = 24
+    ui.openAnim.y = 32
+    ui.openAnim.w = 84
+    ui.openAnim.h = 118
+    startTween(anim.bookOpen, 0, 100, 420)
     wakeDisplay()
 end
 
@@ -6020,22 +6291,25 @@ end
 
 function ui.getBookStorageInfo(book)
     if not book or not book.path then
-        return { fileBytes = 0, cacheBytes = 0, totalBytes = 0, cachePdb = nil, covPath = nil }
+        return { fileBytes = 0, cacheBytes = 0, totalBytes = 0, cachePdb = nil, covPath = nil, lutPath = nil }
     end
     local fullPath = "books/" .. book.path
     local fileBytes = pd.file.exists(fullPath) and (pd.file.getSize(fullPath) or 0) or 0
     local slug = calibre.buildCacheSlug(book.path)
     local cachePdb = "cache/" .. slug .. ".pdb"
     local covPath = ui.getBookCoverPath(book)
+    local lutPath = ui.getBookLutPath(book)
     local pdbBytes = pd.file.exists(cachePdb) and (pd.file.getSize(cachePdb) or 0) or 0
     local covBytes = (covPath and pd.file.exists(covPath)) and (pd.file.getSize(covPath) or 0) or 0
-    local cacheBytes = pdbBytes + covBytes
+    local lutBytes = (lutPath and pd.file.exists(lutPath)) and (pd.file.getSize(lutPath) or 0) or 0
+    local cacheBytes = pdbBytes + covBytes + lutBytes
     return {
         fileBytes = fileBytes,
         cacheBytes = cacheBytes,
         totalBytes = fileBytes + cacheBytes,
         cachePdb = cachePdb,
         covPath = covPath,
+        lutPath = lutPath,
     }
 end
 
@@ -6130,7 +6404,7 @@ function ui.clearFolioCache()
             local fname = cFiles[i]
             if fname and sub(fname, -1) ~= "/" then
                 local ext4 = lower(sub(fname, -4))
-                if ext4 == ".pdb" or ext4 == ".cov" then
+                if ext4 == ".pdb" or ext4 == ".cov" or ext4 == ".lut" then
                     local cp = "cache/" .. fname
                     if ui.isSafeDeletePath(cp) and pd.file.exists(cp) then
                         local sz = pd.file.getSize(cp) or 0
@@ -6144,10 +6418,19 @@ function ui.clearFolioCache()
     end
     if ui.trimCoverCaches then ui.trimCoverCaches() end
     if ui.cover then
-        ui.cover.cache = {}
-        ui.cover.order = {}
+        ui.cover.lru = {}
+        ui.cover.used = {}
+        ui.cover.count = 0
         ui.cover.scannedSet = {}
         ui.cover.scanCursor = 1
+        ui.cover.scanQueue = nil
+        ui.cover.scanDone = false
+        ui.cover.prewarmPending = true
+    end
+    if ui.lutSaveMeta then
+        ui.lutSaveMeta.path = nil
+        ui.lutSaveMeta.sig = nil
+        ui.lutSaveMeta.len = 0
     end
     ui.refreshStorageStats()
     ui.storage.statusMsg = "Cleared cache (freed " .. ui.formatBytes(freed) .. ")."
@@ -6179,6 +6462,9 @@ function ui.deleteBookFromStorage(book)
     end
     if info.covPath and ui.isSafeDeletePath(info.covPath) and pd.file.exists(info.covPath) then
         pd.file.delete(info.covPath)
+    end
+    if info.lutPath and ui.isSafeDeletePath(info.lutPath) and pd.file.exists(info.lutPath) then
+        pd.file.delete(info.lutPath)
     end
     ui.invalidateBookCover(book.path)
     state.books[book.title] = nil
@@ -6352,7 +6638,7 @@ function ui.getBookOptionRows(targetBook)
 end
 
 function ui.drawFolderModal(now)
-    local targetBook = visibleBooks[selectedBookIdx]
+    local targetBook = ui.getFocusedLibraryBook()
     if not targetBook then return end
     local rows = ui.getBookOptionRows(targetBook)
     local totalRows = #rows
@@ -6467,6 +6753,8 @@ ui.store = {
     bytesTotal = 0,
     startedMs = 0,
     lastPaintMs = 0,
+    lastNetMs = 0,
+    wifiActive = false,
     redirects = 0,
     chunks = nil,
     headProbe = "",
@@ -6477,7 +6765,7 @@ ui.store = {
     curReason = "",
     curCacheKey = nil,
     returnTabIdx = 0,
-    -- Calibre Content Server (OPDS 1.2) state
+    -- OPDS 1.2 / Calibre Content Server state
     calibreHost = "",
     calibrePort = nil,
     calibreSsl = false,
@@ -6671,6 +6959,12 @@ function ui.getActiveOpdsCatalogue()
     return cat
 end
 
+function ui.getActiveOpdsName()
+    local cat = ui.getActiveOpdsCatalogue()
+    local raw = (cat and type(cat.name) == "string" and #cat.name > 0) and cat.name or "OPDS Catalogue"
+    return sanitizeDisplayText(raw)
+end
+
 function ui.calibreAuthHeaders()
     local cat = ui.getActiveOpdsCatalogue()
     local u = gsub((cat and cat.username) or state.calibreUser or "", "^%s*(.-)%s*$", "%1")
@@ -6725,7 +7019,7 @@ function ui.storeBuildFilename(title, author, id, ext)
     if #stem > 0 and #aPart > 0 then
         stem = stem .. " - " .. aPart
     elseif #stem == 0 then
-        stem = ((ui.store.provider == "calibre") and "Calibre_" or "Gutenberg_") .. tostring(id or 0)
+        stem = ((ui.store.provider == "calibre") and "OPDS_" or "Gutenberg_") .. tostring(id or 0)
     end
     local safeExt = ext or ".epub"
     return "books/" .. stem .. safeExt
@@ -6780,8 +7074,14 @@ function ui.storeCancelRequest(turnOffWifi)
     st.mode = nil
     st.pendingReq = nil
     st.pendingRedirect = nil
-    if turnOffWifi and pd.network and pd.network.setEnabled then
-        pcall(function() pd.network.setEnabled(false) end)
+    if turnOffWifi then
+        if pd.network and pd.network.setEnabled then
+            pcall(function() pd.network.setEnabled(false) end)
+        end
+        st.wifiActive = false
+        st.lastNetMs = 0
+    elseif st.wifiActive then
+        st.lastNetMs = pd.getCurrentTimeMilliseconds()
     end
     isDirty = true
 end
@@ -6835,14 +7135,15 @@ function ui.storeQueueCatalog(path, pageNum, label, forceRefresh)
     st.nextPath = nil
     st.prevPath = nil
     if isCalibre then
-        st.status = "Connecting to Calibre..."
+        local catName = ui.getActiveOpdsName()
+        st.status = "Connecting to " .. catName .. "..."
         st.detail = label or ("Loading " .. (st.calibreDisplayHost or "server"))
         st.pendingReq = {
             host = st.calibreHost,
             port = st.calibrePort,
             ssl = st.calibreSsl,
             path = path,
-            reason = "Browse your Calibre Content Server",
+            reason = "Browse " .. catName,
             mode = "catalog",
             cacheKey = cacheKey,
         }
@@ -7133,7 +7434,7 @@ end
 function ui.storePromptSearch()
     local isCalibre = (ui.store.provider == "calibre")
     keyboardPrompt.active = true
-    keyboardPrompt.title = isCalibre and "Search Calibre" or "Search Gutenberg"
+    keyboardPrompt.title = isCalibre and ("Search " .. ui.getActiveOpdsName()) or "Search Gutenberg"
     keyboardPrompt.hint = isCalibre and "Title, author, series, or tag" or "Title or author (70,000+ books)"
     pd.keyboard.textChangedCallback = function()
         isDirty = true
@@ -7189,13 +7490,14 @@ function ui.storeStartDownload(item)
     st.downloadExt = item.ext or ".epub"
     st.destPath = item.destPath or ui.storeBuildFilename(item.title, item.author, item.id, st.downloadExt)
     st.detailError = nil
-    st.detailStatus = isCalibre and ("Connecting to " .. (st.calibreDisplayHost or "Calibre") .. "...") or "Connecting to gutenberg.org..."
+    local catName = isCalibre and ui.getActiveOpdsName() or "Project Gutenberg"
+    st.detailStatus = isCalibre and ("Connecting to " .. (st.calibreDisplayHost or catName) .. "...") or "Connecting to gutenberg.org..."
     st.pendingReq = {
         host = host,
         port = port,
         ssl = ssl,
         path = path,
-        reason = isCalibre and "Download book from Calibre server" or "Download public-domain EPUB book",
+        reason = isCalibre and ("Download book from " .. catName) or "Download public-domain EPUB book",
         mode = "epub",
     }
     wakeDisplay()
@@ -7339,7 +7641,7 @@ function ui.storeGetRows()
     end
     if st.provider == "calibre" and (not tab or not tab.isSearch) and #st.calibreStack > 1 then
         local parent = st.calibreStack[#st.calibreStack - 1]
-        insert(rows, { kind = "calibreBack", label = "<- Back to " .. sanitizeDisplayText((parent and parent.label) or "Calibre") })
+        insert(rows, { kind = "calibreBack", label = "<- Back to " .. sanitizeDisplayText((parent and parent.label) or ui.getActiveOpdsName()) })
     end
     if st.prevPath then
         insert(rows, { kind = "prevPage", label = "<- Previous Page (Pg " .. max(1, st.page - 1) .. ")" })
@@ -7422,7 +7724,7 @@ function ui.calibreParseOpds(body, currentPath)
     local firstEntryPos = find(body, "<entry", 1, true)
     local feedHead = firstEntryPos and sub(body, 1, firstEntryPos - 1) or body
     local rawFeedTitle = match(feedHead, "<title[^>]*>(.-)</title>")
-    local feedTitle = (rawFeedTitle and #rawFeedTitle > 0) and sanitizeDisplayText(ui.storeUnescapeXml(rawFeedTitle)) or "Calibre Library"
+    local feedTitle = (rawFeedTitle and #rawFeedTitle > 0) and sanitizeDisplayText(ui.storeUnescapeXml(rawFeedTitle)) or ui.getActiveOpdsName()
 
     local nextPath, prevPath, searchTemplate = nil, nil, nil
     for tag in string.gmatch(feedHead, "<link%s+([^>]-)/?>") do
@@ -7699,6 +8001,8 @@ function ui.storeLaunchRequest(host, port, ssl, path, reason, mode, cacheKey)
 
     local conn = connOrErr
     st.conn = conn
+    st.wifiActive = true
+    st.lastNetMs = pd.getCurrentTimeMilliseconds()
     if conn.setConnectTimeout then conn:setConnectTimeout(15) end
     if conn.setReadTimeout then conn:setReadTimeout(25) end
     if conn.setReadBufferSize then conn:setReadBufferSize(16 * 1024) end
@@ -7799,7 +8103,8 @@ function ui.storeLaunchRequest(host, port, ssl, path, reason, mode, cacheKey)
         if st.conn ~= conn then return end
         drainAvailable()
         local nowMs = pd.getCurrentTimeMilliseconds()
-        if nowMs - st.lastPaintMs >= 120 then
+        st.lastNetMs = nowMs
+        if nowMs - st.lastPaintMs >= 220 then
             st.lastPaintMs = nowMs
             local sec = (nowMs - st.startedMs) / 1000
             local kb = floor(st.bytesReceived / 1024)
@@ -7823,7 +8128,8 @@ function ui.storeLaunchRequest(host, port, ssl, path, reason, mode, cacheKey)
         local errStr = conn.getError and conn:getError()
         local statusCode = st.httpStatus
         local received = st.bytesReceived
-        local elapsed = (pd.getCurrentTimeMilliseconds() - st.startedMs) / 1000
+        local nowDone = pd.getCurrentTimeMilliseconds()
+        local elapsed = (nowDone - st.startedMs) / 1000
         local modeDone = st.mode
         local cKey = st.curCacheKey
         local body = (modeDone == "catalog" and st.chunks) and table.concat(st.chunks) or nil
@@ -7833,6 +8139,7 @@ function ui.storeLaunchRequest(host, port, ssl, path, reason, mode, cacheKey)
         ui.storeCleanupConn(false)
         st.busy = false
         st.mode = nil
+        st.lastNetMs = nowDone
 
         if errStr and #tostring(errStr) > 0 then
             if modeDone == "epub" and pd.file.exists(st.tmpPath) then pd.file.delete(st.tmpPath) end
@@ -7933,6 +8240,11 @@ function ui.stepStore(now)
         st.lastPaintMs = now
         st.redirects = 0
         ui.storeLaunchRequest(r.host, r.port, r.ssl, r.path, r.reason, r.mode, r.cacheKey)
+        return
+    end
+    if st.busy and (now - (st.lastPaintMs or 0) >= 220) then
+        st.lastPaintMs = now
+        isDirty = true
     end
 end
 
@@ -8732,446 +9044,342 @@ function ui.drawStoreHubCard(card, x, y, w, h, isSelected)
     setUiFont()
 end
 
+function ui.drawHeaderToolIcon(toolId, x, y, w, h, focused, activeDot)
+    local cx = x + floor(w / 2)
+    local cy = y + floor(h / 2)
+    if focused then
+        gfx.setColor(gfx.kColorBlack)
+        gfx.fillRoundRect(x, y, w, h, 3)
+        gfx.setColor(gfx.kColorWhite)
+    else
+        gfx.setColor(gfx.kColorBlack)
+    end
+    if toolId == "search" then
+        gfx.drawCircleAtPoint(cx - 2, cy - 1, 4)
+        gfx.drawLine(cx + 1, cy + 2, cx + 5, cy + 5)
+        gfx.drawLine(cx + 2, cy + 2, cx + 5, cy + 4)
+        if activeDot and not focused then
+            gfx.fillCircleAtPoint(x + w - 3, y + 3, 2)
+        end
+    elseif toolId == "sort" then
+        gfx.drawLine(x + 3, y + 5, x + 11, y + 5)
+        gfx.drawLine(x + 3, y + 9, x + 9, y + 9)
+        gfx.drawLine(x + 3, y + 13, x + 7, y + 13)
+        gfx.drawLine(x + 14, y + 5, x + 14, y + 13)
+        gfx.drawLine(x + 12, y + 11, x + 14, y + 13)
+        gfx.drawLine(x + 16, y + 11, x + 14, y + 13)
+    elseif toolId == "storage" then
+        gfx.drawRoundRect(x + 3, y + 4, 14, 10, 2)
+        gfx.drawLine(x + 6, y + 9, x + 14, y + 9)
+        gfx.fillRect(x + 6, y + 11, 5, 2)
+    elseif toolId == "settings" then
+        gfx.drawLine(x + 3, y + 6, x + 16, y + 6)
+        gfx.fillRect(x + 6, y + 4, 3, 5)
+        gfx.drawLine(x + 3, y + 12, x + 16, y + 12)
+        gfx.fillRect(x + 11, y + 10, 3, 5)
+    end
+    gfx.setColor(gfx.kColorBlack)
+end
+
 function ui.drawLibrary(now)
     gfx.clear(gfx.kColorWhite)
     setUiFont()
 
-    local isShelfMode = (state.libViewMode ~= "list")
+    local lib = ui.lib
+    local rows = lib.rows or {}
     local hasFilter = (ui.libFilter ~= nil and #ui.libFilter > 0)
+    local isDrilled = (lib.tab == "shelves" and lib.drill ~= nil)
+    local hasToast = (lib.sortToast ~= nil and #lib.sortToast > 0)
+    local hasStrip = hasToast or isDrilled or (hasFilter and lib.tab ~= "stores")
+    local isHeaderFocus = (lib.focusZone == "header")
 
-    if isShelfMode then
-        -- Unified Hybrid Home Screen (Capped 8-Book Cover Showcases + View All Drill-Down + Stores & Sync Hub)
-        local stageTop = 0
-        local rows = ui.shelfRowsCache
-        local activeRowIdx = ui.getActiveShelfRowIndex()
-        local activeRow = rows[activeRowIdx]
-        if hasFilter then
-            local filterTotal = (activeRow and activeRow.totalCount) or #visibleBooks
-            setUiMetaFont()
-            gfx.drawTextInRect('Search: "' .. sanitizeDisplayText(ui.libFilter) .. '" (' .. filterTotal .. ')', 12, 2, 286, UI_META_H + 2, nil, "...")
-            ui.drawRichText("[B] Clear", SCREEN_W - 12, 2, kTextAlignment.right)
-            gfx.drawLine(0, 18, SCREEN_W, 18)
-            setUiFont()
-            stageTop = 19
+    -- 1. TOP BAR (y = 0..23): 4 Kobo Section Tabs + 4 Compact 1-Bit Header Utility Icons
+    setUiMetaFont()
+    local tabX = 6
+    for ti = 1, #lib.tabs do
+        local t = lib.tabs[ti]
+        local isAct = (t.id == lib.tab)
+        local txt = isAct and ("*" .. t.label .. "*") or t.label
+        local tw = uiMetaFont:getTextWidth(t.label) + (isAct and 4 or 0)
+        gfx.drawText(txt, tabX, 4)
+        if isAct then
+            gfx.fillRect(tabX, 21, tw, 2)
+        end
+        tabX = tabX + tw + 11
+    end
+
+    -- 4 Header Utility Icons (Search, Sort, Storage, Settings)
+    local toolStartX = 306
+    for hi = 1, #lib.headerTools do
+        local tool = lib.headerTools[hi]
+        local ix = toolStartX + (hi - 1) * 23
+        local isToolFocused = isHeaderFocus and (lib.headerToolIdx == hi)
+        local showDot = (tool.id == "search" and hasFilter)
+        ui.drawHeaderToolIcon(tool.id, ix, 3, 20, 18, isToolFocused, showDot)
+    end
+    gfx.drawLine(0, 23, SCREEN_W, 23)
+
+    -- 2. SPLIT-PANE MAIN AREA (y = 24..215, Divider at x = 132)
+    local splitX = 132
+    local contentBottom = SCREEN_H - 24
+    gfx.drawLine(splitX, 23, splitX, contentBottom)
+
+    local focusedRow = ui.getFocusedLibraryRow()
+
+    -- 2A. LEFT LIVE COVER PREVIEW PANE (x = 0..131, width 132px)
+    if focusedRow and focusedRow.kind == "book" and focusedRow.book then
+        local b = focusedRow.book
+        local bState = state.books[b.title]
+        local isFin = ui.isBookFinished(b)
+        local pctRatio = isFin and 1 or (bState and max(0, min(1, bState.pct or 0)) or 0)
+        local pct = floor(pctRatio * 100)
+        local folderBadge = calibre.getBookFolder(b.title)
+
+        local covX, covY, covW, covH = 24, 32, 84, 118
+        if not (ui.openAnim.active and ui.openAnim.book == b) then
+            -- Crisp 2px offset shadow + 1px cover frame
+            gfx.setColor(gfx.kColorBlack)
+            gfx.fillRect(covX + 2, covY + 2, covW, covH)
+            gfx.setColor(gfx.kColorWhite)
+            gfx.fillRect(covX, covY, covW, covH)
+            gfx.setColor(gfx.kColorBlack)
+            gfx.drawRect(covX, covY, covW, covH)
+
+            local coverEntry = ui.getCoverImage(b, false)
+            if coverEntry and coverEntry.img then
+                coverEntry.img:draw(covX + 1, covY + 1)
+            else
+                local procImg = ui.getProceduralCoverImage(b, 82, 116, false)
+                if procImg then
+                    procImg:draw(covX + 1, covY + 1)
+                end
+            end
         end
 
-        local stageBottom = 175
-        local scrollY = evalTween(anim.shelfScrollY, now)
-        local activeScrollX = evalTween(anim.shelfScrollX, now)
-        local activeLift = floor(evalTween(anim.shelfLift, now) + 0.5)
-        local deferCovers = anim.shelfScrollX.active or anim.shelfScrollY.active
-        local cardW, cardH, gap, padX, rowPitchY = 68, 96, 12, 16, 132
-        local pitchX = cardW + gap
+        -- Progress bar (y = 156)
+        local barX, barY, barW = 20, 156, 92
+        if isFin or pct > 0 then
+            gfx.drawRect(barX, barY, barW, 5)
+            local fillW = max(3, floor((barW - 2) * pctRatio))
+            gfx.fillRect(barX + 1, barY + 1, fillW, 3)
+        else
+            gfx.drawLine(barX, barY + 2, barX + barW, barY + 2)
+        end
 
-        gfx.setClipRect(0, stageTop, SCREEN_W, stageBottom - stageTop)
-        for ri = 1, #rows do
-            local rowY = floor(stageTop + (ri - 1) * rowPitchY - scrollY)
-            if rowY + rowPitchY > stageTop and rowY < stageBottom then
-                local row = rows[ri]
-                local isActiveRow = (ri == activeRowIdx)
-                local rowBooks = row.books or {}
-                local rowTotal = row.totalCount or #rowBooks
-
-                -- Row Editorial Header (20px)
-                setUiMetaFont()
-                local hdrLabel = isActiveRow and ("*" .. sanitizeDisplayText(row.label) .. "*") or sanitizeDisplayText(row.label)
-                if not row.isNewFolder and not row.isStore then
-                    hdrLabel = hdrLabel .. " (" .. rowTotal .. ")"
-                end
-                local hdrMaxW = (ri == 1 and not hasFilter) and 144 or 280
-                gfx.drawTextInRect(hdrLabel, 14, rowY + 3, hdrMaxW, UI_META_H + 2, nil, "...")
-                if ri == 1 and not hasFilter then
-                    ui.drawFolioColophon(SCREEN_W / 2, rowY + 3, kTextAlignment.center, false)
-                end
-                if #rows > 1 then
-                    gfx.drawTextAligned(ri .. "/" .. #rows, SCREEN_W - 14, rowY + 3, kTextAlignment.right)
-                end
-
-                local shelfLedgeY = rowY + 124
-                if row.isNewFolder then
-                    -- "+ New Folder" creation card
-                    local fx, fy = padX, shelfLedgeY - cardH + 6
-                    gfx.setColor(gfx.kColorBlack)
-                    if isActiveRow then
-                        gfx.setLineWidth(2)
-                        gfx.drawRoundRect(fx, fy - 3, cardW, cardH - 10, 3)
-                        gfx.setLineWidth(1)
-                    else
-                        gfx.drawRect(fx, fy, cardW, cardH - 10)
-                    end
-                    setUiFont()
-                    gfx.drawTextAligned("*+*", fx + floor(cardW / 2), fy + 24, kTextAlignment.center)
-                    gfx.drawText("*Create a Custom Shelf*", fx + cardW + 14, fy + 22)
-                    setUiMetaFont()
-                    ui.drawRichText("Press [A] to name a new shelf.", fx + cardW + 14, fy + 44, kTextAlignment.left)
-                elseif row.isStore then
-                    -- Fixed-design Stores & Sync horizontal editorial card shelf (zero Wi-Fi overhead on Home)
-                    local cards = row.storeCards or ui.storeHubCards
-                    local rowSelIdx = isActiveRow and selectedBookIdx or (ui.shelfBookIndices[row.tabIdx] or 1)
-                    rowSelIdx = max(1, min(#cards, rowSelIdx))
-                    local rowScrollX = isActiveRow and activeScrollX or ui.computeShelfScrollX(rowSelIdx, #cards)
-                    for ci = 1, #cards do
-                        if not (isActiveRow and ci == rowSelIdx) then
-                            local bx = padX + (ci - 1) * pitchX - rowScrollX
-                            if bx + cardW > -6 and bx < SCREEN_W + 6 then
-                                ui.drawStoreHubCard(cards[ci], bx, shelfLedgeY - cardH - 3, cardW, cardH, false)
-                            end
-                        end
-                    end
-                    if isActiveRow and cards[rowSelIdx] then
-                        local bx = padX + (rowSelIdx - 1) * pitchX - rowScrollX
-                        ui.drawStoreHubCard(cards[rowSelIdx], bx, shelfLedgeY - cardH - 3 - activeLift, cardW, cardH, true)
-                    end
-                elseif #rowBooks == 0 then
-                    local builtInEmpty = (not hasFilter) and state.hideBuiltIn and row.tabIdx == 0
-                    gfx.drawRect(padX, shelfLedgeY - 68, cardW, 64)
-                    setUiMetaFont()
-                    gfx.drawTextAligned(builtInEmpty and "Hidden" or "Empty", padX + floor(cardW / 2), shelfLedgeY - 42, kTextAlignment.center)
-                    local emptyHint = hasFilter and "Press [B] to clear filter."
-                        or (builtInEmpty and "Built-in books are hidden.\nPress [A] to show built-in books."
-                        or "Hold [A] on a book to place it here.")
-                    ui.drawRichText(emptyHint, padX + cardW + 14, builtInEmpty and (shelfLedgeY - 50) or (shelfLedgeY - 42), kTextAlignment.left)
+        -- Status + shelf metadata below cover
+        setUiMetaFont()
+        local statusTxt = isFin and "Finished" or ((pct > 0) and (pct .. "% read") or (string.upper(sub(b.ext or ".epub", 2)) .. " · Unread"))
+        gfx.drawTextInRect("*" .. statusTxt .. "*", 6, 165, splitX - 12, UI_META_H + 2, nil, "...", kTextAlignment.center)
+        local subLine = b.author or b.subtitle or ""
+        if #subLine > 0 then
+            gfx.drawTextInRect(sanitizeDisplayText(subLine), 8, 181, splitX - 16, UI_META_H + 2, nil, "...", kTextAlignment.center)
+        end
+        if folderBadge then
+            gfx.drawTextInRect(sanitizeDisplayText(folderBadge), 8, 197, splitX - 16, UI_META_H + 2, nil, "...", kTextAlignment.center)
+        end
+        setUiFont()
+    elseif focusedRow and focusedRow.kind == "shelf" then
+        local previews = focusedRow.previewBooks or {}
+        if #previews > 0 then
+            -- 3-cover stacked shelf preview fan
+            local count = min(3, #previews)
+            for pi = count, 1, -1 do
+                local pb = previews[pi]
+                local fx = 24 + (pi - 1) * 14
+                local fy = 36 + (pi - 1) * 10
+                local fw, fh = 56, 80
+                gfx.setColor(gfx.kColorWhite)
+                gfx.fillRect(fx, fy, fw, fh)
+                gfx.setColor(gfx.kColorBlack)
+                gfx.drawRect(fx, fy, fw, fh)
+                local cEntry = ui.getCoverImage(pb, true)
+                if cEntry and cEntry.img then
+                    cEntry.img:drawScaled(fx + 1, fy + 1, (fw - 2) / max(1, cEntry.w or 82))
                 else
-                    local itemTotal = #rowBooks + (row.hasViewAll and 1 or 0)
-                    local rowSelIdx = isActiveRow and selectedBookIdx or (ui.shelfBookIndices[row.tabIdx] or 1)
-                    rowSelIdx = max(1, min(itemTotal, rowSelIdx))
-                    local rowScrollX = isActiveRow and activeScrollX or ui.computeShelfScrollX(rowSelIdx, itemTotal)
-
-                    -- O(1) visible card window (draws only 5-6 on-screen cards regardless of library size)
-                    local firstBi = max(1, floor((rowScrollX - padX - cardW - 6) / pitchX) + 1)
-                    local lastBi = min(itemTotal, ceil((rowScrollX + SCREEN_W + 6 - padX) / pitchX) + 1)
-                    for bi = firstBi, lastBi do
-                        if not (isActiveRow and bi == rowSelIdx) then
-                            local bx = padX + (bi - 1) * pitchX - rowScrollX
-                            if bx + cardW > -6 and bx < SCREEN_W + 6 then
-                                if bi <= #rowBooks then
-                                    local b = rowBooks[bi]
-                                    local bState = state.books[b.title]
-                                    local isFin = bState and (bState.finished or (bState.pct or 0) >= 0.995)
-                                    local pctRatio = isFin and 1 or (bState and max(0, min(1, bState.pct or 0)) or 0)
-                                    ui.drawBookCoverCard(b, bx, shelfLedgeY - cardH - 3, cardW, cardH, false, isFin, pctRatio, true)
-                                else
-                                    ui.drawViewAllCard(bx, shelfLedgeY - cardH - 3, cardW, cardH, rowTotal, false)
-                                end
-                            end
-                        end
-                    end
-
-                    if isActiveRow then
-                        local bx = padX + (rowSelIdx - 1) * pitchX - rowScrollX
-                        if rowSelIdx <= #rowBooks and rowBooks[rowSelIdx] then
-                            if not (ui.openAnim.active and ui.openAnim.book == rowBooks[rowSelIdx]) then
-                                local b = rowBooks[rowSelIdx]
-                                local bState = state.books[b.title]
-                                local isFin = bState and (bState.finished or (bState.pct or 0) >= 0.995)
-                                local pctRatio = isFin and 1 or (bState and max(0, min(1, bState.pct or 0)) or 0)
-                                ui.drawBookCoverCard(b, bx, shelfLedgeY - cardH - 3 - activeLift, cardW, cardH, true, isFin, pctRatio, deferCovers)
-                            end
-                        elseif row.hasViewAll and rowSelIdx == #rowBooks + 1 then
-                            ui.drawViewAllCard(bx, shelfLedgeY - cardH - 3 - activeLift, cardW, cardH, rowTotal, true)
-                        end
-                    end
+                    setUiMetaFont()
+                    gfx.drawTextInRect(sanitizeDisplayText(pb.title or ""), fx + 4, fy + 8, fw - 8, fh - 16, nil, "...", kTextAlignment.center)
                 end
-
-                -- Crisp 1-bit horizontal shelf ledge with underside shadow
-                gfx.setColor(gfx.kColorBlack)
-                gfx.fillRect(10, shelfLedgeY, SCREEN_W - 20, 2)
-                gfx.setDitherPattern(0.5, gfx.image.kDitherTypeBayer4x4)
-                gfx.fillRect(14, shelfLedgeY + 2, SCREEN_W - 28, 1)
-                gfx.setColor(gfx.kColorBlack)
-            end
-        end
-        gfx.clearClipRect()
-
-        -- Bottom 40px Editorial Caption Bar for Focused Item
-        gfx.setColor(gfx.kColorBlack)
-        gfx.drawLine(0, stageBottom, SCREEN_W, stageBottom)
-        if activeRow and activeRow.isNewFolder then
-            setUiFont()
-            gfx.drawText("*+ New Custom Shelf*", 12, stageBottom + 4)
-            setUiMetaFont()
-            ui.drawRichText("Press [A] to create a new shelf row.", 12, stageBottom + 23, kTextAlignment.left)
-            setUiFont()
-        elseif activeRow and activeRow.isStore then
-            local cards = activeRow.storeCards or ui.storeHubCards
-            local cIdx = max(1, min(#cards, selectedBookIdx or 1))
-            local selCard = cards[cIdx]
-            setUiFont()
-            gfx.drawTextInRect("*" .. sanitizeDisplayText((selCard and selCard.title) or "Stores & Sync") .. "*", 12, stageBottom + 3, SCREEN_W - 76, UI_FONT_H + 2, nil, "...")
-            setUiMetaFont()
-            gfx.drawTextAligned(cIdx .. "/" .. #cards, SCREEN_W - 12, stageBottom + 5, kTextAlignment.right)
-            gfx.drawTextInRect(sanitizeDisplayText((selCard and selCard.subtitle) or ""), 12, stageBottom + 23, SCREEN_W - 24, UI_META_H + 2, nil, "...")
-            setUiFont()
-        elseif activeRow and ui.isViewAllSelected(activeRow, selectedBookIdx) then
-            local totalCount = activeRow.totalCount or #visibleBooks
-            setUiFont()
-            gfx.drawTextInRect("*View All · " .. sanitizeDisplayText(activeRow.label) .. " (" .. totalCount .. ")*", 12, stageBottom + 3, SCREEN_W - 24, UI_FONT_H + 2, nil, "...")
-            setUiMetaFont()
-            ui.drawRichText("Press [A] to open the full fast catalogue list.", 12, stageBottom + 23, kTextAlignment.left)
-            setUiFont()
-        elseif visibleBooks[selectedBookIdx] then
-            local selBook = visibleBooks[selectedBookIdx]
-            local bState = state.books[selBook.title]
-            local isFin = bState and (bState.finished or (bState.pct or 0) >= 0.995)
-            local pctRatio = isFin and 1 or (bState and max(0, min(1, bState.pct or 0)) or 0)
-            local pct = floor(pctRatio * 100)
-            local hasProgress = isFin or pct > 0
-            local folderBadge = calibre.getBookFolder(selBook.title)
-
-            local metaParts = {}
-            if selBook.subtitle and #selBook.subtitle > 0 then insert(metaParts, selBook.subtitle) end
-            if isFin then
-                insert(metaParts, "Done")
-            elseif pct > 0 then
-                insert(metaParts, pct .. "%")
-            else
-                insert(metaParts, string.upper(sub(selBook.ext or ".pdb", 2)))
-            end
-            if folderBadge and currentTabIdx <= 0 then
-                insert(metaParts, folderBadge)
-            end
-
-            local rowTotalCount = (activeRow and activeRow.totalCount) or #visibleBooks
-            setUiFont()
-            gfx.drawTextInRect("*" .. selBook.title .. "*", 12, stageBottom + 3, SCREEN_W - 76, UI_FONT_H + 2, nil, "...")
-            setUiMetaFont()
-            gfx.drawTextAligned(selectedBookIdx .. "/" .. rowTotalCount, SCREEN_W - 12, stageBottom + 5, kTextAlignment.right)
-            local metaW = hasProgress and (SCREEN_W - 104) or (SCREEN_W - 24)
-            gfx.drawTextInRect(table.concat(metaParts, " · "), 12, stageBottom + 23, metaW, UI_META_H + 2, nil, "...")
-            setUiFont()
-
-            if hasProgress then
-                local barW = 72
-                local barX = SCREEN_W - 12 - barW
-                local barY = stageBottom + 29
-                gfx.drawLine(barX, barY + 1, barX + barW, barY + 1)
-                gfx.fillRect(barX, barY, max(4, floor(barW * pctRatio)), 3)
             end
         else
+            gfx.drawRoundRect(26, 38, 80, 108, 4)
             setUiMetaFont()
-            local emptyBarMsg = ((not hasFilter) and state.hideBuiltIn and currentTabIdx == 0)
-                and "Built-in books hidden · Press [A] to show"
-                or "Empty shelf · Press [U/D] to browse shelves"
-            ui.drawRichText(emptyBarMsg, 12, stageBottom + 13, kTextAlignment.left)
-            setUiFont()
+            gfx.drawTextAligned("Empty", 66, 84, kTextAlignment.center)
         end
+        setUiFont()
+        gfx.drawTextInRect("*" .. sanitizeDisplayText(focusedRow.label) .. "*", 8, 156, splitX - 16, UI_FONT_H + 2, nil, "...", kTextAlignment.center)
+        setUiMetaFont()
+        local cnt = focusedRow.count or 0
+        gfx.drawTextAligned(cnt .. (cnt == 1 and " book" or " books"), 66, 178, kTextAlignment.center)
+        ui.drawRichText("[A] Open Shelf", 66, 195, kTextAlignment.center)
+        setUiFont()
+    elseif focusedRow and focusedRow.kind == "new-shelf" then
+        gfx.drawRoundRect(24, 34, 84, 114, 4)
+        gfx.fillRect(65, 76, 3, 28)
+        gfx.fillRect(52, 89, 29, 3)
+        setUiFont()
+        gfx.drawTextAligned("*New Shelf*", 66, 158, kTextAlignment.center)
+        setUiMetaFont()
+        gfx.drawTextInRect("Organise books by topic or mood.", 10, 178, splitX - 20, 32, nil, "...", kTextAlignment.center)
+        setUiFont()
+    elseif focusedRow and focusedRow.kind == "store-card" and focusedRow.card then
+        ui.drawStoreHubCard(focusedRow.card, 32, 34, 68, 96, true)
+        setUiFont()
+        gfx.drawTextInRect("*" .. sanitizeDisplayText(focusedRow.card.title or "") .. "*", 8, 138, splitX - 16, UI_FONT_H + 2, nil, "...", kTextAlignment.center)
+        setUiMetaFont()
+        gfx.drawTextInRect(sanitizeDisplayText(focusedRow.card.subtitle or ""), 8, 158, splitX - 16, 52, nil, "...", kTextAlignment.center)
+        setUiFont()
     else
-        -- Compact List View: 30px Minimalist Editorial Tab Bar + 4 Dense Text Rows
-        local tabs, activeTab = computeTabLayout()
-        if not anim.tabInit then
-            anim.tabInit = true
-            snapTween(anim.tabX, activeTab.drawX)
-            snapTween(anim.tabW, activeTab.w)
-        end
+        ui.drawFolioColophon(66, 84, kTextAlignment.center, true)
+        setUiMetaFont()
+        gfx.drawTextAligned("Library", 66, 112, kTextAlignment.center)
+        setUiFont()
+    end
 
-        gfx.setColor(gfx.kColorBlack)
-        for i = 1, #tabs do
-            local t = tabs[i]
-            if t.drawX + t.w > 0 and t.drawX < SCREEN_W then
-                local label = (t.idx == currentTabIdx) and ("*" .. t.label .. "*") or t.label
-                gfx.drawText(label, t.drawX + 6, 5)
-            end
-        end
+    -- 2B. RIGHT SCROLLABLE LIST PANE (x = 133..399, width 267px)
+    local rightX = splitX + 1
+    local rightW = SCREEN_W - rightX
 
-        local pillX = floor(evalTween(anim.tabX, now))
-        local pillW = floor(evalTween(anim.tabW, now))
-        gfx.setColor(gfx.kColorXOR)
-        gfx.fillRoundRect(pillX, 4, pillW, 22, 4)
-        gfx.setColor(gfx.kColorBlack)
-        gfx.drawLine(0, 30, SCREEN_W, 30)
-
-        if hasFilter and currentTabIdx ~= ui.TAB_STORES_HUB then
+    if hasStrip then
+        if hasToast then
+            gfx.setColor(gfx.kColorBlack)
+            gfx.fillRect(rightX, 24, rightW, 18)
+            gfx.setImageDrawMode(gfx.kDrawModeInverted)
             setUiMetaFont()
-            gfx.drawTextInRect('Filter: "' .. sanitizeDisplayText(ui.libFilter) .. '" (' .. #visibleBooks .. ')', 12, 33, 286, UI_META_H + 2, nil, "...")
-            ui.drawRichText("[B] Clear", SCREEN_W - 12, 33, kTextAlignment.right)
-            gfx.drawLine(12, 48, SCREEN_W - 12, 48)
+            gfx.drawTextAligned("*" .. sanitizeDisplayText(lib.sortToast) .. "*", rightX + floor(rightW / 2), 26, kTextAlignment.center)
+            gfx.setImageDrawMode(gfx.kDrawModeCopy)
+            setUiFont()
+        elseif isDrilled then
+            local drillLabel = (lib.drill.kind == "custom") and (lib.drill.name or "Shelf")
+                or (lib.drill.kind == "reading" and "Reading")
+                or (lib.drill.kind == "unread" and "Unread")
+                or "Finished"
+            setUiMetaFont()
+            gfx.drawTextInRect("< Shelves / *" .. sanitizeDisplayText(drillLabel) .. "*", rightX + 6, 26, rightW - 64, UI_META_H + 2, nil, "...")
+            ui.drawRichText("[B] Back", SCREEN_W - 6, 26, kTextAlignment.right)
+            gfx.drawLine(rightX, 41, SCREEN_W, 41)
+            setUiFont()
+        elseif hasFilter then
+            setUiMetaFont()
+            gfx.drawTextInRect('"' .. sanitizeDisplayText(ui.libFilter) .. '" (' .. #rows .. ')', rightX + 6, 26, rightW - 68, UI_META_H + 2, nil, "...")
+            ui.drawRichText("[B] Clear", SCREEN_W - 6, 26, kTextAlignment.right)
+            gfx.drawLine(rightX, 41, SCREEN_W, 41)
             setUiFont()
         end
+    end
 
-        if currentTabIdx == ui.TAB_STORES_HUB then
-            -- 4-Row Editorial Stores & Sync List (full parity with Home Stores & Sync shelf)
-            local cards = ui.storeHubCards or {}
-            local endIdx = min(#cards, libScrollTop + LIB_VISIBLE_ROWS - 1)
-            local rowH = 40
-            local rowPitch = 44
-            local yStart = 35
+    local visCount = hasStrip and 4 or 5
+    local listTop = hasStrip and 43 or 26
+    local rowPitch = hasStrip and 42 or 37
+    local rowH = hasStrip and 40 or 35
 
-            for i = libScrollTop, endIdx do
-                local vis = i - libScrollTop
-                local y = yStart + vis * rowPitch
-                local card = cards[i]
-                local isSel = (i == selectedBookIdx)
-                local badge = card.available and (card.badge or "Open") or "Soon"
-                local rw = uiMetaFont:getTextWidth(badge)
+    if #rows == 0 then
+        local builtInHidden = (not hasFilter) and state.hideBuiltIn and (lib.tab == "home" or lib.tab == "library")
+        setUiFont()
+        local emptyTitle = hasFilter and "No matching books"
+            or (builtInHidden and "Built-in books hidden"
+            or (isDrilled and "Shelf is empty" or "No books yet"))
+        gfx.drawTextAligned("*" .. emptyTitle .. "*", rightX + floor(rightW / 2), 92, kTextAlignment.center)
+        setUiMetaFont()
+        local emptyHint = hasFilter and "Press [B] to clear search."
+            or (builtInHidden and "Press [A] to show built-in books."
+            or (isDrilled and "Hold [A] on a book to add it here." or "Open Get Books tab or copy EPUBs to books/"))
+        ui.drawRichText(emptyHint, rightX + floor(rightW / 2), 116, kTextAlignment.center)
+        setUiFont()
+    else
+        local scrollTop = max(1, min(libScrollTop, max(1, #rows - visCount + 1)))
+        local endIdx = min(#rows, scrollTop + visCount - 1)
+        local rowLeft = rightX + 4
+        local rowW = rightW - 13
 
-                setUiFont()
-                gfx.drawTextInRect(
-                    isSel and ("*" .. sanitizeDisplayText(card.title) .. "*") or sanitizeDisplayText(card.title),
-                    18,
-                    y + 2,
-                    SCREEN_W - 52 - rw,
-                    UI_FONT_H + 2,
-                    nil,
-                    "...",
-                    kTextAlignment.left
-                )
-                setUiMetaFont()
-                gfx.drawTextAligned(badge, SCREEN_W - 22, y + 4, kTextAlignment.right)
-                gfx.drawTextInRect(
-                    sanitizeDisplayText(card.subtitle or ""),
-                    18,
-                    y + 20,
-                    SCREEN_W - 44,
-                    UI_META_H + 2,
-                    nil,
-                    "...",
-                    kTextAlignment.left
-                )
-                setUiFont()
+        for i = scrollTop, endIdx do
+            local vis = i - scrollTop
+            local y = listTop + vis * rowPitch
+            local r = rows[i]
+            local isSel = (not isHeaderFocus) and (i == selectedBookIdx)
 
-                if vis < LIB_VISIBLE_ROWS - 1 and i < #cards then
-                    gfx.drawLine(14, y + rowH + 2, SCREEN_W - 18, y + rowH + 2)
-                end
+            local titleStr = ""
+            local subStr = ""
+            local rightBadge = ""
+
+            if r.kind == "book" and r.book then
+                local b = r.book
+                local bState = state.books[b.title]
+                local isFin = ui.isBookFinished(b)
+                local pct = isFin and 100 or floor((bState and max(0, min(1, bState.pct or 0)) or 0) * 100)
+                titleStr = sanitizeDisplayText(b.title or "")
+                subStr = sanitizeDisplayText(b.author or b.subtitle or "")
+                rightBadge = isFin and "Done" or ((pct > 0) and (pct .. "%") or string.upper(sub(b.ext or ".pdb", 2)))
+            elseif r.kind == "shelf" then
+                titleStr = sanitizeDisplayText(r.label or "Shelf")
+                subStr = sanitizeDisplayText(r.subtitle or "")
+                rightBadge = tostring(r.count or 0) .. " >"
+            elseif r.kind == "new-shelf" then
+                titleStr = sanitizeDisplayText(r.label or "+ New Shelf")
+                subStr = sanitizeDisplayText(r.subtitle or "Create a custom shelf")
+                rightBadge = "+"
+            elseif r.kind == "store-card" and r.card then
+                titleStr = sanitizeDisplayText(r.card.title or "")
+                subStr = sanitizeDisplayText(r.card.subtitle or "")
+                rightBadge = sanitizeDisplayText(r.card.badge or "Open")
             end
 
-            if #cards > 0 then
-                local selY = floor(evalTween(anim.libSelY, now))
-                gfx.setColor(gfx.kColorXOR)
-                gfx.fillRoundRect(10, selY, SCREEN_W - 24, rowH, 5)
-                gfx.setColor(gfx.kColorBlack)
-            end
-
-            ui.drawScrollBar(SCREEN_W - 8, yStart + 2, 162, #cards, LIB_VISIBLE_ROWS, libScrollTop)
-        elseif currentTabIdx == #state.folders + 1 then
-            gfx.drawTextAligned("*Create a Custom Shelf*", SCREEN_W / 2, 90, kTextAlignment.center)
-            setUiMetaFont()
-            ui.drawRichText("Press [A] to name a new folder.", SCREEN_W / 2, 118, kTextAlignment.center)
-            setUiFont()
-        elseif #visibleBooks == 0 then
-            local builtInEmpty = (not hasFilter) and state.hideBuiltIn and currentTabIdx == 0
-            local emptyMsg
-            if hasFilter then
-                emptyMsg = 'No books match "' .. sanitizeDisplayText(ui.libFilter) .. '".'
-            elseif builtInEmpty then
-                emptyMsg = "Built-in books are hidden."
-            elseif currentTabIdx == -1 then
-                emptyMsg = "No books in progress yet."
-            else
-                emptyMsg = "No books in this shelf yet."
-            end
-            gfx.drawTextAligned(emptyMsg, SCREEN_W / 2, 92, kTextAlignment.center)
-            setUiMetaFont()
-            local subMsg = hasFilter and "Press [B] to clear the library filter."
-                or (builtInEmpty and "Copy books into books/ or press [A] to show built-in."
-                or "Copy .pdb, .epub, .xtc, or .txt into books/")
-            ui.drawRichText(subMsg, SCREEN_W / 2, 120, kTextAlignment.center)
-            setUiFont()
-        else
-            -- 4-Row Roomy Compact List View with Inline Reading Progress Bars
-        local endIdx = min(#visibleBooks, libScrollTop + LIB_VISIBLE_ROWS - 1)
-        local rowH = hasFilter and 36 or 40
-        local rowPitch = hasFilter and 40 or 44
-        local yStart = hasFilter and 52 or 35
-        local barW = SCREEN_W - 44
-
-        for i = libScrollTop, endIdx do
-            local vis = i - libScrollTop
-            local y = yStart + vis * rowPitch
-            local b = visibleBooks[i]
-            local bState = state.books[b.title]
-            local isFinished = bState and (bState.finished or (bState.pct or 0) >= 0.995)
-            local pctRatio = isFinished and 1 or (bState and max(0, min(1, bState.pct or 0)) or 0)
-            local pct = floor(pctRatio * 100)
-            local folderBadge = calibre.getBookFolder(b.title)
-            local isSel = (i == selectedBookIdx)
-            local hasSubtitle = (b.subtitle ~= nil and #b.subtitle > 0)
-
-            local rightLabel = isFinished and "Done" or ((pct > 0) and (pct .. "%") or sub(b.ext, 2))
-            if folderBadge and currentTabIdx <= 0 then
-                rightLabel = folderBadge .. " · " .. rightLabel
-            end
-            local rw = uiMetaFont:getTextWidth(rightLabel)
-            local hasProgress = isFinished or pct > 0
-            local ty, rty, subY, barY
-            if hasSubtitle then
-                ty = hasProgress and (y + 1) or (y + 2)
-                rty = ty + 2
-                subY = hasProgress and (y + 18) or (y + 20)
-                barY = y + rowH - 5
-            else
-                ty = hasProgress and (y + 4) or (y + floor((rowH - UI_FONT_H) / 2))
-                rty = hasProgress and (y + 6) or (y + floor((rowH - UI_META_H) / 2))
-                barY = y + rowH - 8
-            end
-
+            local rw = uiMetaFont:getTextWidth(rightBadge)
+            local titleMaxW = max(60, rowW - rw - 16)
             setUiFont()
             gfx.drawTextInRect(
-                isSel and ("*" .. b.title .. "*") or b.title,
-                18,
-                ty,
-                SCREEN_W - 50 - rw,
-                UI_FONT_H + 2,
+                isSel and ("*" .. titleStr .. "*") or titleStr,
+                rowLeft + 4,
+                y + 1,
+                titleMaxW,
+                UI_FONT_H + 1,
                 nil,
                 "...",
                 kTextAlignment.left
             )
             setUiMetaFont()
-            gfx.drawTextAligned(rightLabel, SCREEN_W - 22, rty, kTextAlignment.right)
-            if hasSubtitle then
-                gfx.drawTextInRect(
-                    b.subtitle,
-                    18,
-                    subY,
-                    SCREEN_W - 44,
-                    UI_META_H + 2,
-                    nil,
-                    "...",
-                    kTextAlignment.left
-                )
+            gfx.drawTextAligned(rightBadge, rowLeft + rowW - 4, y + 3, kTextAlignment.right)
+            if #subStr > 0 then
+                gfx.drawTextInRect(subStr, rowLeft + 4, y + 19, rowW - 10, UI_META_H + 1, nil, "...", kTextAlignment.left)
             end
             setUiFont()
 
-            if hasProgress then
-                gfx.drawLine(18, barY + 1, 18 + barW, barY + 1)
-                gfx.fillRect(18, barY, max(4, floor(barW * pctRatio)), 3)
-            end
-
-            if vis < LIB_VISIBLE_ROWS - 1 and i < #visibleBooks then
-                gfx.drawLine(14, y + rowH + 2, SCREEN_W - 18, y + rowH + 2)
+            if vis < visCount - 1 and i < #rows then
+                gfx.drawLine(rowLeft + 2, y + rowH + 1, rowLeft + rowW - 2, y + rowH + 1)
             end
         end
 
-        local selY = hasFilter
-            and (yStart + (selectedBookIdx - libScrollTop) * rowPitch)
-            or floor(evalTween(anim.libSelY, now))
-        gfx.setColor(gfx.kColorXOR)
-        gfx.fillRoundRect(10, selY, SCREEN_W - 24, rowH, 5)
-        gfx.setColor(gfx.kColorBlack)
+        if not isHeaderFocus then
+            local selY = floor(evalTween(anim.libSelY, now))
+            gfx.setColor(gfx.kColorXOR)
+            gfx.fillRoundRect(rowLeft, selY, rowW, rowH, 4)
+            gfx.setColor(gfx.kColorBlack)
+        end
 
-        ui.drawScrollBar(SCREEN_W - 8, yStart + 2, 162, #visibleBooks, LIB_VISIBLE_ROWS, libScrollTop)
+        if #rows > visCount then
+            ui.drawScrollBar(SCREEN_W - 6, listTop + 2, (visCount * rowPitch) - 6, #rows, visCount, scrollTop)
         end
     end
 
+    -- 3. BOTTOM HARDWARE CONTROL BAR (y = 216..239)
     local bottomHint
-    if hasFilter then
-        bottomHint = "[A] Open · Hold [A] Options · [B] Clear Filter"
-    elseif isShelfMode then
-        local curRow = ui.getActiveShelfRow and ui.getActiveShelfRow() or nil
-        if curRow and curRow.isStore then
-            bottomHint = "[A] Open · [L/R] Services · [U/D] Shelves · [B] List"
-        elseif curRow and ui.isViewAllSelected(curRow, selectedBookIdx) then
-            bottomHint = "[A] View Full List · [L/R] Books · [U/D] Shelves"
-        else
-            bottomHint = "[A] Open · [L/R] Books · [U/D] Shelves · [B] List"
-        end
-    elseif currentTabIdx == ui.TAB_STORES_HUB then
-        bottomHint = "[A] Open · [B] Home · [L/R] Tab"
+    if isHeaderFocus then
+        local tool = lib.headerTools[lib.headerToolIdx]
+        local toolName = tool and tool.label or "Tool"
+        bottomHint = "[A] " .. toolName .. " · [L/R] Tools · [D/B] List"
+    elseif isDrilled then
+        bottomHint = "[A] Open · Hold [A] Options · [B] Shelves"
+    elseif hasFilter then
+        bottomHint = "[A] Open · Hold [A] Options · [B] Clear"
+    elseif lib.tab == "shelves" then
+        bottomHint = "[A] Open Shelf · [U/D] Scroll · [L/R] Tabs"
+    elseif lib.tab == "stores" then
+        bottomHint = "[A] Open · [U/D] Scroll · [L/R] Tabs"
     else
-        bottomHint = "[A] Open · Hold [A] Options · [B] Home · [L/R] Tab"
+        bottomHint = "[A] Open · Hold [A] Options · [L/R] Tabs"
     end
     ui.drawBottomHint(bottomHint)
 
-    if activeModal == MODAL_FOLDER and visibleBooks[selectedBookIdx] then
+    if activeModal == MODAL_FOLDER and ui.getFocusedLibraryBook() then
         ui.drawFolderModal(now)
     elseif activeModal == ui.MODAL_STORAGE then
         ui.drawStorageModal(now)
@@ -9491,7 +9699,7 @@ function ui.moveNavSelection(nextRow, listLen)
 end
 
 function ui.moveFolderSelection(nextRow)
-    local targetBook = visibleBooks[selectedBookIdx]
+    local targetBook = ui.getFocusedLibraryBook()
     local totalRows = max(1, #ui.getBookOptionRows(targetBook))
     local prevScroll = folderScrollTop
     folderSelectedRow = max(1, min(totalRows, nextRow))
@@ -9525,19 +9733,16 @@ function pd.update()
         end
     end
 
+    if scene == SCENE_LIBRARY and ui.lib and ui.lib.sortToast and now >= (ui.lib.sortToastUntil or 0) then
+        ui.lib.sortToast = nil
+        syncLibrarySelection(false)
+        isDirty = true
+    end
+
     if scene == SCENE_LIBRARY and activeModal == MODAL_NONE and isHoldingA and not aHoldTriggered then
         if now - aHoldStart >= 600 then
             aHoldTriggered = true
-            local canHoldBook = (currentTabIdx ~= ui.TAB_STORES_HUB)
-                and (currentTabIdx <= #state.folders)
-                and (visibleBooks[selectedBookIdx] ~= nil)
-            if canHoldBook and state.libViewMode ~= "list" then
-                local activeRow = ui.getActiveShelfRow and ui.getActiveShelfRow() or nil
-                if activeRow and (activeRow.isStore or activeRow.isNewFolder or ui.isViewAllSelected(activeRow, selectedBookIdx)) then
-                    canHoldBook = false
-                end
-            end
-            if canHoldBook then
+            if ui.lib.focusZone == "list" and ui.getFocusedLibraryBook() ~= nil then
                 folderSelectedRow = 1
                 folderScrollTop = 1
                 openModal(MODAL_FOLDER)
@@ -9560,42 +9765,53 @@ function pd.update()
         indexProgress.total = max(1, total)
         indexProgress.phase = phase or (((not done) and curr >= total) and "finalizing" or "chapters")
 
-        gfx.clear(gfx.kColorWhite)
-        setUiFont()
-        local heading = "*Indexing EPUB*"
-        local subLabel = format("Chapter %d of %d", min(indexProgress.curr, indexProgress.total), indexProgress.total)
-        if done or indexProgress.phase == "done" then
-            heading = "*Opening Book*"
-            subLabel = "Ready"
-        elseif indexProgress.phase == "cover" then
-            heading = "*Extracting Cover*"
-            subLabel = "Preparing cover thumbnail"
-        elseif indexProgress.phase == "notes" then
-            heading = "*Resolving Footnotes*"
-            subLabel = format("Note section %d of %d", min(indexProgress.curr, indexProgress.total), indexProgress.total)
-        elseif indexProgress.phase == "images" then
-            heading = "*Processing Images*"
-            subLabel = format("Image %d of %d", min(indexProgress.curr, indexProgress.total), indexProgress.total)
-        elseif indexProgress.phase == "finalizing" then
-            heading = "*Finalising Book*"
-            local pct = floor((min(indexProgress.curr, indexProgress.total) / indexProgress.total) * 100)
-            subLabel = format("Saving book (%d%%)", pct)
+        local needsDraw = done
+            or (indexProgress.phase ~= indexProgress.lastDrawnPhase)
+            or (indexProgress.curr ~= indexProgress.lastDrawnCurr)
+            or (indexProgress.total ~= indexProgress.lastDrawnTotal)
+
+        if needsDraw then
+            indexProgress.lastDrawnPhase = indexProgress.phase
+            indexProgress.lastDrawnCurr = indexProgress.curr
+            indexProgress.lastDrawnTotal = indexProgress.total
+
+            gfx.clear(gfx.kColorWhite)
+            setUiFont()
+            local heading = "*Indexing EPUB*"
+            local subLabel = format("Chapter %d of %d", min(indexProgress.curr, indexProgress.total), indexProgress.total)
+            if done or indexProgress.phase == "done" then
+                heading = "*Opening Book*"
+                subLabel = "Ready"
+            elseif indexProgress.phase == "cover" then
+                heading = "*Extracting Cover*"
+                subLabel = "Preparing cover thumbnail"
+            elseif indexProgress.phase == "notes" then
+                heading = "*Resolving Footnotes*"
+                subLabel = format("Note section %d of %d", min(indexProgress.curr, indexProgress.total), indexProgress.total)
+            elseif indexProgress.phase == "images" then
+                heading = "*Processing Images*"
+                subLabel = format("Image %d of %d", min(indexProgress.curr, indexProgress.total), indexProgress.total)
+            elseif indexProgress.phase == "finalizing" then
+                heading = "*Finalising Book*"
+                local pct = floor((min(indexProgress.curr, indexProgress.total) / indexProgress.total) * 100)
+                subLabel = format("Saving book (%d%%)", pct)
+            end
+
+            ui.drawFolioColophon(SCREEN_W / 2, 26, kTextAlignment.center, false)
+            setUiFont()
+            gfx.drawTextAligned(heading, SCREEN_W / 2, 70, kTextAlignment.center)
+            gfx.drawTextInRect(indexingBook.book.title, 32, 100, 336, 26, nil, "...", kTextAlignment.center)
+
+            local barW = 268
+            local barX = (SCREEN_W - barW) / 2
+            gfx.drawRoundRect(barX, 138, barW, 16, 4)
+            local fillW = floor((min(indexProgress.curr, indexProgress.total) / indexProgress.total) * (barW - 4))
+            if fillW > 0 then gfx.fillRoundRect(barX + 2, 140, fillW, 12, 3) end
+
+            setUiMetaFont()
+            gfx.drawTextAligned(subLabel, SCREEN_W / 2, 164, kTextAlignment.center)
+            setUiFont()
         end
-
-        ui.drawFolioColophon(SCREEN_W / 2, 26, kTextAlignment.center, false)
-        setUiFont()
-        gfx.drawTextAligned(heading, SCREEN_W / 2, 70, kTextAlignment.center)
-        gfx.drawTextInRect(indexingBook.book.title, 32, 100, 336, 26, nil, "...", kTextAlignment.center)
-
-        local barW = 268
-        local barX = (SCREEN_W - barW) / 2
-        gfx.drawRoundRect(barX, 138, barW, 16, 4)
-        local fillW = floor((min(indexProgress.curr, indexProgress.total) / indexProgress.total) * (barW - 4))
-        if fillW > 0 then gfx.fillRoundRect(barX + 2, 140, fillW, 12, 3) end
-
-        setUiMetaFont()
-        gfx.drawTextAligned(subLabel, SCREEN_W / 2, 164, kTextAlignment.center)
-        setUiFont()
 
         if done then
             if pd.file.exists(indexingBook.cachePath) then
@@ -9797,7 +10013,7 @@ function pd.AButtonDown()
             return
         end
         if activeModal == MODAL_FOLDER then
-            local targetBook = visibleBooks[selectedBookIdx]
+            local targetBook = ui.getFocusedLibraryBook()
             if targetBook then
                 local rows = ui.getBookOptionRows(targetBook)
                 local chosen = rows[folderSelectedRow]
@@ -9865,35 +10081,42 @@ function pd.AButtonDown()
             closeModal()
             return
         end
-        if currentTabIdx == ui.TAB_STORES_HUB then
-            local cards = ui.storeHubCards
-            local cIdx = max(1, min(#cards, selectedBookIdx or 1))
-            ui.activateStoreHubCard(cards[cIdx])
+        if ui.lib.focusZone == "header" then
+            local tool = ui.lib.headerTools[ui.lib.headerToolIdx]
+            if tool then
+                ui.activateHeaderTool(tool.id, true)
+            end
             return
         end
-        if state.libViewMode ~= "list" then
-            local activeRow = ui.getActiveShelfRow and ui.getActiveShelfRow() or nil
-            if activeRow and ui.isViewAllSelected(activeRow, selectedBookIdx) then
-                ui.openListForShelf(activeRow.viewAllTargetTabIdx)
-                return
+        local rows = ui.lib.rows or {}
+        if #rows == 0 then
+            if state.hideBuiltIn and (ui.lib.tab == "home" or ui.lib.tab == "library") and (not ui.libFilter or #ui.libFilter == 0) then
+                state.hideBuiltIn = false
+                flushStateToDisk()
+                refreshVisibleBooks()
             end
+            return
         end
-        if currentTabIdx == #state.folders + 1 then
+        local focused = ui.getFocusedLibraryRow()
+        if not focused then return end
+        if focused.kind == "store-card" and focused.card then
+            ui.activateStoreHubCard(focused.card)
+            return
+        elseif focused.kind == "shelf" and focused.target then
+            ui.lib.drill = focused.target
+            ui.lib.drillSel = 1
+            libScrollTop = 1
+            refreshVisibleBooks()
+            return
+        elseif focused.kind == "new-shelf" then
             promptCreateFolder()
             return
         end
-        if #visibleBooks == 0 and state.hideBuiltIn and currentTabIdx == 0 and (not ui.libFilter or #ui.libFilter == 0) then
-            state.hideBuiltIn = false
-            flushStateToDisk()
-            refreshVisibleBooks()
-            return
+        if focused.kind == "book" and focused.book then
+            aHoldStart = pd.getCurrentTimeMilliseconds()
+            isHoldingA = true
+            aHoldTriggered = false
         end
-        if #visibleBooks == 0 then
-            return
-        end
-        aHoldStart = pd.getCurrentTimeMilliseconds()
-        isHoldingA = true
-        aHoldTriggered = false
     elseif scene == SCENE_READER then
         if activeModal == MODAL_NAV then
             if ui.search.scanning then return end
@@ -9923,12 +10146,15 @@ function pd.AButtonUp()
     if pd.keyboard.isVisible() then return end
     if scene == SCENE_LIBRARY and isHoldingA then
         isHoldingA = false
-        if activeModal == MODAL_NONE and not aHoldTriggered and currentTabIdx ~= ui.TAB_STORES_HUB and visibleBooks[selectedBookIdx] then
-            if state.libViewMode ~= "list" and not ui.openAnim.active then
-                ui.startBookOpenAnim(visibleBooks[selectedBookIdx])
-            else
-                ui.openAnim.active = false
-                openBook(visibleBooks[selectedBookIdx])
+        if activeModal == MODAL_NONE and not aHoldTriggered and ui.lib.focusZone == "list" then
+            local target = ui.getFocusedLibraryBook()
+            if target then
+                if not ui.openAnim.active then
+                    ui.startBookOpenAnim(target)
+                else
+                    ui.openAnim.active = false
+                    openBook(target)
+                end
             end
         end
     end
@@ -9990,12 +10216,17 @@ function pd.BButtonDown()
         return
     end
     if scene == SCENE_LIBRARY then
-        if ui.libFilter ~= "" then
+        if ui.lib.focusZone == "header" then
+            ui.lib.focusZone = "list"
+            wakeDisplay()
+        elseif ui.lib.tab == "shelves" and ui.lib.drill then
+            ui.lib.drill = nil
+            libScrollTop = 1
+            refreshVisibleBooks()
+        elseif ui.libFilter ~= "" then
             ui.libFilter = ""
             refreshVisibleBooks()
             setupMenus()
-        else
-            ui.toggleLibraryViewMode()
         end
         return
     end
@@ -10062,16 +10293,17 @@ function pd.upButtonDown()
                 ui.moveStorageSelection(((st.selectedRow - 2) % #st.rows) + 1)
             end
         elseif activeModal == MODAL_FOLDER then
-            local totalRows = #ui.getBookOptionRows(visibleBooks[selectedBookIdx])
+            local totalRows = #ui.getBookOptionRows(ui.getFocusedLibraryBook())
             if totalRows > 0 then
                 ui.moveFolderSelection(((folderSelectedRow - 2) % totalRows) + 1)
             end
-        elseif state.libViewMode ~= "list" then
-            ui.selectShelfRow(ui.getActiveShelfRowIndex() - 1)
-        else
-            local listTotal = (currentTabIdx == ui.TAB_STORES_HUB) and #(ui.storeHubCards or {}) or #visibleBooks
-            if listTotal > 0 then
-                selectedBookIdx = ((selectedBookIdx - 2) % listTotal) + 1
+        elseif ui.lib.focusZone == "list" then
+            local listTotal = #(ui.lib.rows or {})
+            if listTotal == 0 or selectedBookIdx <= 1 then
+                ui.lib.focusZone = "header"
+                wakeDisplay()
+            else
+                selectedBookIdx = selectedBookIdx - 1
                 syncLibrarySelection(true)
             end
         end
@@ -10134,16 +10366,17 @@ function pd.downButtonDown()
                 ui.moveStorageSelection((st.selectedRow % #st.rows) + 1)
             end
         elseif activeModal == MODAL_FOLDER then
-            local totalRows = #ui.getBookOptionRows(visibleBooks[selectedBookIdx])
+            local totalRows = #ui.getBookOptionRows(ui.getFocusedLibraryBook())
             if totalRows > 0 then
                 ui.moveFolderSelection((folderSelectedRow % totalRows) + 1)
             end
-        elseif state.libViewMode ~= "list" then
-            ui.selectShelfRow(ui.getActiveShelfRowIndex() + 1)
+        elseif ui.lib.focusZone == "header" then
+            ui.lib.focusZone = "list"
+            wakeDisplay()
         else
-            local listTotal = (currentTabIdx == ui.TAB_STORES_HUB) and #(ui.storeHubCards or {}) or #visibleBooks
-            if listTotal > 0 then
-                selectedBookIdx = (selectedBookIdx % listTotal) + 1
+            local listTotal = #(ui.lib.rows or {})
+            if listTotal > 0 and selectedBookIdx < listTotal then
+                selectedBookIdx = selectedBookIdx + 1
                 syncLibrarySelection(true)
             end
         end
@@ -10183,15 +10416,11 @@ function pd.leftButtonDown()
         return
     end
     if scene == SCENE_LIBRARY and activeModal == MODAL_NONE then
-        if state.libViewMode ~= "list" then
-            local activeRow = ui.getActiveShelfRow and ui.getActiveShelfRow() or nil
-            local itemTotal = ui.getShelfRowItemCount and ui.getShelfRowItemCount(activeRow) or #visibleBooks
-            if itemTotal > 0 and selectedBookIdx > 1 then
-                selectedBookIdx = selectedBookIdx - 1
-                syncLibrarySelection(true)
-            end
+        if ui.lib.focusZone == "header" then
+            ui.lib.headerToolIdx = ((ui.lib.headerToolIdx - 2) % #ui.lib.headerTools) + 1
+            wakeDisplay()
         else
-            ui.stepListTab(-1)
+            ui.stepUnifiedTab(-1)
         end
     elseif scene == SCENE_READER then
         if activeModal == MODAL_NAV then
@@ -10246,15 +10475,11 @@ function pd.rightButtonDown()
         return
     end
     if scene == SCENE_LIBRARY and activeModal == MODAL_NONE then
-        if state.libViewMode ~= "list" then
-            local activeRow = ui.getActiveShelfRow and ui.getActiveShelfRow() or nil
-            local itemTotal = ui.getShelfRowItemCount and ui.getShelfRowItemCount(activeRow) or #visibleBooks
-            if itemTotal > 0 and selectedBookIdx < itemTotal then
-                selectedBookIdx = selectedBookIdx + 1
-                syncLibrarySelection(true)
-            end
+        if ui.lib.focusZone == "header" then
+            ui.lib.headerToolIdx = (ui.lib.headerToolIdx % #ui.lib.headerTools) + 1
+            wakeDisplay()
         else
-            ui.stepListTab(1)
+            ui.stepUnifiedTab(1)
         end
     elseif scene == SCENE_READER then
         if activeModal == MODAL_NAV then
@@ -10346,17 +10571,14 @@ function pd.cranked(change, _)
             elseif activeModal == MODAL_FOLDER then
                 ui.moveFolderSelection(folderSelectedRow + ticks)
             else
-                local activeRow = (state.libViewMode ~= "list" and ui.getActiveShelfRow) and ui.getActiveShelfRow() or nil
-                local itemTotal
-                if state.libViewMode ~= "list" and activeRow and ui.getShelfRowItemCount then
-                    itemTotal = ui.getShelfRowItemCount(activeRow)
-                elseif state.libViewMode == "list" and currentTabIdx == ui.TAB_STORES_HUB then
-                    itemTotal = #(ui.storeHubCards or {})
-                else
-                    itemTotal = #visibleBooks
+                if ui.lib.focusZone == "header" then
+                    ui.lib.focusZone = "list"
                 end
-                selectedBookIdx = max(1, min(max(1, itemTotal), selectedBookIdx + ticks))
-                syncLibrarySelection(true)
+                local itemTotal = #(ui.lib.rows or {})
+                if itemTotal > 0 then
+                    selectedBookIdx = max(1, min(itemTotal, selectedBookIdx + ticks))
+                    syncLibrarySelection(true)
+                end
             end
         end
     elseif scene == SCENE_READER then
@@ -10549,16 +10771,22 @@ setupMenus = function()
             openModal(MODAL_NAV)
         end)
     else
-        if currentTabIdx > 0 and currentTabIdx <= #state.folders then
-            sysMenu:addMenuItem("Del Folder", function()
-                local delName = state.folders[currentTabIdx]
-                remove(state.folders, currentTabIdx)
+        local isCustomDrill = (ui.lib and ui.lib.tab == "shelves" and ui.lib.drill and ui.lib.drill.kind == "custom")
+        if isCustomDrill then
+            sysMenu:addMenuItem("Del Shelf", function()
+                local delName = ui.lib.drill.name
+                for fi = 1, #state.folders do
+                    if state.folders[fi] == delName then
+                        remove(state.folders, fi)
+                        break
+                    end
+                end
                 for k, v in pairs(state.folderMap) do
                     if v == delName then state.folderMap[k] = nil end
                 end
                 calibre.remapAutoFoldersOnly()
-                currentTabIdx = 0
-                anim.tabInit = false
+                ui.lib.drill = nil
+                libScrollTop = 1
                 flushStateToDisk()
                 refreshVisibleBooks()
             end)
@@ -10573,8 +10801,17 @@ setupMenus = function()
                 ui.promptLibrarySearch()
             end)
         end
-        sysMenu:addOptionsMenuItem("Sort", { "A-Z", "Recent" }, (state.libSort == LIB_SORT_RECENT) and "Recent" or "A-Z", function(val)
-            state.libSort = (val == "Recent") and LIB_SORT_RECENT or LIB_SORT_AZ
+        local curSortLabel = (ui.SORT_LABELS and ui.SORT_LABELS[state.libSort]) or "Recent"
+        sysMenu:addOptionsMenuItem("Sort", { "Recent", "A-Z", "Author", "Unread" }, curSortLabel, function(val)
+            if val == "Recent" then
+                state.libSort = LIB_SORT_RECENT
+            elseif val == "Author" then
+                state.libSort = ui.LIB_SORT_AUTHOR
+            elseif val == "Unread" then
+                state.libSort = ui.LIB_SORT_UNREAD
+            else
+                state.libSort = LIB_SORT_AZ
+            end
             flushStateToDisk()
             refreshVisibleBooks()
         end)
@@ -10588,18 +10825,23 @@ setupMenus = function()
 end
 
 function pd.gameWillTerminate()
-    if ui and ui.storeCancelRequest and ui.store and (ui.store.busy or scene == SCENE_STORE) then
+    if ui and ui.storeCancelRequest and ui.store and (ui.store.busy or ui.store.wifiActive or scene == SCENE_STORE) then
         ui.storeCancelRequest(true)
     end
     flushStateToDisk()
 end
 function pd.deviceWillSleep()
-    if ui and ui.storeCancelRequest and ui.store and (ui.store.busy or scene == SCENE_STORE) then
+    if ui and ui.storeCancelRequest and ui.store and (ui.store.busy or ui.store.wifiActive or scene == SCENE_STORE) then
         ui.storeCancelRequest(true)
     end
     flushStateToDisk()
 end
-function pd.deviceWillLock() flushStateToDisk() end
+function pd.deviceWillLock()
+    if ui and ui.storeCancelRequest and ui.store and (ui.store.busy or ui.store.wifiActive or scene == SCENE_STORE) then
+        ui.storeCancelRequest(true)
+    end
+    flushStateToDisk()
+end
 
 loadState()
 scanBooks()

@@ -82,20 +82,66 @@ export function sortBooksAZ(books: BookEntry[]): BookEntry[] {
   return [...books].sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
 }
 
+export const SORT_MODE_ORDER: LibrarySortMode[] = ['recent', 'az', 'author', 'unread'];
+
+export function cycleSortMode(current: LibrarySortMode): LibrarySortMode {
+  const idx = SORT_MODE_ORDER.indexOf(current);
+  return SORT_MODE_ORDER[(idx + 1) % SORT_MODE_ORDER.length];
+}
+
+export function getSortModeLabel(mode: LibrarySortMode): string {
+  switch (mode) {
+    case 'recent':
+      return 'Recent';
+    case 'author':
+      return 'Author';
+    case 'unread':
+      return 'Unread';
+    case 'az':
+    default:
+      return 'A–Z';
+  }
+}
+
 export function sortBooks(
   books: BookEntry[],
   booksState: Record<string, BookProgressState>,
   sortMode: LibrarySortMode = 'az'
 ): BookEntry[] {
-  if (sortMode !== 'recent') {
-    return sortBooksAZ(books);
+  if (sortMode === 'recent') {
+    return [...books].sort((a, b) => {
+      const ra = booksState[a.name]?.lastReadAt ?? 0;
+      const rb = booksState[b.name]?.lastReadAt ?? 0;
+      if (ra !== rb) return rb - ra;
+      return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+    });
   }
-  return [...books].sort((a, b) => {
-    const ra = booksState[a.name]?.lastReadAt ?? 0;
-    const rb = booksState[b.name]?.lastReadAt ?? 0;
-    if (ra !== rb) return rb - ra;
-    return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
-  });
+  if (sortMode === 'author') {
+    return [...books].sort((a, b) => {
+      const aa = (a.author ?? '').trim().toLowerCase();
+      const ab = (b.author ?? '').trim().toLowerCase();
+      if (aa && !ab) return -1;
+      if (!aa && ab) return 1;
+      if (aa !== ab) return aa.localeCompare(ab);
+      return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+    });
+  }
+  if (sortMode === 'unread') {
+    const rank = (book: BookEntry): number => {
+      const st = booksState[book.name];
+      const pct = st?.progress ?? 0;
+      if (st?.finished || pct >= 0.995) return 2; // Finished last
+      if (pct > 0.005) return 1; // Reading second
+      return 0; // Unread first
+    };
+    return [...books].sort((a, b) => {
+      const ra = rank(a);
+      const rb = rank(b);
+      if (ra !== rb) return ra - rb;
+      return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+    });
+  }
+  return sortBooksAZ(books);
 }
 
 export function buildMasterLibrary(

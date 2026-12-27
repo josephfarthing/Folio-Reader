@@ -5,8 +5,13 @@ export type CrankMode = 'smooth' | 'page';
 export type MarginPreset = 'compact' | 'normal' | 'wide';
 export type SpacingPreset = 'tight' | 'normal' | 'relaxed';
 export type RenderFormat = 'reflow' | 'xtc2';
-export type LibrarySortMode = 'az' | 'recent';
+export type LibrarySortMode = 'az' | 'recent' | 'author' | 'unread';
 export type LibraryViewMode = 'shelf' | 'list';
+export type UnifiedLibraryTab = 'home' | 'library' | 'shelves' | 'stores';
+export type HeaderToolId = 'search' | 'sort' | 'storage' | 'settings';
+export type ShelfDrillTarget =
+  | { kind: 'smart'; id: 'reading' | 'unread' | 'finished'; label: string }
+  | { kind: 'folder'; name: string; label: string };
 export type NavTab = 'bookmarks' | 'chapters' | 'search';
 
 export interface JumpOrigin {

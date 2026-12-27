@@ -20,6 +20,7 @@ import {
   type SpacingPreset,
 } from '../types';
 import { isFooterSettingIndex, type BookSearchMatch } from '../lib/folioV11';
+import { getSortModeLabel } from '../lib/libraryLogic';
 import { FOLIO_VERSION_LABEL } from '../lib/appVersion';
 import {
   TUTORIAL_STEPS,
@@ -527,7 +528,7 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
                 className={`w-full text-left px-2.5 py-1 rounded-[4px] text-[12.5px] font-semibold border border-current ${hoverInvertBtnClass} cursor-pointer flex items-center justify-between`}
               >
                 <span>Sort</span>
-                <span className="font-mono-tabular">{libSort === 'recent' ? 'Recent' : 'A-Z'}</span>
+                <span className="font-mono-tabular">{getSortModeLabel(libSort)}</span>
               </button>
               {onToggleHideBuiltInBooks && (
                 <button

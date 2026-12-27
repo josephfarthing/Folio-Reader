@@ -1,4 +1,11 @@
-import type { BookEntry, BookProgressState, LibrarySortMode } from '../types';
+import type {
+  BookEntry,
+  BookProgressState,
+  HeaderToolId,
+  LibrarySortMode,
+  ShelfDrillTarget,
+  UnifiedLibraryTab,
+} from '../types';
 import {
   DEFAULT_OPDS_CATALOGUES,
   OPDS_CATALOGUE_PRESETS,
@@ -10,6 +17,7 @@ import {
   TAB_ALL_BOOKS,
   TAB_READING,
   getBooksForTab,
+  sortBooks,
 } from './libraryLogic';
 
 export type EditorialJacketStyle = 0 | 1 | 2 | 3;
@@ -728,3 +736,247 @@ export function extractOpfCoverHref(
 
   return null;
 }
+
+// ---------------------------------------------------------------------------
+// Unified Split-Pane Library UI Model (v1.1.6-a12)
+// ---------------------------------------------------------------------------
+
+export const UNIFIED_TABS: Array<{ id: UnifiedLibraryTab; label: string }> = [
+  { id: 'home', label: 'Home' },
+  { id: 'library', label: 'Library' },
+  { id: 'shelves', label: 'Shelves' },
+  { id: 'stores', label: 'Get Books' },
+];
+
+export const HEADER_TOOLS: Array<{ id: HeaderToolId; label: string }> = [
+  { id: 'search', label: 'Search' },
+  { id: 'sort', label: 'Sort' },
+  { id: 'storage', label: 'Storage' },
+  { id: 'settings', label: 'Settings' },
+];
+
+export type UnifiedLibraryRow =
+  | {
+      kind: 'book';
+      key: string;
+      book: BookEntry;
+      sectionTag?: 'reading' | 'recent';
+    }
+  | {
+      kind: 'shelf';
+      key: string;
+      target: ShelfDrillTarget;
+      books: BookEntry[];
+      totalCount: number;
+      finishedCount: number;
+    }
+  | {
+      kind: 'newShelf';
+      key: string;
+      label: string;
+    }
+  | {
+      kind: 'store';
+      key: string;
+      card: StoreHubCard;
+    };
+
+export function stepUnifiedTab(
+  current: UnifiedLibraryTab,
+  delta: number
+): UnifiedLibraryTab {
+  const idx = UNIFIED_TABS.findIndex((t) => t.id === current);
+  const safe = idx >= 0 ? idx : 0;
+  const next = Math.max(0, Math.min(UNIFIED_TABS.length - 1, safe + delta));
+  return UNIFIED_TABS[next].id;
+}
+
+export function matchesBookFilter(book: BookEntry, query: string): boolean {
+  const q = query.trim().toLowerCase();
+  if (!q) return true;
+  if (book.name.toLowerCase().includes(q)) return true;
+  if (book.author && book.author.toLowerCase().includes(q)) return true;
+  if (book.series && book.series.toLowerCase().includes(q)) return true;
+  return false;
+}
+
+export function isBookFinished(st?: BookProgressState): boolean {
+  return Boolean(st?.finished) || (st?.progress ?? 0) >= 0.995;
+}
+
+export function isBookReading(st?: BookProgressState): boolean {
+  if (!st || isBookFinished(st)) return false;
+  return (st.progress ?? 0) > 0.005;
+}
+
+export function isBookUnread(st?: BookProgressState): boolean {
+  if (!st) return true;
+  return !isBookFinished(st) && (st.progress ?? 0) <= 0.005;
+}
+
+export function buildHomeRows(
+  masterLibrary: BookEntry[],
+  booksState: Record<string, BookProgressState>,
+  filterQuery = ''
+): UnifiedLibraryRow[] {
+  const filtered = filterQuery.trim()
+    ? masterLibrary.filter((b) => matchesBookFilter(b, filterQuery))
+    : masterLibrary;
+
+  const reading = filtered
+    .filter((b) => isBookReading(booksState[b.name]))
+    .sort((a, b) => {
+      const ra = booksState[a.name]?.lastReadAt ?? 0;
+      const rb = booksState[b.name]?.lastReadAt ?? 0;
+      if (ra !== rb) return rb - ra;
+      return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+    });
+
+  const readingSet = new Set(reading.map((b) => b.name));
+  const recentUnread = filtered
+    .filter((b) => !readingSet.has(b.name) && isBookUnread(booksState[b.name]))
+    .sort((a, b) => {
+      const ta = a.addedAt ?? 0;
+      const tb = b.addedAt ?? 0;
+      if (ta !== tb) return tb - ta;
+      return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+    });
+
+  const maxRecent = reading.length > 0 ? 6 : 8;
+  const rows: UnifiedLibraryRow[] = [];
+
+  for (const b of reading) {
+    rows.push({ kind: 'book', key: `home-read:${b.name}`, book: b, sectionTag: 'reading' });
+  }
+  for (const b of recentUnread.slice(0, maxRecent)) {
+    rows.push({ kind: 'book', key: `home-new:${b.name}`, book: b, sectionTag: 'recent' });
+  }
+
+  // If every book in the library is finished, still surface recent finished books on Home
+  if (rows.length === 0 && filtered.length > 0) {
+    const fallback = sortBooks(filtered, booksState, 'recent').slice(0, 8);
+    for (const b of fallback) {
+      rows.push({ kind: 'book', key: `home-fin:${b.name}`, book: b });
+    }
+  }
+
+  return rows;
+}
+
+export function buildLibraryRows(
+  masterLibrary: BookEntry[],
+  booksState: Record<string, BookProgressState>,
+  sortMode: LibrarySortMode = 'az',
+  filterQuery = ''
+): UnifiedLibraryRow[] {
+  const filtered = filterQuery.trim()
+    ? masterLibrary.filter((b) => matchesBookFilter(b, filterQuery))
+    : masterLibrary;
+  const sorted = sortBooks(filtered, booksState, sortMode);
+  return sorted.map((book) => ({
+    kind: 'book',
+    key: `lib:${book.name}`,
+    book,
+  }));
+}
+
+export function buildShelvesIndexRows(
+  masterLibrary: BookEntry[],
+  booksState: Record<string, BookProgressState>,
+  folders: string[],
+  folderMap: Record<string, string>,
+  filterQuery = ''
+): UnifiedLibraryRow[] {
+  const q = filterQuery.trim().toLowerCase();
+  const rows: UnifiedLibraryRow[] = [];
+
+  const smartDefs: Array<{
+    id: 'reading' | 'unread' | 'finished';
+    label: string;
+    pred: (b: BookEntry) => boolean;
+  }> = [
+    { id: 'reading', label: 'Reading', pred: (b) => isBookReading(booksState[b.name]) },
+    { id: 'unread', label: 'Unread', pred: (b) => isBookUnread(booksState[b.name]) },
+    { id: 'finished', label: 'Finished', pred: (b) => isBookFinished(booksState[b.name]) },
+  ];
+
+  for (const def of smartDefs) {
+    const matchedBooks = masterLibrary.filter(def.pred);
+    const shelfMatches = !q || def.label.toLowerCase().includes(q) || matchedBooks.some((b) => matchesBookFilter(b, q));
+    if (!shelfMatches) continue;
+    const finishedCount = matchedBooks.filter((b) => isBookFinished(booksState[b.name])).length;
+    rows.push({
+      kind: 'shelf',
+      key: `smart:${def.id}`,
+      target: { kind: 'smart', id: def.id, label: def.label },
+      books: sortBooks(matchedBooks, booksState, 'recent'),
+      totalCount: matchedBooks.length,
+      finishedCount,
+    });
+  }
+
+  for (const folderName of folders) {
+    const folderBooks = masterLibrary.filter((b) => folderMap[b.name] === folderName);
+    const shelfMatches = !q || folderName.toLowerCase().includes(q) || folderBooks.some((b) => matchesBookFilter(b, q));
+    if (!shelfMatches) continue;
+    const finishedCount = folderBooks.filter((b) => isBookFinished(booksState[b.name])).length;
+    rows.push({
+      kind: 'shelf',
+      key: `folder:${folderName}`,
+      target: { kind: 'folder', name: folderName, label: folderName },
+      books: sortBooks(folderBooks, booksState, 'recent'),
+      totalCount: folderBooks.length,
+      finishedCount,
+    });
+  }
+
+  if (!q && folders.length < MAX_CUSTOM_FOLDERS) {
+    rows.push({
+      kind: 'newShelf',
+      key: 'new-shelf',
+      label: '+ New Shelf',
+    });
+  }
+
+  return rows;
+}
+
+export function buildShelfDrillRows(
+  target: ShelfDrillTarget,
+  masterLibrary: BookEntry[],
+  booksState: Record<string, BookProgressState>,
+  folderMap: Record<string, string>,
+  sortMode: LibrarySortMode = 'az',
+  filterQuery = ''
+): UnifiedLibraryRow[] {
+  let pool: BookEntry[];
+  if (target.kind === 'smart') {
+    if (target.id === 'reading') {
+      pool = masterLibrary.filter((b) => isBookReading(booksState[b.name]));
+    } else if (target.id === 'unread') {
+      pool = masterLibrary.filter((b) => isBookUnread(booksState[b.name]));
+    } else {
+      pool = masterLibrary.filter((b) => isBookFinished(booksState[b.name]));
+    }
+  } else {
+    pool = masterLibrary.filter((b) => folderMap[b.name] === target.name);
+  }
+  const filtered = filterQuery.trim()
+    ? pool.filter((b) => matchesBookFilter(b, filterQuery))
+    : pool;
+  const sorted = sortBooks(filtered, booksState, sortMode);
+  return sorted.map((book) => ({
+    kind: 'book',
+    key: `drill:${target.label}:${book.name}`,
+    book,
+  }));
+}
+
+export function buildGetBooksRows(storeHubCards: StoreHubCard[]): UnifiedLibraryRow[] {
+  return storeHubCards.map((card) => ({
+    kind: 'store',
+    key: `store:${card.id}`,
+    card,
+  }));
+}
+

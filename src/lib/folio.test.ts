@@ -1599,8 +1599,8 @@ test('c_src/epub_bridge.c uses streaming XHTML extraction, chunked PDB finalizat
   );
 
   const pdxinfo = fs.readFileSync(path.resolve(process.cwd(), 'source/pdxinfo'), 'utf-8');
-  assert.match(pdxinfo, /version=1\.1\.6-a12/);
-  assert.match(pdxinfo, /buildNumber=48/);
+  assert.match(pdxinfo, /version=1\.2\.0/);
+  assert.match(pdxinfo, /buildNumber=49/);
 });
 
 test('parseEpubArrayBuffer extracts EPUB2 (Discworld-style) and EPUB3 footnotes, skips back-links, and round-trips through parseBookContent', async () => {
@@ -2618,7 +2618,7 @@ test('Large-library (119+ books) unified Split-Pane cover cache & performance op
   assert.ok(luaSrc.includes('ui.cover.scannedSet'), 'ui.stepShelfCoverScan must track scanned books to avoid repeated Flash rescans');
 
   const pdxinfoRaw = fs.readFileSync(path.resolve(process.cwd(), 'source/pdxinfo'), 'utf-8');
-  assert.ok(pdxinfoRaw.includes('version=1.1.6-a12') && pdxinfoRaw.includes('buildNumber=48'), 'source/pdxinfo must be bumped to 1.1.6-a12 (build 48)');
+  assert.ok(pdxinfoRaw.includes('version=1.2.0') && pdxinfoRaw.includes('buildNumber=49'), 'source/pdxinfo must be bumped to 1.2.0 (build 49)');
 });
 
 test('Folio Storage & Book Deletion (1.1.6-a5) validates safe delete paths, formats sizes, sorts largest-first, and wires Playdate ui.MODAL_STORAGE', () => {
@@ -3101,7 +3101,7 @@ test('Pre-beta battery, efficiency, and OPDS copy polish pass (1.1.6-a11)', () =
   assert.ok(luaSrc.includes('STORE_BUSY_HZ <const>      = 15'), 'Active network waits must cap refresh rate at 15Hz instead of 50Hz');
   assert.ok(luaSrc.includes('READER_DEEP_IDLE_HZ <const> = 2'), 'Static Reader deep idle must step down to 2Hz');
   assert.ok(luaSrc.includes('setRefreshHz(DEEP_IDLE_HZ)'), 'Idle Library, Store, and Modals must drop to 4Hz deep idle');
-  assert.ok(luaSrc.includes('nowMs - st.lastPaintMs >= 220'), 'Store download progress repaints must throttle to >=220ms');
+  assert.ok(luaSrc.includes('st.lastStatusMs') && luaSrc.includes('st.lastPulseMs'), 'Store download progress status updates and pulse repaints must use separate throttled timers');
 
   // 3. Per-book pageLUT sidecar persistence + 8s debounce + cache cleanup
   assert.ok(luaSrc.includes('SAVE_DEBOUNCE_MS <const>    = 8000'), 'Reading Flash save debounce should be 8s');
@@ -3251,3 +3251,36 @@ test('Unified 400x240 Split-Pane Library UI (1.1.6-a12) across Web Simulator and
     'Playdate System Menu Sort must expose all 4 sort modes'
   );
 });
+
+test('Folio 1.2.0 release hardening: Gutenberg/OPDS download completion & progress, fast Storage screen, and website sync', () => {
+  const luaSrc = fs.readFileSync(path.resolve(process.cwd(), 'source/main.lua'), 'utf-8');
+  const siteHtml = fs.readFileSync(path.resolve(process.cwd(), 'public/site/index.html'), 'utf-8');
+  const pkgJson = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf-8'));
+
+  // 1. Version 1.2.0 consistency
+  assert.equal(pkgJson.version, '1.2.0');
+
+  // 2. Gutenberg / OPDS download EOF & live progress fixes
+  assert.ok(luaSrc.includes('conn:setKeepAlive(false)'), 'Downloads must disable HTTP keep-alive so servers close cleanly at EOF');
+  assert.ok(luaSrc.includes('Connection = "close"'), 'Downloads must send Connection: close header');
+  assert.ok(luaSrc.includes('content-length'), 'Downloads must parse Content-Length response header for determinate progress');
+  assert.ok(luaSrc.includes('conn:setConnectionClosedCallback(finishRequest)'), 'Downloads must handle connection-closed EOF completion');
+  assert.ok(luaSrc.includes('function ui.registerDownloadedBook('), 'Downloads must register new books incrementally without a blocking full scanBooks()');
+  assert.ok(luaSrc.includes('st.drainFn'), 'ui.stepStore must actively drain queued download bytes on active ticks');
+
+  // 3. Fast Storage Manager (single-pass cache map, chunked scan, fast modal redraw)
+  assert.ok(luaSrc.includes('function ui.buildCacheSizeMap()'), 'Storage stats must scan cache/ in a single pass instead of per-book Flash lookups');
+  assert.ok(luaSrc.includes('function ui.stepStorageScan()'), 'Storage stats must chunk uncached Flash reads across frames');
+  assert.ok(luaSrc.includes('function ui.finalizeStorageRows('), 'Storage stats must pre-compute formatted size labels and widths');
+  assert.ok(luaSrc.includes('book._fileBytes'), 'Storage stats must memoise book file sizes per BookEntry');
+  assert.ok(
+    luaSrc.includes('if activeModal == ui.MODAL_STORAGE then') && luaSrc.includes('ui.drawStorageModal(now)'),
+    'ui.drawLibrary must use fast early-return path when Storage modal is open'
+  );
+
+  // 4. Website reflects v1.2.0 unified library, wireless catalogues, and Calibre OPDS
+  assert.ok(siteHtml.includes('What’s New in Folio 1.2'), 'Website must highlight Folio 1.2 release features');
+  assert.ok(siteHtml.includes('Get Books'), 'Website must reference the unified Get Books tab');
+  assert.ok(siteHtml.includes('Wireless Calibre OPDS'), 'Website Calibre section must document wireless OPDS sync');
+});
+

@@ -948,7 +948,7 @@ local function updatePowerGovernor()
         isDirty = true
     end
 
-    if scene == SCENE_INDEXING or kbOpen or isHoldingB or isHoldingA or isSkimming or pendingPreRender or (ui.search and ui.search.scanning) or (ui.store and (ui.store.pendingReq or ui.store.pendingRedirect)) then
+    if scene == SCENE_INDEXING or kbOpen or isHoldingB or isHoldingA or isSkimming or pendingPreRender or (ui.search and ui.search.scanning) or (ui.storage and ui.storage.scanning) or (ui.store and (ui.store.pendingReq or ui.store.pendingRedirect)) then
         lastInputTime = now
         setRefreshHz(ACTIVE_REFRESH_HZ)
         if kbOpen then isDirty = true end
@@ -2919,7 +2919,7 @@ local function syncLibrarySelection(animate)
     end
     local hasStrip = (lib and lib.sortToast ~= nil)
         or (lib and lib.tab == "shelves" and lib.drill ~= nil)
-        or (ui and ui.libFilter ~= nil and #ui.libFilter > 0)
+        or (ui and ui.libFilter ~= nil and #ui.libFilter > 0 and (lib == nil or lib.tab ~= "stores"))
     local visCount = hasStrip and 4 or 5
     local listTop = hasStrip and 43 or 26
     local rowPitch = hasStrip and 42 or 37
@@ -3628,12 +3628,12 @@ end
 
 local function promptCreateFolder()
     if #state.folders >= MAX_CUSTOM_FOLDERS then
-        alertMessage = "Maximum of " .. MAX_CUSTOM_FOLDERS .. " custom folders reached."
+        alertMessage = "Maximum of " .. MAX_CUSTOM_FOLDERS .. " custom shelves reached."
         openModal(MODAL_ALERT)
         return
     end
     keyboardPrompt.active = true
-    keyboardPrompt.title = "New Folder"
+    keyboardPrompt.title = "New Shelf"
     keyboardPrompt.hint = "e.g. Classics, Essays"
 
     pd.keyboard.textChangedCallback = function()
@@ -3881,7 +3881,7 @@ local TUTORIAL_CARDS <const> = {
     },
     {
         title = "How Will You Add Books?",
-        body  = "Pick your preferred source. All options stay in Stores & Sync.",
+        body  = "Pick your preferred source. All catalogues stay under the Get Books tab.",
         note  = "[U/D] Pick Source · [A/Right] Next",
     },
     {
@@ -3896,7 +3896,7 @@ local TUTORIAL_CARDS <const> = {
     },
     {
         title = "You're All Set!",
-        body  = "Use [L/R] and [U/D] on Home to browse shelves & Stores & Sync, or press [B] for the fast Full Catalogue list.",
+        body  = "Use [L/R] to switch tabs, [U/D] or [Crank] to browse, [Up] for Search & Sort, or hold [A] on any book for options.",
         note  = "[A] Finish · [Left] Back",
     },
 }
@@ -4394,8 +4394,10 @@ function ui.stepUnifiedTab(delta)
             break
         end
     end
-    local nextIdx = ((cur - 1 + delta) % #tabs) + 1
-    ui.selectUnifiedTab(tabs[nextIdx].id)
+    local nextIdx = max(1, min(#tabs, cur + delta))
+    if nextIdx ~= cur then
+        ui.selectUnifiedTab(tabs[nextIdx].id)
+    end
 end
 
 function ui.cycleLibSort()
@@ -4541,14 +4543,29 @@ function ui.rebuildUnifiedLibraryRows()
                 if ra ~= rb then return ra > rb end
                 return (a.sortKey or lower(a.title)) < (b.sortKey or lower(b.title))
             end)
+            local needle = (ui.libFilter and #ui.libFilter > 0) and lower(ui.libFilter) or ""
+            local function shelfMatches(label, arr)
+                if #needle == 0 then return true end
+                if find(lower(label or ""), needle, 1, true) then return true end
+                for k = 1, #arr do
+                    if ui.matchesLibFilter(arr[k]) then return true end
+                end
+                return false
+            end
             local function topThree(arr)
                 local out = {}
                 for k = 1, min(3, #arr) do out[k] = arr[k] end
                 return out
             end
-            insert(rows, { kind = "shelf", target = { kind = "reading" },  label = "Reading",  subtitle = "In progress", count = #readingList,  previewBooks = topThree(readingList) })
-            insert(rows, { kind = "shelf", target = { kind = "unread" },   label = "Unread",   subtitle = "Not started", count = #unreadList,   previewBooks = topThree(unreadList) })
-            insert(rows, { kind = "shelf", target = { kind = "finished" }, label = "Finished", subtitle = "Completed",   count = #finishedList, previewBooks = topThree(finishedList) })
+            if shelfMatches("Reading", readingList) then
+                insert(rows, { kind = "shelf", target = { kind = "reading" },  label = "Reading",  subtitle = "In progress", count = #readingList,  previewBooks = topThree(readingList) })
+            end
+            if shelfMatches("Unread", unreadList) then
+                insert(rows, { kind = "shelf", target = { kind = "unread" },   label = "Unread",   subtitle = "Not started", count = #unreadList,   previewBooks = topThree(unreadList) })
+            end
+            if shelfMatches("Finished", finishedList) then
+                insert(rows, { kind = "shelf", target = { kind = "finished" }, label = "Finished", subtitle = "Completed",   count = #finishedList, previewBooks = topThree(finishedList) })
+            end
             for fi = 1, #state.folders do
                 local fname = state.folders[fi]
                 local fBooks = {}
@@ -4557,9 +4574,11 @@ function ui.rebuildUnifiedLibraryRows()
                         insert(fBooks, allVis[i])
                     end
                 end
-                insert(rows, { kind = "shelf", target = { kind = "custom", name = fname }, label = fname, subtitle = "Custom shelf", count = #fBooks, previewBooks = topThree(fBooks) })
+                if shelfMatches(fname, fBooks) then
+                    insert(rows, { kind = "shelf", target = { kind = "custom", name = fname }, label = fname, subtitle = "Custom shelf", count = #fBooks, previewBooks = topThree(fBooks) })
+                end
             end
-            if #state.folders < MAX_CUSTOM_FOLDERS then
+            if #needle == 0 and #state.folders < MAX_CUSTOM_FOLDERS then
                 insert(rows, { kind = "new-shelf", label = "+ New Shelf", subtitle = "Create a custom shelf" })
             end
         end
@@ -6264,6 +6283,11 @@ ui.storage = {
     confirmStats = nil,
     confirmChoice = 1, -- 1 = Cancel (safe default), 2 = Delete Permanently
     returnToList = false,
+    scanning = false,
+    scanIdx = 1,
+    scanBooks = nil,
+    scanCacheSizes = nil,
+    scanBooksBytes = 0,
 }
 
 function ui.formatBytes(bytes)
@@ -6289,19 +6313,33 @@ function ui.isSafeDeletePath(path)
         or (sub(path, 1, 6) == "cache/" and #path > 6)
 end
 
-function ui.getBookStorageInfo(book)
+function ui.getBookStorageInfo(book, cacheSizes)
     if not book or not book.path then
         return { fileBytes = 0, cacheBytes = 0, totalBytes = 0, cachePdb = nil, covPath = nil, lutPath = nil }
     end
-    local fullPath = "books/" .. book.path
-    local fileBytes = pd.file.exists(fullPath) and (pd.file.getSize(fullPath) or 0) or 0
+    local fileBytes = book._fileBytes
+    if fileBytes == nil then
+        local fullPath = "books/" .. book.path
+        fileBytes = pd.file.getSize(fullPath) or 0
+        book._fileBytes = fileBytes
+    end
     local slug = calibre.buildCacheSlug(book.path)
-    local cachePdb = "cache/" .. slug .. ".pdb"
-    local covPath = ui.getBookCoverPath(book)
-    local lutPath = ui.getBookLutPath(book)
-    local pdbBytes = pd.file.exists(cachePdb) and (pd.file.getSize(cachePdb) or 0) or 0
-    local covBytes = (covPath and pd.file.exists(covPath)) and (pd.file.getSize(covPath) or 0) or 0
-    local lutBytes = (lutPath and pd.file.exists(lutPath)) and (pd.file.getSize(lutPath) or 0) or 0
+    local pdbFile = slug .. ".pdb"
+    local covFile = slug .. ".cov"
+    local lutFile = slug .. ".lut"
+    local cachePdb = "cache/" .. pdbFile
+    local covPath = ui.getBookCoverPath(book) or ("cache/" .. covFile)
+    local lutPath = ui.getBookLutPath(book) or ("cache/" .. lutFile)
+    local pdbBytes, covBytes, lutBytes
+    if cacheSizes then
+        pdbBytes = cacheSizes[pdbFile] or 0
+        covBytes = cacheSizes[covFile] or 0
+        lutBytes = cacheSizes[lutFile] or 0
+    else
+        pdbBytes = pd.file.getSize(cachePdb) or 0
+        covBytes = (covPath and pd.file.getSize(covPath)) or 0
+        lutBytes = (lutPath and pd.file.getSize(lutPath)) or 0
+    end
     local cacheBytes = pdbBytes + covBytes + lutBytes
     return {
         fileBytes = fileBytes,
@@ -6313,40 +6351,31 @@ function ui.getBookStorageInfo(book)
     }
 end
 
-function ui.refreshStorageStats()
-    local st = ui.storage
-    local rows = {}
-    local booksBytes = 0
-    local bookItems = {}
-    for i = 1, #masterLibrary do
-        local b = masterLibrary[i]
-        local info = ui.getBookStorageInfo(b)
-        booksBytes = booksBytes + info.fileBytes
-        insert(bookItems, {
-            kind = "book",
-            book = b,
-            info = info,
-            bytes = info.totalBytes,
-        })
-    end
-
+function ui.buildCacheSizeMap()
+    local cacheSizes = {}
     local cacheBytes = 0
     if pd.file.isdir("cache") then
         local cFiles = pd.file.listFiles("cache") or {}
         for i = 1, #cFiles do
             local fname = cFiles[i]
             if fname and sub(fname, -1) ~= "/" and sub(fname, 1, 1) ~= "." then
-                local cp = "cache/" .. fname
-                cacheBytes = cacheBytes + (pd.file.getSize(cp) or 0)
+                local sz = pd.file.getSize("cache/" .. fname) or 0
+                cacheSizes[fname] = sz
+                cacheBytes = cacheBytes + sz
             end
         end
     end
+    return cacheSizes, cacheBytes
+end
 
+function ui.finalizeStorageRows(bookItems, booksBytes, cacheBytes)
+    local st = ui.storage
     table.sort(bookItems, function(a, b)
         if a.bytes ~= b.bytes then return a.bytes > b.bytes end
         return (a.book.sortKey or "") < (b.book.sortKey or "")
     end)
 
+    local rows = {}
     if cacheBytes > 0 then
         insert(rows, {
             kind = "clearCache",
@@ -6354,9 +6383,18 @@ function ui.refreshStorageStats()
             bytes = cacheBytes,
         })
     end
+    setUiMetaFont()
     for i = 1, #bookItems do
-        insert(rows, bookItems[i])
+        local item = bookItems[i]
+        local b = item.book
+        local szStr = ui.formatBytes(item.bytes)
+        if b.isBuiltIn then szStr = "Built-in · " .. szStr end
+        item.sizeLabel = szStr
+        item.sizeLabelW = uiMetaFont:getTextWidth(szStr)
+        item.titleClean = sanitizeDisplayText(b.title or "")
+        insert(rows, item)
     end
+    setUiFont()
 
     st.rows = rows
     st.booksBytes = booksBytes
@@ -6365,6 +6403,58 @@ function ui.refreshStorageStats()
     st.bookCount = #masterLibrary
     st.selectedRow = max(1, min(max(1, #rows), st.selectedRow))
     st.scrollTop = max(1, min(st.scrollTop, max(1, #rows - 3)))
+    st.scanning = false
+    st.scanBooks = nil
+    st.scanCacheSizes = nil
+    anim.listInit = false
+end
+
+function ui.refreshStorageStats()
+    local cacheSizes, cacheBytes = ui.buildCacheSizeMap()
+    local booksBytes = 0
+    local bookItems = {}
+    for i = 1, #masterLibrary do
+        local b = masterLibrary[i]
+        local info = ui.getBookStorageInfo(b, cacheSizes)
+        booksBytes = booksBytes + info.fileBytes
+        insert(bookItems, {
+            kind = "book",
+            book = b,
+            info = info,
+            bytes = info.totalBytes,
+        })
+    end
+    ui.finalizeStorageRows(bookItems, booksBytes, cacheBytes)
+end
+
+function ui.stepStorageScan()
+    local st = ui.storage
+    if not st.scanning then return end
+    local total = #masterLibrary
+    local items = st.scanBooks or {}
+    local cacheSizes = st.scanCacheSizes or {}
+    local booksBytes = st.scanBooksBytes or 0
+    local batchEnd = min(total, (st.scanIdx or 1) + 19)
+    for i = (st.scanIdx or 1), batchEnd do
+        local b = masterLibrary[i]
+        if b then
+            local info = ui.getBookStorageInfo(b, cacheSizes)
+            booksBytes = booksBytes + info.fileBytes
+            insert(items, {
+                kind = "book",
+                book = b,
+                info = info,
+                bytes = info.totalBytes,
+            })
+        end
+    end
+    st.scanBooks = items
+    st.scanBooksBytes = booksBytes
+    st.scanIdx = batchEnd + 1
+    if st.scanIdx > total then
+        ui.finalizeStorageRows(items, booksBytes, st.cacheBytes or 0)
+    end
+    isDirty = true
 end
 
 function ui.openStorageModal()
@@ -6376,7 +6466,42 @@ function ui.openStorageModal()
     st.statusMsg = nil
     st.selectedRow = 1
     st.scrollTop = 1
-    ui.refreshStorageStats()
+
+    local cacheSizes, cacheBytes = ui.buildCacheSizeMap()
+    local allCached = true
+    for i = 1, #masterLibrary do
+        if masterLibrary[i] and masterLibrary[i]._fileBytes == nil then
+            allCached = false
+            break
+        end
+    end
+    if allCached or #masterLibrary <= 20 then
+        local booksBytes = 0
+        local bookItems = {}
+        for i = 1, #masterLibrary do
+            local b = masterLibrary[i]
+            local info = ui.getBookStorageInfo(b, cacheSizes)
+            booksBytes = booksBytes + info.fileBytes
+            insert(bookItems, {
+                kind = "book",
+                book = b,
+                info = info,
+                bytes = info.totalBytes,
+            })
+        end
+        ui.finalizeStorageRows(bookItems, booksBytes, cacheBytes)
+    else
+        st.rows = {}
+        st.booksBytes = 0
+        st.cacheBytes = cacheBytes
+        st.totalBytes = cacheBytes
+        st.bookCount = #masterLibrary
+        st.scanning = true
+        st.scanIdx = 1
+        st.scanBooks = {}
+        st.scanCacheSizes = cacheSizes
+        st.scanBooksBytes = 0
+    end
     openModal(ui.MODAL_STORAGE)
 end
 
@@ -6406,7 +6531,7 @@ function ui.clearFolioCache()
                 local ext4 = lower(sub(fname, -4))
                 if ext4 == ".pdb" or ext4 == ".cov" or ext4 == ".lut" then
                     local cp = "cache/" .. fname
-                    if ui.isSafeDeletePath(cp) and pd.file.exists(cp) then
+                    if ui.isSafeDeletePath(cp) then
                         local sz = pd.file.getSize(cp) or 0
                         if pd.file.delete(cp) then
                             freed = freed + sz
@@ -6457,20 +6582,26 @@ function ui.deleteBookFromStorage(book)
     if not okDel then
         return false, "Could not delete (file may be read-only)."
     end
-    if info.cachePdb and ui.isSafeDeletePath(info.cachePdb) and pd.file.exists(info.cachePdb) then
+    if info.cachePdb and ui.isSafeDeletePath(info.cachePdb) then
         pd.file.delete(info.cachePdb)
     end
-    if info.covPath and ui.isSafeDeletePath(info.covPath) and pd.file.exists(info.covPath) then
+    if info.covPath and ui.isSafeDeletePath(info.covPath) then
         pd.file.delete(info.covPath)
     end
-    if info.lutPath and ui.isSafeDeletePath(info.lutPath) and pd.file.exists(info.lutPath) then
+    if info.lutPath and ui.isSafeDeletePath(info.lutPath) then
         pd.file.delete(info.lutPath)
     end
     ui.invalidateBookCover(book.path)
     state.books[book.title] = nil
     state.folderMap[book.title] = nil
+    for i = #masterLibrary, 1, -1 do
+        if masterLibrary[i] and masterLibrary[i].path == book.path then
+            remove(masterLibrary, i)
+            break
+        end
+    end
     flushStateToDisk()
-    scanBooks()
+    refreshVisibleBooks()
     return true, "Deleted (freed " .. ui.formatBytes(info.totalBytes) .. ")."
 end
 
@@ -6538,18 +6669,27 @@ function ui.drawStorageModal(now)
     ui.drawCard(16, 12 + my, 368, 216)
     setUiFont()
     gfx.drawText("*Folio Storage*", 28, 19 + my)
-    gfx.drawTextAligned("*" .. ui.formatBytes(st.totalBytes) .. "*", 372, 19 + my, kTextAlignment.right)
+    gfx.drawTextAligned("*" .. (st.scanning and "..." or ui.formatBytes(st.totalBytes)) .. "*", 372, 19 + my, kTextAlignment.right)
 
     setUiMetaFont()
-    local subSummary = st.statusMsg
-        or format("%d books (%s) · Cache: %s", st.bookCount, ui.formatBytes(st.booksBytes), ui.formatBytes(st.cacheBytes))
+    local subSummary = st.scanning
+        and format("Scanning library (%d / %d)...", min(st.bookCount, max(0, (st.scanIdx or 1) - 1)), st.bookCount)
+        or (st.statusMsg or format("%d books (%s) · Cache: %s", st.bookCount, ui.formatBytes(st.booksBytes), ui.formatBytes(st.cacheBytes)))
     gfx.drawTextInRect(sanitizeDisplayText(subSummary), 28, 41 + my, 344, 18, nil, "...")
     gfx.drawLine(26, 60 + my, 374, 60 + my)
 
     local rows = st.rows
     local totalRows = #rows
     local visRows = 4
-    if totalRows == 0 then
+    if st.scanning then
+        setUiFont()
+        gfx.drawTextAligned("Measuring book sizes...", SCREEN_W / 2, 108 + my, kTextAlignment.center)
+        local barX, barY, barW = 84, 134 + my, 232
+        gfx.drawRoundRect(barX, barY, barW, 10, 3)
+        local ratio = min(1, max(0, ((st.scanIdx or 1) - 1) / max(1, st.bookCount)))
+        local fw = floor((barW - 4) * ratio)
+        if fw > 0 then gfx.fillRoundRect(barX + 2, barY + 2, fw, 6, 2) end
+    elseif totalRows == 0 then
         setUiFont()
         gfx.drawTextAligned("No books stored in Folio.", SCREEN_W / 2, 114 + my, kTextAlignment.center)
     else
@@ -6582,14 +6722,13 @@ function ui.drawStorageModal(now)
                     local lbl = isSel and ("*" .. r.label .. "*") or r.label
                     ui.drawRowText(lbl, 34, ry, rowH)
                 else
-                    local b = r.book
-                    local szStr = ui.formatBytes(r.bytes)
-                    if b.isBuiltIn then szStr = "Built-in · " .. szStr end
+                    local szStr = r.sizeLabel or ui.formatBytes(r.bytes)
+                    local sw = r.sizeLabelW or 64
                     setUiMetaFont()
-                    local sw = uiMetaFont:getTextWidth(szStr)
                     gfx.drawTextAligned(szStr, 360, ry + 6, kTextAlignment.right)
                     setUiFont()
-                    local titleTxt = isSel and ("*" .. sanitizeDisplayText(b.title) .. "*") or sanitizeDisplayText(b.title)
+                    local cleanTitle = r.titleClean or sanitizeDisplayText(r.book and r.book.title or "")
+                    local titleTxt = isSel and ("*" .. cleanTitle .. "*") or cleanTitle
                     gfx.drawTextInRect(titleTxt, 34, ry + 4, 318 - sw, UI_FONT_H + 2, nil, "...")
                 end
             end
@@ -7048,6 +7187,8 @@ end
 
 function ui.storeCleanupConn(deleteTmp)
     local st = ui.store
+    st.drainFn = nil
+    st.finishFn = nil
     if st.conn then
         pcall(function() st.conn:setHeadersReadCallback(nil) end)
         pcall(function() st.conn:setRequestCallback(nil) end)
@@ -7065,6 +7206,52 @@ function ui.storeCleanupConn(deleteTmp)
     end
     st.chunks = nil
     st.headProbe = ""
+end
+
+function ui.registerDownloadedBook(destPath, item, fileBytes)
+    if not destPath or sub(destPath, 1, 6) ~= "books/" then
+        scanBooks()
+        return
+    end
+    local relPath = sub(destPath, 7)
+    local ext5 = lower(sub(relPath, -5))
+    local ext4 = lower(sub(relPath, -4))
+    local ext = (ext5 == ".epub") and ".epub" or ext4
+    local displayTitle = (item and item.title and #item.title > 0) and sanitizeDisplayText(item.title) or calibre.cleanFilename(relPath)
+    local author = (item and item.author and #item.author > 0 and item.author ~= "Unknown Author") and sanitizeDisplayText(item.author) or nil
+    local addedAt = 0
+    if pd.file.modtime then
+        local mt = pd.file.modtime(destPath)
+        if type(mt) == "table" then
+            addedAt = (((((tonumber(mt.year) or 0) * 100 + (tonumber(mt.month) or 0)) * 100
+                + (tonumber(mt.day) or 0)) * 100 + (tonumber(mt.hour) or 0)) * 100
+                + (tonumber(mt.minute) or 0)) * 100 + (tonumber(mt.second) or 0)
+        end
+    end
+    if not state.books[displayTitle] then
+        state.books[displayTitle] = { byte = 1, pct = 0, bookmarks = {}, lutKey = "", lut = { 1 } }
+    end
+    local normRel = lower(relPath)
+    for i = #masterLibrary, 1, -1 do
+        if masterLibrary[i] and lower(masterLibrary[i].path or "") == normRel then
+            remove(masterLibrary, i)
+        end
+    end
+    insert(masterLibrary, {
+        path = relPath,
+        title = displayTitle,
+        sortKey = lower(displayTitle),
+        author = author,
+        subtitle = author,
+        tags = (item and item.tags) or {},
+        ext = ext,
+        isBuiltIn = false,
+        builtinCover = nil,
+        addedAt = addedAt,
+        _fileBytes = fileBytes or pd.file.getSize(destPath) or 0,
+    })
+    table.sort(masterLibrary, function(a, b) return (a.sortKey or lower(a.title)) < (b.sortKey or lower(b.title)) end)
+    refreshVisibleBooks()
 end
 
 function ui.storeCancelRequest(turnOffWifi)
@@ -8002,19 +8189,46 @@ function ui.storeLaunchRequest(host, port, ssl, path, reason, mode, cacheKey)
     local conn = connOrErr
     st.conn = conn
     st.wifiActive = true
-    st.lastNetMs = pd.getCurrentTimeMilliseconds()
+    local launchNow = pd.getCurrentTimeMilliseconds()
+    st.lastNetMs = launchNow
+    st.lastDataMs = launchNow
+    st.lastStatusMs = 0
+    st.lastPulseMs = launchNow
     if conn.setConnectTimeout then conn:setConnectTimeout(15) end
     if conn.setReadTimeout then conn:setReadTimeout(25) end
     if conn.setReadBufferSize then conn:setReadBufferSize(16 * 1024) end
-    if conn.setKeepAlive then conn:setKeepAlive(true) end
+    if conn.setKeepAlive then conn:setKeepAlive(false) end
+
+    local completed = false
+
+    local function updateProgressLabel(nowMs, force)
+        if not force and (nowMs - (st.lastStatusMs or 0) < 150) then return end
+        st.lastStatusMs = nowMs
+        local sec = max(0, (nowMs - (st.startedMs or nowMs)) / 1000)
+        local kb = floor(st.bytesReceived / 1024)
+        if st.mode == "epub" and st.httpStatus == 200 then
+            if st.bytesTotal > 0 then
+                local totKb = max(1, floor((st.bytesTotal + 512) / 1024))
+                local pct = min(100, floor((st.bytesReceived * 100) / st.bytesTotal))
+                st.detailStatus = format("Downloading %d%% · %d / %d KB · %.1fs", pct, kb, totKb, sec)
+            else
+                st.detailStatus = format("Downloading %d KB · %.1fs", kb, sec)
+            end
+        elseif st.mode == "catalog" then
+            st.detail = format("%d KB received · %.1fs", kb, sec)
+        end
+        isDirty = true
+    end
 
     local function drainAvailable()
-        if not st.conn or st.conn ~= conn then return end
+        if completed or not st.conn or st.conn ~= conn then return false end
+        local gotAny = false
         local avail = (conn.getBytesAvailable and conn:getBytesAvailable()) or 0
         while avail > 0 do
             local toRead = min(avail, 8192)
             local data = conn:read(toRead)
             if not data or #data == 0 then break end
+            gotAny = true
             st.bytesReceived = st.bytesReceived + #data
             if st.httpStatus == 200 then
                 if st.mode == "epub" then
@@ -8031,105 +8245,31 @@ function ui.storeLaunchRequest(host, port, ssl, path, reason, mode, cacheKey)
             avail = (conn.getBytesAvailable and conn:getBytesAvailable()) or 0
         end
         if conn.getProgress then
-            local rcv, tot = conn:getProgress()
-            if rcv and rcv > st.bytesReceived then st.bytesReceived = rcv end
-            if tot and tot > 0 then st.bytesTotal = tot end
+            local _, tot = conn:getProgress()
+            if tot and tot > 0 and st.bytesTotal == 0 then st.bytesTotal = tot end
         end
+        if gotAny then
+            local nowMs = pd.getCurrentTimeMilliseconds()
+            st.lastNetMs = nowMs
+            st.lastDataMs = nowMs
+            updateProgressLabel(nowMs, false)
+        end
+        return gotAny
     end
 
-    conn:setHeadersReadCallback(function()
-        if st.conn ~= conn then return end
-        st.httpStatus = (conn.getResponseStatus and conn:getResponseStatus()) or 0
-        if conn.getProgress then
-            local _, tot = conn:getProgress()
-            if tot and tot > 0 then st.bytesTotal = tot end
-        end
-        if st.httpStatus == 301 or st.httpStatus == 302 or st.httpStatus == 303 or st.httpStatus == 307 or st.httpStatus == 308 then
-            local loc = nil
-            local hdrs = conn.getResponseHeaders and conn:getResponseHeaders()
-            if type(hdrs) == "table" then
-                for k, v in pairs(hdrs) do
-                    if lower(tostring(k)) == "location" then
-                        loc = tostring(v)
-                        break
-                    end
-                end
-            end
-            if loc and st.redirects < 5 then
-                local rHost, rPort, rSsl, rPath = ui.netParseUrl(loc, st.curHost, st.curPort, st.curSsl)
-                if rHost and rPath and ui.storeIsAllowedHost(rHost) then
-                    st.redirects = st.redirects + 1
-                    if st.mode == "epub" then
-                        st.detailStatus = "Following redirect..."
-                    else
-                        st.detail = "Following redirect..."
-                    end
-                    st.pendingRedirect = {
-                        host = rHost,
-                        port = rPort,
-                        ssl = rSsl,
-                        path = rPath,
-                        reason = st.curReason,
-                        mode = st.mode,
-                        cacheKey = st.curCacheKey,
-                    }
-                    ui.storeCleanupConn(false)
-                    isDirty = true
-                    return
-                end
-            end
-        elseif st.httpStatus == 200 and st.mode == "epub" then
-            if not pd.file.isdir("books") then pd.file.mkdir("books") end
-            if pd.file.exists(st.tmpPath) then pd.file.delete(st.tmpPath) end
-            st.dlFile = pd.file.open(st.tmpPath, pd.file.kFileWrite)
-            if not st.dlFile then
-                ui.storeCancelRequest(false)
-                st.detailError = "Disk write failed (books/)."
-                isDirty = true
-                return
-            end
-            if st.bytesTotal > 0 then
-                st.detailStatus = format("Downloading 0 / %d KB...", max(1, floor((st.bytesTotal + 512) / 1024)))
-            else
-                st.detailStatus = "Streaming book to flash..."
-            end
-        elseif st.httpStatus == 200 and st.mode == "catalog" then
-            st.status = "Receiving catalogue..."
-        end
-        isDirty = true
-    end)
-
-    conn:setRequestCallback(function()
-        if st.conn ~= conn then return end
+    local function finishRequest()
+        if completed or st.conn ~= conn then return end
         drainAvailable()
-        local nowMs = pd.getCurrentTimeMilliseconds()
-        st.lastNetMs = nowMs
-        if nowMs - st.lastPaintMs >= 220 then
-            st.lastPaintMs = nowMs
-            local sec = (nowMs - st.startedMs) / 1000
-            local kb = floor(st.bytesReceived / 1024)
-            if st.mode == "epub" and st.httpStatus == 200 then
-                if st.bytesTotal > 0 then
-                    local totKb = max(1, floor((st.bytesTotal + 512) / 1024))
-                    st.detailStatus = format("Downloading %d / %d KB · %.1fs", kb, totKb, sec)
-                else
-                    st.detailStatus = format("Downloading %d KB · %.1fs", kb, sec)
-                end
-            elseif st.mode == "catalog" then
-                st.detail = format("%d KB received · %.1fs", kb, sec)
-            end
-            isDirty = true
-        end
-    end)
-
-    conn:setRequestCompleteCallback(function()
-        if st.conn ~= conn then return end
-        drainAvailable()
+        completed = true
         local errStr = conn.getError and conn:getError()
         local statusCode = st.httpStatus
+        if statusCode == 0 and conn.getResponseStatus then
+            statusCode = conn:getResponseStatus() or 0
+            st.httpStatus = statusCode
+        end
         local received = st.bytesReceived
         local nowDone = pd.getCurrentTimeMilliseconds()
-        local elapsed = (nowDone - st.startedMs) / 1000
+        local elapsed = max(0.1, (nowDone - (st.startedMs or nowDone)) / 1000)
         local modeDone = st.mode
         local cKey = st.curCacheKey
         local body = (modeDone == "catalog" and st.chunks) and table.concat(st.chunks) or nil
@@ -8141,7 +8281,7 @@ function ui.storeLaunchRequest(host, port, ssl, path, reason, mode, cacheKey)
         st.mode = nil
         st.lastNetMs = nowDone
 
-        if errStr and #tostring(errStr) > 0 then
+        if errStr and #tostring(errStr) > 0 and not (statusCode == 200 and received > 1024 and st.bytesTotal > 0 and received >= st.bytesTotal) then
             if modeDone == "epub" and pd.file.exists(st.tmpPath) then pd.file.delete(st.tmpPath) end
             local msg = sanitizeDisplayText(tostring(errStr))
             if modeDone == "epub" then st.detailError = msg else st.errorMsg = msg end
@@ -8151,7 +8291,7 @@ function ui.storeLaunchRequest(host, port, ssl, path, reason, mode, cacheKey)
             if modeDone == "epub" then st.detailError = msg else st.errorMsg = msg end
         elseif statusCode ~= 200 then
             if modeDone == "epub" and pd.file.exists(st.tmpPath) then pd.file.delete(st.tmpPath) end
-            local msg = format("Server returned HTTP %d.", statusCode)
+            local msg = (statusCode > 0) and format("Server returned HTTP %d.", statusCode) or "Connection closed before response."
             if modeDone == "epub" then st.detailError = msg else st.errorMsg = msg end
         elseif modeDone == "catalog" then
             local parsed = ui.storeParseCatalogJson(body)
@@ -8192,7 +8332,7 @@ function ui.storeLaunchRequest(host, port, ssl, path, reason, mode, cacheKey)
                 if pd.file.exists(st.destPath) then pd.file.delete(st.destPath) end
                 local renamed = pd.file.rename(st.tmpPath, st.destPath)
                 if renamed then
-                    scanBooks()
+                    ui.registerDownloadedBook(st.destPath, st.detailBook, received)
                     st.detailError = nil
                     st.detailStatus = format("Saved (%d KB · %.1fs)! Press [A] to Read.", max(1, floor(received / 1024)), elapsed)
                 else
@@ -8206,16 +8346,100 @@ function ui.storeLaunchRequest(host, port, ssl, path, reason, mode, cacheKey)
         end
         isDirty = true
         wakeDisplay()
+    end
+
+    st.drainFn = drainAvailable
+    st.finishFn = finishRequest
+
+    conn:setHeadersReadCallback(function()
+        if completed or st.conn ~= conn then return end
+        st.httpStatus = (conn.getResponseStatus and conn:getResponseStatus()) or 0
+        local hdrs = conn.getResponseHeaders and conn:getResponseHeaders()
+        local loc = nil
+        if type(hdrs) == "table" then
+            for k, v in pairs(hdrs) do
+                local lk = lower(tostring(k))
+                if lk == "location" then
+                    loc = tostring(v)
+                elseif lk == "content-length" then
+                    local cl = tonumber(v)
+                    if cl and cl > 0 then st.bytesTotal = cl end
+                end
+            end
+        end
+        if st.bytesTotal == 0 and conn.getProgress then
+            local _, tot = conn:getProgress()
+            if tot and tot > 0 then st.bytesTotal = tot end
+        end
+        if st.httpStatus == 301 or st.httpStatus == 302 or st.httpStatus == 303 or st.httpStatus == 307 or st.httpStatus == 308 then
+            if loc and st.redirects < 5 then
+                local rHost, rPort, rSsl, rPath = ui.netParseUrl(loc, st.curHost, st.curPort, st.curSsl)
+                if rHost and rPath and ui.storeIsAllowedHost(rHost) then
+                    completed = true
+                    st.redirects = st.redirects + 1
+                    if st.mode == "epub" then
+                        st.detailStatus = "Following redirect..."
+                    else
+                        st.detail = "Following redirect..."
+                    end
+                    st.pendingRedirect = {
+                        host = rHost,
+                        port = rPort,
+                        ssl = rSsl,
+                        path = rPath,
+                        reason = st.curReason,
+                        mode = st.mode,
+                        cacheKey = st.curCacheKey,
+                    }
+                    ui.storeCleanupConn(false)
+                    isDirty = true
+                    return
+                end
+            end
+        elseif st.httpStatus == 200 and st.mode == "epub" then
+            if not pd.file.isdir("books") then pd.file.mkdir("books") end
+            if pd.file.exists(st.tmpPath) then pd.file.delete(st.tmpPath) end
+            st.dlFile = pd.file.open(st.tmpPath, pd.file.kFileWrite)
+            if not st.dlFile then
+                completed = true
+                ui.storeCancelRequest(false)
+                st.detailError = "Disk write failed (books/)."
+                isDirty = true
+                return
+            end
+            updateProgressLabel(pd.getCurrentTimeMilliseconds(), true)
+        elseif st.httpStatus == 200 and st.mode == "catalog" then
+            st.status = "Receiving catalogue..."
+        end
+        isDirty = true
     end)
 
-    local reqHeaders = (st.provider == "calibre") and ui.calibreAuthHeaders() or nil
-    local okGet, getErr
-    if reqHeaders then
-        okGet, getErr = conn:get(path, reqHeaders)
-    else
-        okGet, getErr = conn:get(path)
+    conn:setRequestCallback(function()
+        if completed or st.conn ~= conn then return end
+        drainAvailable()
+        local nowMs = pd.getCurrentTimeMilliseconds()
+        st.lastNetMs = nowMs
+        if nowMs - (st.lastPaintMs or 0) >= 220 then
+            st.lastPaintMs = nowMs
+            updateProgressLabel(nowMs, false)
+        end
+    end)
+
+    conn:setRequestCompleteCallback(finishRequest)
+    if conn.setConnectionClosedCallback then
+        conn:setConnectionClosedCallback(finishRequest)
     end
+
+    local reqHeaders = { Connection = "close" }
+    if st.provider == "calibre" then
+        local auth = ui.calibreAuthHeaders()
+        if auth then
+            for k, v in pairs(auth) do reqHeaders[k] = v end
+        end
+    end
+    local okGet, getErr = conn:get(path, reqHeaders)
     if not okGet then
+        completed = true
         ui.storeCleanupConn(true)
         st.busy = false
         st.mode = nil
@@ -8238,13 +8462,24 @@ function ui.stepStore(now)
         st.pendingReq = nil
         st.startedMs = now
         st.lastPaintMs = now
+        st.lastPulseMs = now
+        st.lastStatusMs = 0
         st.redirects = 0
         ui.storeLaunchRequest(r.host, r.port, r.ssl, r.path, r.reason, r.mode, r.cacheKey)
         return
     end
-    if st.busy and (now - (st.lastPaintMs or 0) >= 220) then
-        st.lastPaintMs = now
-        isDirty = true
+    if st.busy then
+        if st.drainFn then
+            st.drainFn()
+        end
+        if st.httpStatus == 200 and st.bytesTotal > 0 and st.bytesReceived >= st.bytesTotal and st.finishFn and (now - (st.lastDataMs or now)) >= 1200 then
+            st.finishFn()
+            return
+        end
+        if now - (st.lastPulseMs or 0) >= 180 then
+            st.lastPulseMs = now
+            isDirty = true
+        end
     end
 end
 
@@ -8292,7 +8527,19 @@ function ui.drawStoreDetailCard(now)
     local installed = ui.storeFindInstalledBook(item)
     local isDownloading = st.busy and st.mode == "epub"
     if isDownloading then
-        gfx.drawTextInRect(sanitizeDisplayText(st.detailStatus or "Downloading book..."), 40, boxY + 6, 320, 18, nil, "...")
+        local liveStatus = st.detailStatus or "Connecting..."
+        if st.httpStatus == 200 and st.bytesReceived > 0 then
+            local sec = max(0, (now - (st.startedMs or now)) / 1000)
+            local kb = floor(st.bytesReceived / 1024)
+            if st.bytesTotal > 0 then
+                local totKb = max(1, floor((st.bytesTotal + 512) / 1024))
+                local pct = min(100, floor((st.bytesReceived * 100) / st.bytesTotal))
+                liveStatus = format("Downloading %d%% · %d / %d KB · %.1fs", pct, kb, totKb, sec)
+            else
+                liveStatus = format("Downloading %d KB · %.1fs", kb, sec)
+            end
+        end
+        gfx.drawTextInRect(sanitizeDisplayText(liveStatus), 40, boxY + 6, 320, 18, nil, "...")
         local barX, barY, barW = 40, boxY + 30, 320
         gfx.drawRect(barX, barY, barW, 10)
         if st.bytesTotal > 0 then
@@ -9082,6 +9329,18 @@ function ui.drawHeaderToolIcon(toolId, x, y, w, h, focused, activeDot)
 end
 
 function ui.drawLibrary(now)
+    -- Fast path for full-card Storage modal: skip redrawing the hidden cover/5-row Library underneath
+    if activeModal == ui.MODAL_STORAGE then
+        gfx.clear(gfx.kColorWhite)
+        gfx.setColor(gfx.kColorBlack)
+        gfx.setDitherPattern(0.72, gfx.image.kDitherTypeBayer4x4)
+        gfx.fillRect(0, 0, SCREEN_W, SCREEN_H)
+        gfx.setColor(gfx.kColorBlack)
+        ui.drawStorageModal(now)
+        ui.drawKeyboardOverlay()
+        return
+    end
+
     gfx.clear(gfx.kColorWhite)
     setUiFont()
 
@@ -9194,7 +9453,9 @@ function ui.drawLibrary(now)
                 gfx.drawRect(fx, fy, fw, fh)
                 local cEntry = ui.getCoverImage(pb, true)
                 if cEntry and cEntry.img then
-                    cEntry.img:drawScaled(fx + 1, fy + 1, (fw - 2) / max(1, cEntry.w or 82))
+                    local sx = (fw - 2) / max(1, cEntry.w or 82)
+                    local sy = (fh - 2) / max(1, cEntry.h or 116)
+                    cEntry.img:drawScaled(fx + 1, fy + 1, min(sx, sy))
                 else
                     setUiMetaFont()
                     gfx.drawTextInRect(sanitizeDisplayText(pb.title or ""), fx + 4, fy + 8, fw - 8, fh - 16, nil, "...", kTextAlignment.center)
@@ -9756,6 +10017,10 @@ function pd.update()
 
     if scene == SCENE_STORE and ui.stepStore then
         ui.stepStore(now)
+    end
+
+    if scene == SCENE_LIBRARY and activeModal == ui.MODAL_STORAGE and ui.storage and ui.storage.scanning then
+        ui.stepStorageScan()
     end
 
     if scene == SCENE_INDEXING then

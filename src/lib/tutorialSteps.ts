@@ -125,7 +125,7 @@ export const TUTORIAL_STEPS: TutorialStep[] = [
   {
     id: 'books',
     title: 'How Will You Add Books?',
-    body: 'Choose how you’d like to fill your library. All sources remain available anytime under Stores & Sync.',
+    body: 'Choose how you’d like to fill your library. All catalogues remain available anytime under the Get Books tab.',
     controlNote: '[U/D] Pick Source · [A/Right] Next',
     interactiveKind: 'book-source',
   },
@@ -144,7 +144,7 @@ export const TUTORIAL_STEPS: TutorialStep[] = [
   {
     id: 'ready',
     title: 'You’re All Set!',
-    body: 'Press [L/R] and [U/D] on Home to browse shelves & Stores & Sync, or press [B] for the fast Full Catalogue list.',
+    body: 'Use [L/R] to switch tabs, [U/D] or [Crank] to browse, [Up] for Search & Sort, or hold [A] on any book for options.',
     controlNote: '[A] Finish · [Left] Back',
     interactiveKind: 'summary',
   },

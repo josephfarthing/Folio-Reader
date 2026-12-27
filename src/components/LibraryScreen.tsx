@@ -188,7 +188,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   onShowBuiltInBooks,
 }) => {
   const hasFilter = filterQuery.trim().length > 0;
-  const hasContextStrip = Boolean(shelfDrillTarget) || hasFilter;
+  const hasContextStrip = Boolean(shelfDrillTarget) || (hasFilter && activeTab !== 'stores');
   const visibleRowCount = hasContextStrip ? 4 : 5;
   const rowHeightPx = hasContextStrip ? 40 : 36;
   const rowGapPx = hasContextStrip ? 3 : 2;
@@ -720,8 +720,8 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           {/* Crisp 3px Right Scrollbar */}
           {showScrollbar && (
             <div
-              className="absolute right-[3px] top-[5px] w-[3px]"
-              style={{ height: `${trackH}px` }}
+              className="absolute right-[3px] w-[3px]"
+              style={{ top: hasContextStrip ? '22px' : '5px', height: `${trackH}px` }}
               aria-hidden="true"
             >
               <div className="w-[1px] h-full mx-auto bg-current opacity-35" />

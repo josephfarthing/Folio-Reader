@@ -1499,17 +1499,17 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
     );
   }
 
-  // 5. New Folder Keyboard Input Modal
+  // 5. New Shelf Keyboard Input Modal
   if (modal === 'new-folder') {
     const handleSubmit = (e: React.FormEvent) => {
       e.preventDefault();
       const trimmed = folderNameInput.trim();
       if (!trimmed) {
-        setFolderError('Enter a folder name first.');
+        setFolderError('Enter a shelf name first.');
         return;
       }
       if (folders.some((f) => f.toLowerCase() === trimmed.toLowerCase())) {
-        setFolderError('That folder already exists.');
+        setFolderError('That shelf already exists.');
         return;
       }
       onCreateFolder(trimmed);
@@ -1523,13 +1523,13 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
         className="absolute inset-0 z-20 flex items-center justify-center p-3 bg-[#B7B5AD]/88 [.playdate-lcd-inverted_&]:bg-[#1A1918]/88"
         style={{ fontFamily: "'PT Sans', system-ui, sans-serif" }}
         role="dialog"
-        aria-label="Create New Folder"
+        aria-label="Create New Shelf"
         data-testid="new-folder-modal"
       >
         <form onSubmit={handleSubmit} className={`w-[300px] p-3 flex flex-col gap-2.5 ${modalShellClass}`}>
-          <p className="text-[14px] font-bold text-center">New Shelf Folder</p>
+          <p className="text-[14px] font-bold text-center">New Shelf</p>
           <label htmlFor="folio-folder-name" className="sr-only">
-            Folder name
+            Shelf name
           </label>
           <input
             id="folio-folder-name"

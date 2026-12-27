@@ -6,7 +6,7 @@
     <title>Folio — Playdate E-Reader</title>
     <meta
       name="description"
-      content="Folio is a native EPUB e-reader for Panic Playdate, with an optional in-browser converter for TXT, Markdown, HTML, and custom Folio formats."
+      content="Folio is a minimalist native EPUB e-reader for Panic Playdate with a unified split-pane library, wireless book catalogues, and an in-browser book and font converter."
     />
     <link rel="stylesheet" href="./style.css?v=11" />
   </head>
@@ -47,15 +47,16 @@
         <div class="container">
           <div class="hero-grid">
             <div class="hero-copy">
-              <p class="meta-line">Panic Playdate · Playdate OS 2.0+</p>
+              <p class="meta-line">Panic Playdate · Playdate OS 2.0+ · Wi-Fi Catalogues on 2.7+</p>
 
               <h1 class="hero-title">An e-reader for Playdate.</h1>
 
               <p class="hero-lead">
-                Drop DRM-free EPUB books straight onto your Playdate and read natively on
-                its 1-bit screen. Turn pages with the crank, buttons, or D-pad, switch
-                between twelve built-in fonts — led by native 1-bit hinted book typefaces —
-                and pick up right where you left off.
+                Read DRM-free EPUB books natively on Playdate’s 1-bit screen. Browse a
+                unified split-pane library with live cover previews, download books over
+                Wi-Fi from Project Gutenberg, Standard Ebooks, or your Calibre server, and
+                turn pages with the crank, buttons, or D-pad across twelve built-in book
+                typefaces.
               </p>
 
               <div class="hero-actions">
@@ -700,8 +701,10 @@
               <li class="step-row">
                 <h3 class="step-heading">3. Add books</h3>
                 <p class="step-body">
-                  Connect via USB, enable <strong>Settings → System → Reboot to Data Disk</strong>,
-                  and drop books into Folio’s <span class="tabular">books/</span> folder.
+                  Download straight onto Playdate over Wi-Fi in the <strong>Get Books</strong>
+                  tab (Playdate OS 2.7+), or connect via USB, enable
+                  <strong>Settings → System → Reboot to Data Disk</strong>, and drop books into
+                  Folio’s <span class="tabular">books/</span> folder.
                 </p>
               </li>
             </ol>
@@ -727,10 +730,11 @@
             <div class="calibre-header">
               <h3 class="reference-title">Use with Calibre</h3>
               <p class="calibre-lead">
-                Manage your library in Calibre and send native <strong>.epub</strong> books
-                directly to Playdate. Folio reads nested author subfolders, shows clean titles
-                with author and series lines, and organizes up to five shelves automatically
-                from your Calibre tags.
+                Manage your library in Calibre and browse your <strong>Calibre Content Server
+                (OPDS)</strong> wirelessly from Folio’s <strong>Get Books</strong> tab on Playdate
+                OS 2.7+, or send native <strong>.epub</strong> books over USB. Folio reads nested
+                author subfolders, shows clean titles with author and series lines, and organises
+                up to five shelves automatically from your Calibre tags.
               </p>
             </div>
 
@@ -739,7 +743,7 @@
                 <p class="meta-line">Recommended · 1-Click Send to Device</p>
                 <h4 class="calibre-card-title">Playdate USB Device Plugin</h4>
                 <p class="calibre-card-desc">
-                  Recognizes Playdate in Data Disk mode automatically, detects both web-sideloaded
+                  Recognises Playdate in Data Disk mode automatically, detects both web-sideloaded
                   and SDK installs, and mirrors Calibre metadata inside Folio’s sandboxed
                   <span class="tabular">books/</span> folder.
                 </p>
@@ -812,6 +816,12 @@
                     <span class="tabular">.epub</span> directly (enforced automatically by the
                     plugin), or use the Book Converter above for <span class="tabular">.xtc</span>
                     non-Latin books.
+                  </p>
+                  <p class="calibre-note">
+                    <strong>Wireless Calibre OPDS (OS 2.7+):</strong> Start Calibre’s
+                    <strong>Connect/share → Start Content server</strong>, then open
+                    <strong>Get Books → Calibre / OPDS</strong> in Folio to browse, search, and
+                    download EPUBs straight over local Wi-Fi — no USB cable required.
                   </p>
                   <p class="calibre-note">
                     <strong>Automatic shelves:</strong> Folio matches Calibre tags to existing
@@ -1131,10 +1141,32 @@
                 </ul>
 
                 <p class="controls-library-note">
-                  <strong>In the Library:</strong> D-Pad Left/Right switches shelves, Up/Down or Crank browses, tap A to open, hold A to assign a folder.
+                  <strong>In the Library:</strong> D-Pad Left/Right switches tabs (Home, Library, Shelves, Get Books), Up/Down or Crank browses with live cover previews, Up from the top row focuses Search, Sort, Storage &amp; Settings, tap A to open, and hold A on any book for options.
                 </p>
               </div>
             </div>
+          </div>
+
+          <div class="formats-strip" id="whats-new">
+            <h3 class="reference-title">What’s New in Folio 1.2</h3>
+            <dl class="formats-grid">
+              <div class="format-item">
+                <dt>Unified Split-Pane Library</dt>
+                <dd>One consistent 400×240 interface with Home, Library, Shelves, and Get Books tabs, live 1-bit cover previews, and quick header tools for Search, Sort, Storage, and Settings.</dd>
+              </div>
+              <div class="format-item">
+                <dt>Wireless Book Catalogues</dt>
+                <dd>Browse and download DRM-free EPUBs straight onto Playdate over Wi-Fi (OS 2.7+) from Project Gutenberg, Standard Ebooks, or your own Calibre / OPDS server with live download progress.</dd>
+              </div>
+              <div class="format-item">
+                <dt>Ultra-Low-Battery Engine</dt>
+                <dd>Drops to 2 Hz while reading and 4 Hz when idle in the Library, automatically powers down Wi-Fi after 35 seconds of inactivity, and caches page indices per book for instant opens.</dd>
+              </div>
+              <div class="format-item">
+                <dt>Setup Wizard &amp; Fast Storage</dt>
+                <dd>Pick your reading typeface and book source on first launch, and inspect or remove books and caches instantaneously with Folio’s streamlined Storage Manager.</dd>
+              </div>
+            </dl>
           </div>
 
           <div class="formats-strip">
@@ -1142,7 +1174,7 @@
             <dl class="formats-grid">
               <div class="format-item">
                 <dt class="tabular">.epub</dt>
-                <dd>Standard DRM-free e-books — copy straight onto Playdate and read natively.</dd>
+                <dd>Standard DRM-free e-books — copy straight onto Playdate or download over Wi-Fi and read natively.</dd>
               </div>
               <div class="format-item">
                 <dt class="tabular">.txt</dt>
@@ -1154,7 +1186,7 @@
               </div>
               <div class="format-item">
                 <dt class="tabular">.xtc</dt>
-                <dd>Specialized 1-bit bitmap format (400×224 pages). Intended for non-Latin scripts (Japanese, Chinese, Korean, Arabic, Hebrew, Cyrillic, Greek, Indic), custom desktop fonts, or fixed-layout books that go beyond Playdate’s built-in bitmap fonts.</dd>
+                <dd>Specialised 1-bit bitmap format (400×224 pages). Intended for non-Latin scripts (Japanese, Chinese, Korean, Arabic, Hebrew, Cyrillic, Greek, Indic), custom desktop fonts, or fixed-layout books that go beyond Playdate’s built-in bitmap fonts.</dd>
               </div>
             </dl>
           </div>

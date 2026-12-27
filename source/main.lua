@@ -248,7 +248,11 @@ local state = {
     tutorialSeen = false,
     folders = { "Favourites", "To Read" },
     folderMap = {},
-    books = {}
+    books = {},
+    calibreUrl = "",
+    calibreUser = "",
+    calibrePass = "",
+    opdsCatalogues = nil
 }
 
 local scene = SCENE_LIBRARY
@@ -614,9 +618,18 @@ local function loadState()
         state.folders = loaded.folders or { "Favourites", "To Read" }
         state.folderMap = loaded.folderMap or {}
         state.books = loaded.books or {}
+        if type(loaded.calibreUrl) == "string" then state.calibreUrl = loaded.calibreUrl end
+        if type(loaded.calibreUser) == "string" then state.calibreUser = loaded.calibreUser end
+        if type(loaded.calibrePass) == "string" then state.calibrePass = loaded.calibrePass end
+        if type(loaded.opdsCatalogues) == "table" and #loaded.opdsCatalogues > 0 then
+            state.opdsCatalogues = loaded.opdsCatalogues
+        end
     end
     disp.setInverted(state.darkMode)
     applyTypographyMetrics()
+    if ui and ui.refreshStoreHubCards then
+        ui.refreshStoreHubCards()
+    end
 end
 
 ----------------------------------------------------------------------
@@ -2857,9 +2870,14 @@ end
 local function syncLibrarySelection(animate)
     local isShelf = (state.libViewMode ~= "list")
     local activeRow = (isShelf and ui and ui.getActiveShelfRow) and ui.getActiveShelfRow() or nil
-    local total = (isShelf and activeRow and ui.getShelfRowItemCount)
-        and ui.getShelfRowItemCount(activeRow)
-        or #visibleBooks
+    local total
+    if isShelf and activeRow and ui.getShelfRowItemCount then
+        total = ui.getShelfRowItemCount(activeRow)
+    elseif (not isShelf) and ui and currentTabIdx == ui.TAB_STORES_HUB then
+        total = #(ui.storeHubCards or {})
+    else
+        total = #visibleBooks
+    end
     if total == 0 then
         selectedBookIdx = 1
         libScrollTop = 1
@@ -3369,7 +3387,8 @@ refreshVisibleBooks = function(keepShelfScrollY)
             selectedBookIdx = 1
         end
     else
-        selectedBookIdx = max(1, min(selectedBookIdx, max(1, #visibleBooks)))
+        local listTotal = (ui and currentTabIdx == ui.TAB_STORES_HUB) and #(ui.storeHubCards or {}) or #visibleBooks
+        selectedBookIdx = max(1, min(selectedBookIdx, max(1, listTotal)))
     end
     syncLibrarySelection(false)
     if not keepShelfScrollY and ui and ui.syncShelfRowScroll then
@@ -3667,15 +3686,18 @@ local function computeTabLayout()
     for i = 1, #state.folders do
         insert(tabs, { idx = i, label = state.folders[i] })
     end
+    insert(tabs, { idx = ui.TAB_STORES_HUB, label = "Stores & Sync" })
     if #state.folders < MAX_CUSTOM_FOLDERS then
         insert(tabs, { idx = #state.folders + 1, label = "+ Folder" })
     end
 
+    setUiFont()
     local activePos = 1
     local cursorX = 8
     for i = 1, #tabs do
         local t = tabs[i]
-        t.w = uiBoldFont:getTextWidth(t.label) + 12
+        local boldW = gfx.getTextSize("*" .. t.label .. "*")
+        t.w = boldW + 14
         t.x = cursorX
         cursorX = cursorX + t.w + 4
         if t.idx == currentTabIdx then activePos = i end
@@ -3746,43 +3768,146 @@ function ui.drawRecoveryModal(now)
     setUiFont()
 end
 
-function ui.finishTutorial()
+ui.wizard = {
+    typoIdx = 1,
+    bookSourceIdx = 1,
+    typoPresets = {
+        {
+            name = "Classic Book",
+            summary = "DejaVu Serif · Large · Light",
+            sample = "Call me Ishmael. Some years ago, never mind how long precisely...",
+            familyIdx = 1,
+            sizeIdx = 3,
+            marginIdx = 2,
+            spacingIdx = 2,
+            darkMode = false,
+        },
+        {
+            name = "Crisp Sans",
+            summary = "DejaVu Sans · Medium · Light",
+            sample = "It is a truth universally acknowledged, that a single man...",
+            familyIdx = 7,
+            sizeIdx = 2,
+            marginIdx = 2,
+            spacingIdx = 2,
+            darkMode = false,
+        },
+        {
+            name = "Large & Clear",
+            summary = "Neva Serif Bold · X-Lrg · Relaxed",
+            sample = "In a hole in the ground there lived a hobbit. Not a nasty...",
+            familyIdx = 4,
+            sizeIdx = 4,
+            marginIdx = 1,
+            spacingIdx = 3,
+            darkMode = false,
+        },
+        {
+            name = "Night Ink",
+            summary = "Book Slab · Large · Dark Mode",
+            sample = "It was a bright cold day in April, and the clocks struck...",
+            familyIdx = 11,
+            sizeIdx = 3,
+            marginIdx = 2,
+            spacingIdx = 2,
+            darkMode = true,
+        },
+    },
+    bookSources = {
+        {
+            id = "gutenberg",
+            label = "Free Classics (Wi-Fi)",
+            badge = "Wi-Fi",
+            detail = "Browse 70,000+ free books from Gutenberg & Standard Ebooks.",
+            launchLabel = "Open Store",
+        },
+        {
+            id = "opds",
+            label = "Calibre / OPDS Server",
+            badge = "Sync",
+            detail = "Connect wirelessly to Calibre, Patrons, or custom OPDS.",
+            launchLabel = "Set Up OPDS",
+        },
+        {
+            id = "usb",
+            label = "Copy via USB Disk",
+            badge = "USB",
+            detail = "Reboot to Data Disk and drop .epub/.pdb/.txt into books/.",
+            launchLabel = "Open Library",
+        },
+        {
+            id = "builtin",
+            label = "Read Built-in Classics",
+            badge = "Ready",
+            detail = "Jump straight into the curated books bundled in Folio.",
+            launchLabel = "Start Reading",
+        },
+    },
+}
+
+function ui.applyWizardTypography(idx)
+    local presets = ui.wizard.typoPresets
+    local clamped = ((idx - 1) % #presets) + 1
+    ui.wizard.typoIdx = clamped
+    local p = presets[clamped]
+    if not p then return end
+    state.fontFamilyIdx = p.familyIdx
+    state.fontSizeIdx = p.sizeIdx
+    state.marginIdx = p.marginIdx
+    state.spacingIdx = p.spacingIdx
+    state.darkMode = p.darkMode
+    disp.setInverted(state.darkMode)
+    applyTypographyMetrics()
+    loadReaderFont(state.fontFamilyIdx, state.fontSizeIdx)
+    flushStateToDisk()
+    wakeDisplay()
+end
+
+function ui.finishTutorial(launchChoice)
     state.tutorialSeen = true
     flushStateToDisk()
     closeModal()
+    if launchChoice and scene == SCENE_LIBRARY then
+        local src = ui.wizard.bookSources[ui.wizard.bookSourceIdx]
+        if src and src.id == "gutenberg" then
+            ui.openStore()
+        elseif src and src.id == "opds" then
+            ui.openOpdsPresets()
+        end
+    end
 end
 
 do
 local TUTORIAL_CARDS <const> = {
     {
         title = "Welcome to Folio",
-        body  = "Read DRM-free EPUB and TXT books natively on Playdate's 1-bit screen. Static pages step down to 4Hz idle for multi-day battery life.",
-        note  = "Native EPUB · 4Hz Idle",
+        body  = "Let's set up your Playdate e-reader: pick a reading style, choose how you add books, and learn the core controls.",
+        note  = "Native EPUB · 4Hz Idle · Quick Setup",
     },
     {
-        title = "Turning Pages",
+        title = "Choose Reading Style",
+        body  = "Press [U/D] to preview 4 curated styles live. Fine-tune 12 built-in fonts anytime in Typography.",
+        note  = "[U/D] Try Style · [A/Right] Keep & Next",
+    },
+    {
+        title = "How Will You Add Books?",
+        body  = "Pick your preferred source. All options stay in Stores & Sync.",
+        note  = "[U/D] Pick Source · [A/Right] Next",
+    },
+    {
+        title = "Turning Pages & Crank",
         body  = "Press [A] or [Down] for the next page, and [B] or [Up] to go back. Rotate [Crank] for smooth, gapless scrolling between pages.",
         note  = "[A]/[Down] Next · [Crank] Scroll",
     },
     {
         title = "Bookmarks & Notes",
-        body  = "Hold [B] to toggle a bookmark ribbon. Tap [Left] for Chapters, hold [Left]+[Crank] to Skim, or tap [Right] to read page footnotes.",
-        note  = "Hold [B] Mark · [Right] Notes",
+        body  = "Hold [B] to drop a bookmark ribbon. Tap [Left] for Chapters & Search, hold [Left]+[Crank] to Skim, or tap [Right] for footnotes.",
+        note  = "Hold [B] Mark · [Left] Chapters · [Right] Notes",
     },
     {
-        title = "Library & Shelves",
-        body  = "Press [L/R] for books and [U/D] for shelves. Hold [A] on any title for Options (Finished, Reset, Shelf), or [Menu] to Sort.",
-        note  = "[L/R] Books · [U/D] Shelves · Hold [A] Options",
-    },
-    {
-        title = "Fonts & Display",
-        body  = "Press [Menu] and choose Typography for 12 built-in fonts (24-46 px), margins, line spacing, hyphenation, Large HUD, and Dark Mode.",
-        note  = "[Menu] -> Typography",
-    },
-    {
-        title = "Adding Your Books",
-        body  = "Connect via USB, reboot to Data Disk (Settings -> System), and copy DRM-free .epub, .txt, .pdb, or .xtc files into Data/<folio>/books/.",
-        note  = "Data/<folio>/books/",
+        title = "You're All Set!",
+        body  = "Use [L/R] and [U/D] on Home to browse shelves & Stores & Sync, or press [B] for the fast Full Catalogue list.",
+        note  = "[A] Finish · [Left] Back",
     },
 }
 
@@ -3808,25 +3933,23 @@ local function drawTutorialArt(stepIdx, x, y, w, h)
         gfx.fillRect(bx + 47, by - 4, 7, 13)
         setUiMetaFont()
         gfx.drawTextAligned("4Hz", x + w / 2, y + 67, kTextAlignment.center)
-    elseif stepIdx == 2 then
+    elseif stepIdx == 4 then
         -- [A] button + Crank dial with scroll arrows
         gfx.setLineWidth(2)
         gfx.drawCircleAtPoint(x + 25, y + 34, 13)
         setUiFont()
         gfx.drawTextAligned("*A*", x + 25, y + 24, kTextAlignment.center)
-        -- Crank wheel + handle
         gfx.drawCircleAtPoint(x + 58, y + 34, 11)
         gfx.fillCircleAtPoint(x + 58, y + 34, 3)
         gfx.drawLine(x + 58, y + 34, x + 70, y + 22)
         gfx.fillRoundRect(x + 67, y + 17, 7, 10, 2)
-        -- Up/Down scroll ticks underneath
         gfx.setLineWidth(1)
         gfx.drawLine(x + 22, y + 64, x + 60, y + 64)
         gfx.fillTriangle(x + 18, y + 64, x + 25, y + 59, x + 25, y + 69)
         gfx.fillTriangle(x + 64, y + 64, x + 57, y + 59, x + 57, y + 69)
         setUiMetaFont()
         gfx.drawTextAligned("SCROLL", x + w / 2, y + 70, kTextAlignment.center)
-    elseif stepIdx == 3 then
+    else
         -- Bookmarked page + Fast Skim bar
         gfx.setLineWidth(2)
         gfx.drawRoundRect(x + 16, y + 10, 50, 44, 3)
@@ -3838,49 +3961,10 @@ local function drawTutorialArt(stepIdx, x, y, w, h)
         gfx.drawLine(x + 22, y + 22, x + 43, y + 22)
         gfx.drawLine(x + 22, y + 30, x + 43, y + 30)
         gfx.drawLine(x + 22, y + 38, x + 56, y + 38)
-        -- Skim bar below
         gfx.drawRoundRect(x + 10, y + 62, 62, 10, 3)
         gfx.fillRoundRect(x + 12, y + 64, 38, 6, 2)
         setUiMetaFont()
         gfx.drawTextAligned("SKIM", x + w / 2, y + 72, kTextAlignment.center)
-    elseif stepIdx == 4 then
-        -- Shelf tabs + highlighted book row
-        gfx.fillRoundRect(x + 8, y + 10, 26, 13, 3)
-        gfx.drawRoundRect(x + 38, y + 10, 36, 13, 3)
-        gfx.drawLine(x + 6, y + 28, x + w - 6, y + 28)
-        gfx.fillRoundRect(x + 8, y + 33, 66, 15, 3)
-        gfx.setColor(gfx.kColorWhite)
-        gfx.drawLine(x + 13, y + 40, x + 54, y + 40)
-        gfx.setColor(gfx.kColorBlack)
-        gfx.drawLine(x + 13, y + 57, x + 64, y + 57)
-        gfx.fillRect(x + 13, y + 61, 34, 3)
-        gfx.drawLine(x + 13, y + 73, x + 58, y + 73)
-    elseif stepIdx == 5 then
-        -- Split Light / Inverted Dark typography tile ("Aa")
-        gfx.fillRect(x + w / 2, y + 2, w / 2 - 2, h - 4)
-        setUiFont()
-        gfx.drawTextAligned("*A*", x + 22, y + 24, kTextAlignment.center)
-        gfx.setImageDrawMode(gfx.kDrawModeFillWhite)
-        gfx.drawTextAligned("*a*", x + 60, y + 24, kTextAlignment.center)
-        gfx.setImageDrawMode(gfx.kDrawModeCopy)
-        gfx.drawLine(x + 10, y + 56, x + 34, y + 56)
-        gfx.drawLine(x + 10, y + 64, x + 30, y + 64)
-        gfx.setColor(gfx.kColorWhite)
-        gfx.drawLine(x + 48, y + 56, x + 72, y + 56)
-        gfx.drawLine(x + 48, y + 64, x + 68, y + 64)
-        gfx.setColor(gfx.kColorBlack)
-    else
-        -- USB plug -> books/ folder
-        gfx.setLineWidth(2)
-        gfx.drawRoundRect(x + 12, y + 24, 58, 40, 3)
-        gfx.drawRoundRect(x + 12, y + 17, 26, 9, 2)
-        gfx.setColor(gfx.kColorWhite)
-        gfx.fillRect(x + 14, y + 24, 22, 4)
-        gfx.setColor(gfx.kColorBlack)
-        gfx.setLineWidth(1)
-        setUiMetaFont()
-        gfx.drawTextAligned(".epub", x + w / 2, y + 36, kTextAlignment.center)
-        gfx.drawTextAligned("books/", x + w / 2, y + 67, kTextAlignment.center)
     end
     gfx.setLineWidth(1)
     setUiFont()
@@ -3900,14 +3984,78 @@ function ui.drawTutorialModal(now)
     gfx.drawTextAligned(stepIdx .. " / " .. TUTORIAL_STEP_COUNT, 374, 16 + my, kTextAlignment.right)
     gfx.drawLine(24, 37 + my, 376, 37 + my)
 
-    -- Left 1-bit illustration + right body copy with crisp inline button sprites
-    drawTutorialArt(stepIdx, 24, 45 + my, 82, 88)
-    setUiMetaFont()
-    ui.drawRichTextWrapped(card.body, 116, 45 + my, 258, 2)
+    if stepIdx == 2 then
+        -- Interactive Step 2: Live Typography Style Picker + Real Reader Font Preview
+        local presets = ui.wizard.typoPresets
+        local activePreset = presets[ui.wizard.typoIdx] or presets[1]
+        for i = 1, #presets do
+            local p = presets[i]
+            local ry = 43 + (i - 1) * 24 + my
+            local isSel = (i == ui.wizard.typoIdx)
+            if isSel then
+                gfx.fillRoundRect(24, ry, 134, 21, 3)
+                gfx.setImageDrawMode(gfx.kDrawModeFillWhite)
+                gfx.drawText("*" .. p.name .. "*", 30, ry + 3)
+                gfx.setImageDrawMode(gfx.kDrawModeCopy)
+            else
+                gfx.drawRoundRect(24, ry, 134, 21, 3)
+                gfx.drawText(p.name, 30, ry + 3)
+            end
+        end
 
-    -- Control highlight bar
-    gfx.drawRoundRect(24, 144 + my, 352, 22, 3)
-    ui.drawRichText(card.note, SCREEN_W / 2, 147 + my, kTextAlignment.center)
+        -- Live reader specimen card rendered with actual Playdate readerFont
+        local px, py, pw, ph = 166, 43 + my, 210, 93
+        gfx.drawRoundRect(px, py, pw, ph, 4)
+        gfx.drawTextInRect("*" .. activePreset.summary .. "*", px + 6, py + 4, pw - 12, UI_META_H + 2, nil, "...")
+        gfx.drawLine(px + 6, py + 21, px + pw - 6, py + 21)
+        loadReaderFont(activePreset.familyIdx, activePreset.sizeIdx)
+        gfx.setFont(readerFont or uiRegularFont)
+        gfx.drawTextInRect(activePreset.sample, px + 8, py + 24, pw - 16, ph - 28, nil, "...")
+        setUiMetaFont()
+
+        gfx.drawRoundRect(24, 144 + my, 352, 22, 3)
+        ui.drawRichText(card.note, SCREEN_W / 2, 147 + my, kTextAlignment.center)
+    elseif stepIdx == 3 then
+        -- Interactive Step 3: Book Source Chooser
+        local sources = ui.wizard.bookSources
+        local activeSrc = sources[ui.wizard.bookSourceIdx] or sources[1]
+        for i = 1, #sources do
+            local src = sources[i]
+            local ry = 42 + (i - 1) * 24 + my
+            local isSel = (i == ui.wizard.bookSourceIdx)
+            if isSel then
+                gfx.fillRoundRect(24, ry, 352, 22, 3)
+                gfx.setImageDrawMode(gfx.kDrawModeFillWhite)
+                gfx.drawText("*" .. src.label .. "*", 32, ry + 3)
+                gfx.drawTextAligned(src.badge, 368, ry + 3, kTextAlignment.right)
+                gfx.setImageDrawMode(gfx.kDrawModeCopy)
+            else
+                gfx.drawRoundRect(24, ry, 352, 22, 3)
+                gfx.drawText(src.label, 32, ry + 3)
+                gfx.drawTextAligned(src.badge, 368, ry + 3, kTextAlignment.right)
+            end
+        end
+
+        gfx.drawRoundRect(24, 142 + my, 352, 24, 3)
+        gfx.drawTextInRect(activeSrc.detail, 30, 146 + my, 340, UI_META_H + 2, nil, "...", kTextAlignment.center)
+    elseif stepIdx == 6 then
+        -- Interactive Step 6: Setup Summary + Tailored Launch
+        local activePreset = ui.wizard.typoPresets[ui.wizard.typoIdx] or ui.wizard.typoPresets[1]
+        local activeSrc = ui.wizard.bookSources[ui.wizard.bookSourceIdx] or ui.wizard.bookSources[1]
+        gfx.drawRoundRect(24, 44 + my, 352, 54, 4)
+        gfx.drawText("*Style:* " .. activePreset.name .. " (" .. activePreset.summary .. ")", 32, 51 + my)
+        gfx.drawText("*Books:* " .. activeSrc.label, 32, 72 + my)
+        ui.drawRichTextWrapped(card.body, 26, 105 + my, 348, 2)
+        gfx.drawRoundRect(24, 144 + my, 352, 22, 3)
+        ui.drawRichText("[A] " .. activeSrc.launchLabel .. " · [B] Library", SCREEN_W / 2, 147 + my, kTextAlignment.center)
+    else
+        -- Standard editorial art + body card (Steps 1, 4, 5)
+        drawTutorialArt(stepIdx, 24, 45 + my, 82, 88)
+        setUiMetaFont()
+        ui.drawRichTextWrapped(card.body, 116, 45 + my, 258, 2)
+        gfx.drawRoundRect(24, 144 + my, 352, 22, 3)
+        ui.drawRichText(card.note, SCREEN_W / 2, 147 + my, kTextAlignment.center)
+    end
 
     -- 6 step indicator dots
     local dotSpacing = 14
@@ -3926,9 +4074,12 @@ function ui.drawTutorialModal(now)
     gfx.drawLine(24, 192 + my, 376, 192 + my)
     local footerHint
     if stepIdx == 1 then
-        footerHint = "[A/Right] Next · [B] Skip"
+        footerHint = "[A/Right] Start Setup · [B] Skip"
+    elseif stepIdx == 2 or stepIdx == 3 then
+        footerHint = "[U/D] Choose · [Left] Back · [A/Right] Next"
     elseif stepIdx == TUTORIAL_STEP_COUNT then
-        footerHint = "[Left] Back · [A] Start Reading"
+        local activeSrc = ui.wizard.bookSources[ui.wizard.bookSourceIdx] or ui.wizard.bookSources[1]
+        footerHint = "[Left] Back · [A] " .. activeSrc.launchLabel .. " · [B] Library"
     else
         footerHint = "[Left] Back · [A/Right] Next · [B] Skip"
     end
@@ -3944,40 +4095,174 @@ ui.alertTitle = nil
 ui.HOME_SHELF_LIMIT = 8
 ui.TAB_RECENTLY_ADDED = -3
 ui.TAB_STORES_HUB = -2
-ui.storeHubCards = {
+ui.MAX_OPDS_CATALOGUES = 6
+ui.opdsPresets = {
     {
-        id = "gutenberg",
-        title = "Project Gutenberg",
-        shortCode = "PG",
-        badge = "70k+ Free",
-        subtitle = "Browse & download free public-domain EPUBs over Wi-Fi.",
-        available = true,
+        id = "standard-ebooks-public",
+        name = "Standard Ebooks",
+        url = "https://standardebooks.org/feeds/atom/new-releases",
+        badge = "Free",
+        subtitle = "Public new-releases Atom feed (15 latest editions, no login).",
+        authHint = "No login needed for public feed",
+        requiresAuth = false,
     },
     {
-        id = "standard-ebooks",
-        title = "Standard Ebooks",
-        shortCode = "SE",
-        badge = "Soon",
-        subtitle = "Curated classic editions · OPDS catalogue planned.",
-        available = false,
+        id = "standard-ebooks-patrons",
+        name = "Standard Ebooks Patrons",
+        url = "https://standardebooks.org/feeds/opds",
+        badge = "Patrons",
+        subtitle = "Full curated OPDS catalogue for Patrons Circle members.",
+        authHint = "Patrons Circle email (leave password blank)",
+        requiresAuth = true,
     },
     {
         id = "calibre",
-        title = "Calibre Sync",
-        shortCode = "CAL",
-        badge = "Soon",
-        subtitle = "Wireless Calibre sync · USB auto-shelves active.",
-        available = false,
+        name = "Calibre Sync",
+        url = "",
+        badge = "Wi-Fi",
+        subtitle = "Browse & download from your local Calibre Content Server.",
+        authHint = "e.g. 192.168.1.50:8080 (optional auth)",
+        requiresAuth = false,
     },
     {
+        id = "gutenberg-opds",
+        name = "Gutenberg OPDS",
+        url = "https://www.gutenberg.org/ebooks/search.opds/",
+        badge = "OPDS",
+        subtitle = "Direct Project Gutenberg OPDS 1.2 catalogue feed.",
+        authHint = "No login required",
+        requiresAuth = false,
+    },
+    {
+        id = "custom",
+        name = "Custom OPDS",
+        url = "",
+        badge = "OPDS",
+        subtitle = "Connect Kavita, Komga, Calibre-Web, COPS, or any OPDS server.",
+        authHint = "Full OPDS URL + optional Basic Auth",
+        requiresAuth = false,
+    },
+}
+
+function ui.splitCatalogueCardLines(name)
+    local clean = gsub(sanitizeDisplayText(name or "OPDS Server"), "^%s*(.-)%s*$", "%1")
+    clean = gsub(clean, "%s+", " ")
+    local sp = find(clean, " ", 1, true)
+    if sp then
+        return { sub(clean, 1, min(12, sp - 1)), sub(clean, sp + 1, sp + 12) }
+    end
+    return { sub(clean, 1, 12), "Catalogue" }
+end
+
+function ui.ensureOpdsCatalogues()
+    if type(state.opdsCatalogues) ~= "table" or #state.opdsCatalogues == 0 then
+        state.opdsCatalogues = {
+            {
+                id = "standard-ebooks",
+                name = "Standard Ebooks",
+                url = "https://standardebooks.org/feeds/atom/new-releases",
+                username = "",
+                password = "",
+                presetId = "standard-ebooks-public",
+            },
+            {
+                id = "calibre",
+                name = "Calibre Sync",
+                url = state.calibreUrl or "",
+                username = state.calibreUser or "",
+                password = state.calibrePass or "",
+                presetId = "calibre",
+            },
+        }
+    end
+    return state.opdsCatalogues
+end
+
+function ui.findOpdsCatalogue(catId)
+    local list = ui.ensureOpdsCatalogues()
+    for i = 1, #list do
+        if list[i].id == catId then
+            return list[i], i
+        end
+    end
+    return list[1], 1
+end
+
+function ui.refreshStoreHubCards()
+    local cats = ui.ensureOpdsCatalogues()
+    local cards = {
+        {
+            id = "gutenberg",
+            title = "Project Gutenberg",
+            cardLines = { "Project", "Gutenberg" },
+            badge = "70k+ Free",
+            subtitle = "Browse & download free public-domain EPUBs over Wi-Fi.",
+            available = true,
+            iconKind = "gutenberg",
+        },
+    }
+    for i = 1, #cats do
+        local c = cats[i]
+        local isStd = (c.presetId == "standard-ebooks-public" or c.presetId == "standard-ebooks-patrons")
+        local isCal = (c.presetId == "calibre")
+        local hasAuth = (#(c.username or "") > 0)
+        local badge
+        if c.presetId == "standard-ebooks-patrons" then
+            badge = hasAuth and "Patrons" or "Login"
+        elseif isStd then
+            badge = "Free"
+        elseif isCal then
+            badge = (#(c.url or "") > 0) and "Wi-Fi" or "Set Up"
+        else
+            badge = hasAuth and "Auth" or "OPDS"
+        end
+        local subtitle
+        if c.presetId == "standard-ebooks-patrons" then
+            subtitle = hasAuth and "Full Standard Ebooks Patrons Circle OPDS catalogue."
+                or "Full curated OPDS catalogue · enter Patrons email in Server tab."
+        elseif isStd then
+            subtitle = "Curated classic editions · public New Releases or Patrons OPDS."
+        elseif isCal then
+            subtitle = (#(c.url or "") > 0) and ("Calibre server: " .. sanitizeDisplayText(c.url))
+                or "Browse & download books from your Calibre Content Server."
+        else
+            subtitle = (#(c.url or "") > 0) and ("OPDS catalogue: " .. sanitizeDisplayText(c.url))
+                or "Custom OPDS 1.2 library with optional authentication."
+        end
+        insert(cards, {
+            id = c.id,
+            title = c.name or "OPDS Catalogue",
+            cardLines = ui.splitCatalogueCardLines(c.name or "OPDS"),
+            badge = badge,
+            subtitle = subtitle,
+            available = true,
+            iconKind = isStd and "standard-ebooks" or (isCal and "calibre" or "opds"),
+            catalogueId = c.id,
+        })
+    end
+    insert(cards, {
+        id = "add-catalogue",
+        title = "Add Catalogue",
+        cardLines = { "+ Add", "Catalogue" },
+        badge = "Presets",
+        subtitle = "Add Standard Ebooks, Calibre, or any custom OPDS server with auth.",
+        available = true,
+        iconKind = "add",
+    })
+    insert(cards, {
         id = "storage",
         title = "Folio Storage",
-        shortCode = "MEM",
+        cardLines = { "Folio", "Storage" },
         badge = "Manage",
         subtitle = "Inspect book sizes, delete books & clear EPUB cache.",
         available = true,
-    },
-}
+        iconKind = "storage",
+    })
+    ui.storeHubCards = cards
+end
+
+ui.storeHubCards = {}
+ui.refreshStoreHubCards()
 
 -- Playdate 8x8 1-bit patterns for deterministic procedural cover art
 ui.coverPatterns = {
@@ -4192,12 +4477,12 @@ end
 function ui.openListForShelf(targetTabIdx)
     state.libViewMode = "list"
     if targetTabIdx ~= nil then
-        if targetTabIdx == ui.TAB_STORES_HUB or targetTabIdx == ui.TAB_RECENTLY_ADDED then
+        if targetTabIdx == ui.TAB_RECENTLY_ADDED then
             currentTabIdx = 0
         else
             currentTabIdx = targetTabIdx
         end
-    elseif currentTabIdx == ui.TAB_STORES_HUB or currentTabIdx == ui.TAB_RECENTLY_ADDED then
+    elseif currentTabIdx == ui.TAB_RECENTLY_ADDED then
         currentTabIdx = 0
     end
     selectedBookIdx = 1
@@ -4770,14 +5055,12 @@ function ui.activateStoreHubCard(card)
         ui.openStore()
     elseif card.id == "storage" then
         ui.openStorageModal()
-    elseif card.id == "standard-ebooks" then
-        ui.alertTitle = "Standard Ebooks"
-        alertMessage = "Curated classic editions via OPDS are planned for an upcoming Folio update."
-        openModal(MODAL_ALERT)
-    elseif card.id == "calibre" then
-        ui.alertTitle = "Calibre Sync"
-        alertMessage = "Wireless Calibre Content Server sync is planned.\nUSB Calibre subfolders & metadata.opf already auto-organise shelves."
-        openModal(MODAL_ALERT)
+    elseif card.id == "add-catalogue" then
+        ui.openOpdsPresets()
+    elseif card.catalogueId then
+        ui.openCalibre(card.catalogueId)
+    else
+        ui.openCalibre("calibre")
     end
 end
 
@@ -6143,13 +6426,22 @@ ui.storeTabs = {
     { id = "search",  label = "Search",  isSearch = true },
 }
 
+ui.calibreTabs = {
+    { id = "browse",  label = "Browse" },
+    { id = "search",  label = "Search",  isSearch = true },
+    { id = "server",  label = "Server",  isSetup = true },
+    { id = "presets", label = "Presets", isPresets = true },
+}
+
 ui.store = {
+    provider = "gutenberg", -- "gutenberg" | "calibre"
     tabIdx = 1,
     page = 1,
     selectedRow = 1,
     scrollTop = 1,
     searchQuery = "",
     items = {},
+    navItems = {},
     totalCount = 0,
     nextPath = nil,
     prevPath = nil,
@@ -6162,8 +6454,9 @@ ui.store = {
     mode = nil,
     conn = nil,
     dlFile = nil,
-    tmpPath = "books/.gutenberg_dl.tmp",
+    tmpPath = "books/.store_dl.tmp",
     destPath = nil,
+    downloadExt = ".epub",
     pendingReq = nil,
     pendingRedirect = nil,
     status = "",
@@ -6180,9 +6473,22 @@ ui.store = {
     curHost = "",
     curPort = nil,
     curSsl = true,
+    curPath = "/",
     curReason = "",
     curCacheKey = nil,
     returnTabIdx = 0,
+    -- Calibre Content Server (OPDS 1.2) state
+    calibreHost = "",
+    calibrePort = nil,
+    calibreSsl = false,
+    calibreBasePath = "",
+    calibreOpdsPath = "/opds",
+    calibreDisplayHost = "",
+    calibreFeedTitle = "OPDS Library",
+    calibreSearchTemplate = nil,
+    calibreStack = {},
+    activeCatalogueId = "calibre",
+    presetAddMode = false,
 }
 
 function ui.netHasApi()
@@ -6210,6 +6516,30 @@ function ui.netUrlEncode(str)
     end))
 end
 
+function ui.netBase64(data)
+    if type(data) ~= "string" or #data == 0 then return "" end
+    local alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    local out = {}
+    local len = #data
+    local i = 1
+    while i <= len do
+        local b1 = byte(data, i) or 0
+        local b2 = byte(data, i + 1)
+        local b3 = byte(data, i + 2)
+        local n = b1 * 65536 + (b2 or 0) * 256 + (b3 or 0)
+        local c1 = floor(n / 262144) % 64 + 1
+        local c2 = floor(n / 4096) % 64 + 1
+        local c3 = floor(n / 64) % 64 + 1
+        local c4 = n % 64 + 1
+        insert(out, sub(alpha, c1, c1))
+        insert(out, sub(alpha, c2, c2))
+        insert(out, b2 and sub(alpha, c3, c3) or "=")
+        insert(out, b3 and sub(alpha, c4, c4) or "=")
+        i = i + 3
+    end
+    return table.concat(out)
+end
+
 function ui.netIsAllowedHost(host)
     if type(host) ~= "string" or #host == 0 then return false end
     local h = lower(host)
@@ -6220,6 +6550,19 @@ function ui.netIsAllowedHost(host)
         return true
     end
     return false
+end
+
+function ui.storeIsAllowedHost(host)
+    if type(host) ~= "string" or #host == 0 then return false end
+    if ui.store.provider == "calibre" then
+        local target = ui.store.calibreHost or ""
+        return (#target > 0) and (lower(host) == lower(target))
+    end
+    return ui.netIsAllowedHost(host)
+end
+
+function ui.storeActiveTabs()
+    return (ui.store.provider == "calibre") and ui.calibreTabs or ui.storeTabs
 end
 
 function ui.netParseUrl(loc, fallbackHost, fallbackPort, fallbackSsl)
@@ -6247,6 +6590,97 @@ function ui.netParseUrl(loc, fallbackHost, fallbackPort, fallbackSsl)
     return host, port, ssl, path
 end
 
+function ui.calibreParseServerUrl(rawInput)
+    if type(rawInput) ~= "string" then return nil end
+    local trimmed = gsub(rawInput, "^%s*(.-)%s*$", "%1")
+    if #trimmed == 0 then return nil end
+    local withScheme = trimmed
+    if not match(lower(trimmed), "^https?://") then
+        if match(trimmed, "^[a-zA-Z][a-zA-Z0-9%+%.%-]*://") then
+            return nil
+        end
+        withScheme = "http://" .. trimmed
+    end
+    local host, port, ssl, path = ui.netParseUrl(withScheme, nil, nil, false)
+    if not host or #host == 0 or find(host, "%s") then return nil end
+    if port and (port < 1 or port > 65535) then return nil end
+    local rawPath = path or ""
+    local pathOnly, queryPart = match(rawPath, "^([^%?]*)(%?.*)$")
+    if not pathOnly then
+        pathOnly = rawPath
+        queryPart = ""
+    end
+    local trailingSlash = (sub(pathOnly, -1) == "/" and #pathOnly > 1)
+    local cleanPath = gsub(pathOnly, "/+$", "")
+    local basePath = cleanPath
+    local opdsPath
+    local lowPath = lower(cleanPath)
+    if sub(lowPath, -5) == "/opds" then
+        opdsPath = cleanPath .. queryPart
+        basePath = sub(cleanPath, 1, #cleanPath - 5)
+    elseif find(lowPath, "/opds/", 1, true) then
+        local opdsIdx = find(lowPath, "/opds/", 1, true)
+        basePath = sub(cleanPath, 1, opdsIdx - 1)
+        opdsPath = cleanPath .. (trailingSlash and "/" or "") .. queryPart
+    elseif find(lowPath, "/feeds/", 1, true)
+        or sub(lowPath, -6) == "/feeds"
+        or find(lowPath, "/catalog", 1, true)
+        or match(lowPath, "%.opds$")
+        or match(lowPath, "%.xml$")
+        or match(lowPath, "%.atom$")
+    then
+        opdsPath = cleanPath .. (trailingSlash and "/" or "") .. queryPart
+        basePath = match(cleanPath, "^(.*)/[^/]*$") or ""
+    else
+        opdsPath = cleanPath .. "/opds" .. queryPart
+    end
+    local displayHost = port and (host .. ":" .. tostring(port)) or host
+    return {
+        host = host,
+        port = port,
+        ssl = ssl,
+        basePath = basePath,
+        opdsPath = opdsPath,
+        displayHost = displayHost,
+    }
+end
+
+function ui.calibreResolvePath(href, currentPath)
+    if type(href) ~= "string" or #href == 0 then return nil end
+    local cleanHref = ui.storeUnescapeXml(href)
+    if #cleanHref == 0 then return nil end
+    local st = ui.store
+    if sub(cleanHref, 1, 1) == "/" then
+        return cleanHref
+    end
+    if match(lower(cleanHref), "^https?://") then
+        local h, _, _, p = ui.netParseUrl(cleanHref, st.calibreHost, st.calibrePort, st.calibreSsl)
+        if h and p and lower(h) == lower(st.calibreHost or "") then
+            return p
+        end
+        return nil
+    end
+    local cur = currentPath or st.calibreOpdsPath or "/opds"
+    local baseDir = match(cur, "^(.*/)") or "/"
+    local joined = gsub(baseDir .. cleanHref, "//+", "/")
+    return joined
+end
+
+function ui.getActiveOpdsCatalogue()
+    local cat = ui.findOpdsCatalogue(ui.store.activeCatalogueId)
+    return cat
+end
+
+function ui.calibreAuthHeaders()
+    local cat = ui.getActiveOpdsCatalogue()
+    local u = gsub((cat and cat.username) or state.calibreUser or "", "^%s*(.-)%s*$", "%1")
+    local p = (cat and cat.password) or state.calibrePass or ""
+    if #u == 0 and #p == 0 then return nil end
+    return {
+        Authorization = "Basic " .. ui.netBase64(u .. ":" .. p)
+    }
+end
+
 function ui.storeFormatAuthor(rawName)
     if type(rawName) ~= "string" or #rawName == 0 then return "Unknown Author" end
     local s = gsub(rawName, "^%s*(.-)%s*$", "%1")
@@ -6272,7 +6706,7 @@ function ui.storeFormatCount(n)
     return tostring(floor(num))
 end
 
-function ui.storeBuildFilename(title, author, id)
+function ui.storeBuildFilename(title, author, id, ext)
     local function cleanSeg(s, maxLen)
         local out = tostring(s or "")
         out = gsub(out, "[/\\:%*%?\"<>|%c]+", " ")
@@ -6291,14 +6725,15 @@ function ui.storeBuildFilename(title, author, id)
     if #stem > 0 and #aPart > 0 then
         stem = stem .. " - " .. aPart
     elseif #stem == 0 then
-        stem = "Gutenberg_" .. tostring(id or 0)
+        stem = ((ui.store.provider == "calibre") and "Calibre_" or "Gutenberg_") .. tostring(id or 0)
     end
-    return "books/" .. stem .. ".epub"
+    local safeExt = ext or ".epub"
+    return "books/" .. stem .. safeExt
 end
 
 function ui.storeFindInstalledBook(item)
     if not item then return nil end
-    local destPath = item.destPath or ui.storeBuildFilename(item.title, item.author, item.id)
+    local destPath = item.destPath or ui.storeBuildFilename(item.title, item.author, item.id, item.ext)
     local relTarget = lower(sub(destPath, 7))
     local normTitle = lower(gsub(item.title or "", "^%s*(.-)%s*$", "%1"))
     if masterLibrary then
@@ -6358,10 +6793,11 @@ function ui.storeClose(turnOffWifi)
     ui.store.detailError = nil
     if scene == SCENE_STORE then
         scene = SCENE_LIBRARY
-        if currentTabIdx == -2 then
-            currentTabIdx = ui.store.returnTabIdx or 0
+        if ui.store.returnTabIdx ~= nil then
+            currentTabIdx = ui.store.returnTabIdx
         end
         refreshVisibleBooks()
+        setupMenus()
     end
     wakeDisplay()
 end
@@ -6375,13 +6811,17 @@ function ui.storeQueueCatalog(path, pageNum, label, forceRefresh)
     st.scrollTop = 1
     anim.listInit = false
 
-    local cacheKey = path
+    local isCalibre = (st.provider == "calibre")
+    local cacheKey = (isCalibre and ("cal:" .. st.calibreDisplayHost .. ":" .. path) or ("pg:" .. path))
     if (not forceRefresh) and st.cache[cacheKey] then
         local cached = st.cache[cacheKey]
-        st.items = cached.items
-        st.totalCount = cached.totalCount
+        st.items = cached.items or {}
+        st.navItems = cached.navItems or {}
+        st.totalCount = cached.totalCount or (#st.items + #st.navItems)
         st.nextPath = cached.nextPath
         st.prevPath = cached.prevPath
+        if cached.feedTitle then st.calibreFeedTitle = cached.feedTitle end
+        if cached.searchTemplate then st.calibreSearchTemplate = cached.searchTemplate end
         st.status = ""
         st.detail = ""
         isDirty = true
@@ -6390,32 +6830,281 @@ function ui.storeQueueCatalog(path, pageNum, label, forceRefresh)
     end
 
     st.items = {}
+    st.navItems = {}
     st.totalCount = 0
     st.nextPath = nil
     st.prevPath = nil
-    st.status = "Connecting to Project Gutenberg..."
-    st.detail = label or "Loading catalogue"
-    st.pendingReq = {
-        host = "www.gutenberg.org",
-        port = nil,
-        ssl = true,
-        path = path,
-        reason = "Browse Project Gutenberg catalogue",
-        mode = "catalog",
-        cacheKey = cacheKey,
-    }
+    if isCalibre then
+        st.status = "Connecting to Calibre..."
+        st.detail = label or ("Loading " .. (st.calibreDisplayHost or "server"))
+        st.pendingReq = {
+            host = st.calibreHost,
+            port = st.calibrePort,
+            ssl = st.calibreSsl,
+            path = path,
+            reason = "Browse your Calibre Content Server",
+            mode = "catalog",
+            cacheKey = cacheKey,
+        }
+    else
+        st.status = "Connecting to Project Gutenberg..."
+        st.detail = label or "Loading catalogue"
+        st.pendingReq = {
+            host = "www.gutenberg.org",
+            port = nil,
+            ssl = true,
+            path = path,
+            reason = "Browse Project Gutenberg catalogue",
+            mode = "catalog",
+            cacheKey = cacheKey,
+        }
+    end
+    wakeDisplay()
+end
+
+function ui.calibreSyncServerConfig()
+    local st = ui.store
+    local cat = ui.getActiveOpdsCatalogue()
+    local rawUrl = (cat and cat.url) or state.calibreUrl or ""
+    local parsed = ui.calibreParseServerUrl(rawUrl)
+    if parsed then
+        st.calibreHost = parsed.host
+        st.calibrePort = parsed.port
+        st.calibreSsl = parsed.ssl
+        st.calibreBasePath = parsed.basePath
+        st.calibreOpdsPath = parsed.opdsPath
+        st.calibreDisplayHost = parsed.displayHost
+        return true
+    end
+    st.calibreHost = ""
+    st.calibrePort = nil
+    st.calibreSsl = false
+    st.calibreBasePath = ""
+    st.calibreOpdsPath = "/opds"
+    st.calibreDisplayHost = ""
+    return false
+end
+
+function ui.calibreConnectRoot(forceRefresh)
+    local st = ui.store
+    local cat = ui.getActiveOpdsCatalogue()
+    if not ui.calibreSyncServerConfig() then
+        st.tabIdx = 3 -- Server tab
+        st.errorMsg = nil
+        st.items = {}
+        st.navItems = {}
+        st.selectedRow = 1
+        st.scrollTop = 1
+        anim.listInit = false
+        wakeDisplay()
+        return
+    end
+    st.tabIdx = 1 -- Browse tab
+    local rootLabel = (cat and cat.name) or "OPDS"
+    st.calibreStack = { { label = rootLabel, path = st.calibreOpdsPath } }
+    ui.storeQueueCatalog(st.calibreOpdsPath, 1, "Loading " .. st.calibreDisplayHost .. "...", forceRefresh)
+end
+
+function ui.calibreOpenNav(navItem)
+    if not navItem or not navItem.path then return end
+    local st = ui.store
+    insert(st.calibreStack, { label = navItem.title or "Folder", path = navItem.path })
+    ui.storeQueueCatalog(navItem.path, 1, "Loading " .. (navItem.title or "section") .. "...", false)
+end
+
+function ui.calibrePopStack()
+    local st = ui.store
+    if #st.calibreStack <= 1 then return false end
+    remove(st.calibreStack)
+    local top = st.calibreStack[#st.calibreStack]
+    ui.storeQueueCatalog(top.path, 1, "Loading " .. (top.label or "OPDS") .. "...", false)
+    return true
+end
+
+function ui.calibreBuildSearchPath(query)
+    local st = ui.store
+    local enc = ui.netUrlEncode(query)
+    if st.calibreSearchTemplate and find(st.calibreSearchTemplate, "{searchTerms}", 1, true) then
+        return (gsub(st.calibreSearchTemplate, "{searchTerms}", enc))
+    end
+    local root = (#(st.calibreBasePath or "") > 0) and (st.calibreBasePath .. "/opds") or "/opds"
+    return root .. "/search/" .. enc
+end
+
+function ui.applyOpdsPreset(preset, addAsNew)
+    if not preset then return end
+    local st = ui.store
+    local cats = ui.ensureOpdsCatalogues()
+    local target
+    if addAsNew and #cats < ui.MAX_OPDS_CATALOGUES then
+        local newId = preset.id .. "-" .. tostring(pd.getCurrentTimeMilliseconds())
+        target = {
+            id = newId,
+            name = preset.name,
+            url = preset.url or "",
+            username = "",
+            password = "",
+            presetId = preset.id,
+        }
+        insert(cats, target)
+        st.activeCatalogueId = newId
+    else
+        target = ui.getActiveOpdsCatalogue()
+        target.presetId = preset.id
+        target.name = preset.name
+        if #(preset.url or "") > 0 then
+            target.url = preset.url
+        elseif preset.id == "calibre" and #(state.calibreUrl or "") > 0 then
+            target.url = state.calibreUrl
+        end
+    end
+    st.presetAddMode = false
+    st.cache = {}
+    st.cacheOrder = {}
+    st.calibreStack = {}
+    st.calibreSearchTemplate = nil
+    ui.refreshStoreHubCards()
+    flushStateToDisk()
+    if #(target.url or "") > 0 and (not preset.requiresAuth or #(target.username or "") > 0) then
+        ui.calibreConnectRoot(true)
+    else
+        st.tabIdx = 3 -- Server tab so user can enter URL or Patrons email
+        st.selectedRow = 1
+        st.scrollTop = 1
+        anim.listInit = false
+        wakeDisplay()
+    end
+end
+
+function ui.removeActiveOpdsCatalogue()
+    local cats = ui.ensureOpdsCatalogues()
+    if #cats <= 1 then return end
+    local _, idx = ui.findOpdsCatalogue(ui.store.activeCatalogueId)
+    if idx then
+        remove(cats, idx)
+    end
+    ui.store.activeCatalogueId = cats[1].id
+    ui.refreshStoreHubCards()
+    flushStateToDisk()
+    ui.storeClose(true)
+end
+
+function ui.calibrePromptField(field)
+    local st = ui.store
+    local cat = ui.getActiveOpdsCatalogue()
+    keyboardPrompt.active = true
+    local initial = ""
+    if field == "name" then
+        keyboardPrompt.title = "Catalogue Name"
+        keyboardPrompt.hint = "e.g. Standard Ebooks, My Calibre, Kavita"
+        initial = (cat and cat.name) or "OPDS Catalogue"
+    elseif field == "url" then
+        keyboardPrompt.title = "OPDS / Feed URL"
+        keyboardPrompt.hint = "e.g. 192.168.1.50:8080 or https://..."
+        initial = (cat and #(cat.url or "") > 0) and cat.url or "http://192.168."
+    elseif field == "user" then
+        local isPatrons = (cat and cat.presetId == "standard-ebooks-patrons")
+        keyboardPrompt.title = isPatrons and "Patrons Circle Email" or "Username / Email"
+        keyboardPrompt.hint = isPatrons and "Enter your Patrons Circle email" or "Leave blank if no login needed"
+        initial = (cat and cat.username) or ""
+    else
+        keyboardPrompt.title = "Password"
+        keyboardPrompt.hint = "Leave blank if no password needed"
+        initial = (cat and cat.password) or ""
+    end
+    pd.keyboard.textChangedCallback = function()
+        isDirty = true
+    end
+    pd.keyboard.keyboardWillHideCallback = function(pressedOK)
+        keyboardPrompt.active = false
+        pd.keyboard.textChangedCallback = nil
+        if pressedOK and cat then
+            local raw = pd.keyboard.text or ""
+            local trimmed = gsub(raw, "^%s*(.-)%s*$", "%1")
+            if field == "name" then
+                if #trimmed > 0 then cat.name = sub(trimmed, 1, 24) end
+            elseif field == "url" then
+                cat.url = trimmed
+                if cat.id == "calibre" then state.calibreUrl = trimmed end
+                ui.calibreSyncServerConfig()
+                st.cache = {}
+                st.cacheOrder = {}
+            elseif field == "user" then
+                cat.username = trimmed
+                if cat.id == "calibre" then state.calibreUser = trimmed end
+            else
+                cat.password = raw
+                if cat.id == "calibre" then state.calibrePass = raw end
+            end
+            ui.refreshStoreHubCards()
+            flushStateToDisk()
+        end
+        wakeDisplay()
+    end
+    pd.keyboard.show(initial)
     wakeDisplay()
 end
 
 function ui.storeSelectTab(idx, forceRefresh)
     local st = ui.store
-    local total = #ui.storeTabs
+    local tabs = ui.storeActiveTabs()
+    local total = #tabs
     local clamped = ((idx - 1) % total) + 1
     st.tabIdx = clamped
     st.detailBook = nil
     st.detailError = nil
     st.detailStatus = ""
-    local tab = ui.storeTabs[clamped]
+    local tab = tabs[clamped]
+
+    if st.provider == "calibre" then
+        if tab.isSetup or tab.isPresets then
+            ui.storeCancelRequest(false)
+            st.errorMsg = nil
+            st.selectedRow = 1
+            st.scrollTop = 1
+            anim.listInit = false
+            wakeDisplay()
+            return
+        end
+        if not ui.calibreSyncServerConfig() then
+            st.tabIdx = 3
+            st.errorMsg = nil
+            st.selectedRow = 1
+            st.scrollTop = 1
+            anim.listInit = false
+            wakeDisplay()
+            return
+        end
+        if tab.isSearch then
+            if #st.searchQuery > 0 then
+                ui.storeQueueCatalog(ui.calibreBuildSearchPath(st.searchQuery), 1, 'Searching "' .. st.searchQuery .. '"', forceRefresh)
+            else
+                ui.storeCancelRequest(false)
+                st.items = {}
+                st.navItems = {}
+                st.totalCount = 0
+                st.nextPath = nil
+                st.prevPath = nil
+                st.page = 1
+                st.selectedRow = 1
+                st.scrollTop = 1
+                st.errorMsg = nil
+                st.status = ""
+                st.detail = ""
+                anim.listInit = false
+                wakeDisplay()
+            end
+        else
+            local top = st.calibreStack[#st.calibreStack]
+            if not top then
+                ui.calibreConnectRoot(forceRefresh)
+            else
+                ui.storeQueueCatalog(top.path, 1, "Loading " .. (top.label or "Calibre") .. "...", forceRefresh)
+            end
+        end
+        return
+    end
+
     if tab.isSearch then
         if #st.searchQuery > 0 then
             local qPath = "/ebooks/search.opds/?query=l.en+" .. ui.netUrlEncode(st.searchQuery) .. "&sort_order=downloads"
@@ -6423,6 +7112,7 @@ function ui.storeSelectTab(idx, forceRefresh)
         else
             ui.storeCancelRequest(false)
             st.items = {}
+            st.navItems = {}
             st.totalCount = 0
             st.nextPath = nil
             st.prevPath = nil
@@ -6441,9 +7131,10 @@ function ui.storeSelectTab(idx, forceRefresh)
 end
 
 function ui.storePromptSearch()
+    local isCalibre = (ui.store.provider == "calibre")
     keyboardPrompt.active = true
-    keyboardPrompt.title = "Search Gutenberg"
-    keyboardPrompt.hint = "Title or author (70,000+ books)"
+    keyboardPrompt.title = isCalibre and "Search Calibre" or "Search Gutenberg"
+    keyboardPrompt.hint = isCalibre and "Title, author, series, or tag" or "Title or author (70,000+ books)"
     pd.keyboard.textChangedCallback = function()
         isDirty = true
     end
@@ -6453,12 +7144,21 @@ function ui.storePromptSearch()
         if pressedOK then
             local q = gsub(pd.keyboard.text or "", "^%s*(.-)%s*$", "%1")
             ui.store.searchQuery = q
-            ui.store.tabIdx = #ui.storeTabs
-            if #q > 0 then
-                local qPath = "/ebooks/search.opds/?query=l.en+" .. ui.netUrlEncode(q) .. "&sort_order=downloads"
-                ui.storeQueueCatalog(qPath, 1, 'Searching "' .. q .. '"', true)
+            if isCalibre then
+                ui.store.tabIdx = 2
+                if #q > 0 and ui.calibreSyncServerConfig() then
+                    ui.storeQueueCatalog(ui.calibreBuildSearchPath(q), 1, 'Searching "' .. q .. '"', true)
+                else
+                    ui.storeSelectTab(2, false)
+                end
             else
-                ui.storeSelectTab(#ui.storeTabs, false)
+                ui.store.tabIdx = #ui.storeTabs
+                if #q > 0 then
+                    local qPath = "/ebooks/search.opds/?query=l.en+" .. ui.netUrlEncode(q) .. "&sort_order=downloads"
+                    ui.storeQueueCatalog(qPath, 1, 'Searching "' .. q .. '"', true)
+                else
+                    ui.storeSelectTab(#ui.storeTabs, false)
+                end
             end
         end
         wakeDisplay()
@@ -6470,22 +7170,32 @@ end
 function ui.storeStartDownload(item)
     if not item then return end
     local st = ui.store
-    local epubUrl = item.epubUrl or ("https://www.gutenberg.org/cache/epub/" .. tostring(item.id) .. "/pg" .. tostring(item.id) .. "-images.epub")
-    local host, port, ssl, path = ui.netParseUrl(epubUrl, "www.gutenberg.org", nil, true)
-    if not host or not path or not ui.netIsAllowedHost(host) then
-        st.detailError = "Invalid EPUB download address."
+    local isCalibre = (st.provider == "calibre")
+    local host, port, ssl, path
+    if isCalibre then
+        host = st.calibreHost
+        port = st.calibrePort
+        ssl = st.calibreSsl
+        path = item.downloadPath
+    else
+        local epubUrl = item.epubUrl or ("https://www.gutenberg.org/cache/epub/" .. tostring(item.id) .. "/pg" .. tostring(item.id) .. "-images.epub")
+        host, port, ssl, path = ui.netParseUrl(epubUrl, "www.gutenberg.org", nil, true)
+    end
+    if not host or not path or not ui.storeIsAllowedHost(host) then
+        st.detailError = "Invalid book download address."
         isDirty = true
         return
     end
-    st.destPath = item.destPath or ui.storeBuildFilename(item.title, item.author, item.id)
+    st.downloadExt = item.ext or ".epub"
+    st.destPath = item.destPath or ui.storeBuildFilename(item.title, item.author, item.id, st.downloadExt)
     st.detailError = nil
-    st.detailStatus = "Connecting to gutenberg.org..."
+    st.detailStatus = isCalibre and ("Connecting to " .. (st.calibreDisplayHost or "Calibre") .. "...") or "Connecting to gutenberg.org..."
     st.pendingReq = {
         host = host,
         port = port,
         ssl = ssl,
         path = path,
-        reason = "Download public-domain EPUB book",
+        reason = isCalibre and "Download book from Calibre server" or "Download public-domain EPUB book",
         mode = "epub",
     }
     wakeDisplay()
@@ -6494,7 +7204,12 @@ end
 function ui.openStore()
     clearHoldStates()
     if ui.trimCoverCaches then ui.trimCoverCaches() end
-    ui.store.returnTabIdx = (currentTabIdx ~= -2) and currentTabIdx or 0
+    ui.storeCancelRequest(false)
+    ui.store.provider = "gutenberg"
+    ui.store.tabIdx = 1
+    ui.store.searchQuery = ""
+    ui.store.navItems = {}
+    ui.store.returnTabIdx = currentTabIdx
     ui.store.detailBook = nil
     ui.store.detailError = nil
     ui.store.detailStatus = ""
@@ -6507,21 +7222,132 @@ function ui.openStore()
         wakeDisplay()
         return
     end
-    ui.storeSelectTab(ui.store.tabIdx or 1, false)
+    ui.storeSelectTab(1, false)
+end
+
+function ui.openCalibre(catalogueId, openTabIdx)
+    clearHoldStates()
+    if ui.trimCoverCaches then ui.trimCoverCaches() end
+    ui.storeCancelRequest(false)
+    local cat = ui.findOpdsCatalogue(catalogueId or ui.store.activeCatalogueId or "calibre")
+    ui.store.activeCatalogueId = cat and cat.id or "calibre"
+    ui.store.presetAddMode = false
+    ui.store.provider = "calibre"
+    ui.store.searchQuery = ""
+    ui.store.items = {}
+    ui.store.navItems = {}
+    ui.store.calibreStack = {}
+    ui.store.calibreSearchTemplate = nil
+    ui.store.returnTabIdx = currentTabIdx
+    ui.store.detailBook = nil
+    ui.store.detailError = nil
+    ui.store.detailStatus = ""
+    ui.store.errorMsg = nil
+    scene = SCENE_STORE
+    activeModal = MODAL_NONE
+    setupMenus()
+    if openTabIdx == 4 then
+        ui.store.tabIdx = 4
+        ui.store.selectedRow = 1
+        ui.store.scrollTop = 1
+        anim.listInit = false
+        wakeDisplay()
+        return
+    end
+    if not ui.netHasApi() then
+        ui.store.tabIdx = 3
+        ui.store.errorMsg = "Requires Playdate OS 2.7 or newer."
+        wakeDisplay()
+        return
+    end
+    if openTabIdx == 3 then
+        ui.calibreSyncServerConfig()
+        ui.store.tabIdx = 3
+        ui.store.selectedRow = 1
+        ui.store.scrollTop = 1
+        anim.listInit = false
+        wakeDisplay()
+        return
+    end
+    if ui.calibreSyncServerConfig() then
+        ui.calibreConnectRoot(false)
+    else
+        ui.store.tabIdx = 3
+        ui.store.selectedRow = 1
+        ui.store.scrollTop = 1
+        anim.listInit = false
+        wakeDisplay()
+    end
+end
+
+function ui.openOpdsPresets()
+    ui.openCalibre(nil, 4)
+    ui.store.presetAddMode = true
+    wakeDisplay()
 end
 
 function ui.storeGetRows()
     local st = ui.store
     local rows = {}
-    local tab = ui.storeTabs[st.tabIdx]
+    local tabs = ui.storeActiveTabs()
+    local tab = tabs[st.tabIdx]
+
+    if st.provider == "calibre" and tab and tab.isPresets then
+        local cats = ui.ensureOpdsCatalogues()
+        local canAdd = (#cats < ui.MAX_OPDS_CATALOGUES)
+        for i = 1, #ui.opdsPresets do
+            local p = ui.opdsPresets[i]
+            local actionPrefix = (st.presetAddMode and canAdd) and "+ " or ""
+            insert(rows, {
+                kind = "opdsPreset",
+                preset = p,
+                addAsNew = (st.presetAddMode and canAdd),
+                label = actionPrefix .. p.name,
+                value = p.subtitle,
+                badge = p.badge,
+            })
+        end
+        return rows
+    end
+
+    if st.provider == "calibre" and tab and tab.isSetup then
+        local cat = ui.getActiveOpdsCatalogue()
+        local cats = ui.ensureOpdsCatalogues()
+        local nameDisp = (cat and #(cat.name or "") > 0) and sanitizeDisplayText(cat.name) or "OPDS Catalogue"
+        local urlDisp = (cat and #(cat.url or "") > 0) and sanitizeDisplayText(cat.url) or "Not set (e.g. 192.168.1.50:8080)"
+        local isPatrons = (cat and cat.presetId == "standard-ebooks-patrons")
+        local userDisp = (cat and #(cat.username or "") > 0) and sanitizeDisplayText(cat.username)
+            or (isPatrons and "Enter Patrons Circle email" or "None (optional)")
+        local passDisp = (cat and #(cat.password or "") > 0) and "Saved (tap to change)"
+            or (isPatrons and "Leave blank for Patrons" or "None (optional)")
+        insert(rows, { kind = "calibreField", field = "name", label = "Catalogue Name", value = nameDisp })
+        insert(rows, { kind = "calibreField", field = "url", label = "Server / Feed URL", value = urlDisp })
+        insert(rows, { kind = "calibreField", field = "user", label = isPatrons and "Patrons Email" or "Username", value = userDisp })
+        insert(rows, { kind = "calibreField", field = "pass", label = "Password", value = passDisp })
+        insert(rows, { kind = "calibreConnect", label = "Connect Now", value = ui.calibreSyncServerConfig() and ("Open " .. st.calibreDisplayHost .. st.calibreOpdsPath) or "Enter your server URL above first" })
+        if #cats > 1 then
+            insert(rows, { kind = "removeCatalogue", label = "Remove Catalogue", value = "Remove " .. nameDisp .. " from Stores & Sync" })
+        end
+        return rows
+    end
+
     if tab and tab.isSearch then
         local lbl = (#st.searchQuery > 0)
             and ('Search: "' .. sanitizeDisplayText(st.searchQuery) .. '"')
             or "Search by title or author..."
         insert(rows, { kind = "searchPrompt", label = lbl })
     end
+    if st.provider == "calibre" and (not tab or not tab.isSearch) and #st.calibreStack > 1 then
+        local parent = st.calibreStack[#st.calibreStack - 1]
+        insert(rows, { kind = "calibreBack", label = "<- Back to " .. sanitizeDisplayText((parent and parent.label) or "Calibre") })
+    end
     if st.prevPath then
         insert(rows, { kind = "prevPage", label = "<- Previous Page (Pg " .. max(1, st.page - 1) .. ")" })
+    end
+    if st.provider == "calibre" and st.navItems then
+        for i = 1, #st.navItems do
+            insert(rows, { kind = "nav", nav = st.navItems[i] })
+        end
     end
     for i = 1, #st.items do
         insert(rows, { kind = "book", book = st.items[i] })
@@ -6558,21 +7384,23 @@ end
 
 function ui.storeUnescapeXml(str)
     if type(str) ~= "string" then return "" end
-    local s = gsub(str, "&amp;", "&")
+    local s = gsub(str, "<!%[CDATA%[(.-)%]%]>", "%1")
+    s = gsub(s, "<[^>]+>", " ")
+    s = gsub(s, "&amp;", "&")
     s = gsub(s, "&lt;", "<")
     s = gsub(s, "&gt;", ">")
     s = gsub(s, "&quot;", '"')
     s = gsub(s, "&apos;", "'")
     s = gsub(s, "&#39;", "'")
     s = gsub(s, "&#x27;", "'")
-    s = gsub(s, "[\r\n]+", " ")
+    s = gsub(s, "[\r\n\t]+", " ")
     s = gsub(s, "%s+", " ")
     s = gsub(s, "^%s*(.-)%s*$", "%1")
     return s
 end
 
 function ui.storeExtractOpdsLink(xml, relName)
-    for tag in gmatch(xml, "<link%s+([^>]-)/?>") do
+    for tag in string.gmatch(xml, "<link%s+([^>]-)/?>") do
         if find(tag, 'rel="' .. relName .. '"', 1, true) or find(tag, "rel='" .. relName .. "'", 1, true) then
             local href = match(tag, 'href="([^"]+)"') or match(tag, "href='([^']+)'")
             if href then
@@ -6585,6 +7413,134 @@ function ui.storeExtractOpdsLink(xml, relName)
         end
     end
     return nil
+end
+
+function ui.calibreParseOpds(body, currentPath)
+    if type(body) ~= "string" or not find(body, "<feed", 1, true) then
+        return nil
+    end
+    local firstEntryPos = find(body, "<entry", 1, true)
+    local feedHead = firstEntryPos and sub(body, 1, firstEntryPos - 1) or body
+    local rawFeedTitle = match(feedHead, "<title[^>]*>(.-)</title>")
+    local feedTitle = (rawFeedTitle and #rawFeedTitle > 0) and sanitizeDisplayText(ui.storeUnescapeXml(rawFeedTitle)) or "Calibre Library"
+
+    local nextPath, prevPath, searchTemplate = nil, nil, nil
+    for tag in string.gmatch(feedHead, "<link%s+([^>]-)/?>") do
+        local rel = lower(match(tag, 'rel="([^"]+)"') or match(tag, "rel='([^']+)'") or "")
+        local href = match(tag, 'href="([^"]+)"') or match(tag, "href='([^']+)'")
+        if href then
+            if rel == "next" and not nextPath then
+                nextPath = ui.calibreResolvePath(href, currentPath)
+            elseif (rel == "previous" or rel == "prev") and not prevPath then
+                prevPath = ui.calibreResolvePath(href, currentPath)
+            elseif rel == "search" and find(href, "{searchTerms}", 1, true) and not searchTemplate then
+                searchTemplate = ui.calibreResolvePath(href, currentPath)
+            end
+        end
+    end
+
+    local navItems = {}
+    local items = {}
+    local seq = 0
+    for entry in string.gmatch(body, "<entry[^>]*>(.-)</entry>") do
+        seq = seq + 1
+        local rawTitle = match(entry, "<title[^>]*>(.-)</title>")
+        local title = rawTitle and sanitizeDisplayText(ui.storeUnescapeXml(rawTitle)) or ""
+        if #title > 0 then
+            local rawId = match(entry, "<id[^>]*>(.-)</id>") or tostring(seq)
+            local entryId = ui.storeUnescapeXml(rawId)
+            local authors = {}
+            for aBlock in string.gmatch(entry, "<author[^>]*>(.-)</author>") do
+                local aName = match(aBlock, "<name[^>]*>(.-)</name>")
+                if aName then
+                    local cleanA = sanitizeDisplayText(ui.storeUnescapeXml(aName))
+                    if #cleanA > 0 then insert(authors, cleanA) end
+                end
+            end
+            local author = (#authors > 0) and table.concat(authors, ", ") or "Unknown Author"
+            local rawSummary = match(entry, "<summary[^>]*>(.-)</summary>") or match(entry, "<content[^>]*>(.-)</content>") or ""
+            local summary = sanitizeDisplayText(ui.storeUnescapeXml(rawSummary))
+
+            local bestAcqPath, bestExt, bestFmt, bestPri = nil, nil, nil, 99
+            local bestNavPath = nil
+
+            for tag in string.gmatch(entry, "<link%s+([^>]-)/?>") do
+                local rel = lower(match(tag, 'rel="([^"]+)"') or match(tag, "rel='([^']+)'") or "")
+                local ltype = lower(match(tag, 'type="([^"]+)"') or match(tag, "type='([^']+)'") or "")
+                local href = match(tag, 'href="([^"]+)"') or match(tag, "href='([^']+)'")
+                if href then
+                    local hrefL = lower(href)
+                    local isAcq = find(rel, "opds-spec.org/acquisition", 1, true)
+                        or rel == "acquisition"
+                        or rel == "enclosure"
+                        or find(hrefL, "/get/epub/", 1, true)
+                        or find(hrefL, "/get/pdb/", 1, true)
+                        or find(hrefL, "/get/txt/", 1, true)
+                        or find(hrefL, "/opds/download/", 1, true)
+
+                    if isAcq then
+                        local ext, fmt, pri = nil, nil, 99
+                        if find(ltype, "application/epub+zip", 1, true) or find(hrefL, "/epub/", 1, true) or match(hrefL, "%.epub$") or match(hrefL, "%.epub%?") then
+                            local isVariant = find(hrefL, "_advanced.epub", 1, true) or find(hrefL, ".kepub.epub", 1, true) or find(hrefL, "advanced.epub", 1, true)
+                            ext, fmt, pri = ".epub", "EPUB", isVariant and 1.5 or 1
+                        elseif find(ltype, "application/vnd.palm", 1, true) or find(hrefL, "/pdb/", 1, true) or match(hrefL, "%.pdb$") or match(hrefL, "%.pdb%?") then
+                            ext, fmt, pri = ".pdb", "PDB", 2
+                        elseif find(ltype, "text/plain", 1, true) or find(hrefL, "/txt/", 1, true) or match(hrefL, "%.txt$") or match(hrefL, "%.txt%?") then
+                            ext, fmt, pri = ".txt", "TXT", 3
+                        elseif match(hrefL, "%.xtc$") or match(hrefL, "%.xtc%?") then
+                            ext, fmt, pri = ".xtc", "XTC", 4
+                        end
+                        if ext and pri < bestPri then
+                            local resolved = ui.calibreResolvePath(href, currentPath)
+                            if resolved then
+                                bestAcqPath, bestExt, bestFmt, bestPri = resolved, ext, fmt, pri
+                            end
+                        end
+                    elseif not bestNavPath then
+                        if find(ltype, "application/atom+xml", 1, true)
+                            or rel == "subsection"
+                            or find(rel, "opds-spec.org/sort/", 1, true)
+                            or find(rel, "opds-spec.org/crawlable", 1, true)
+                        then
+                            bestNavPath = ui.calibreResolvePath(href, currentPath)
+                        end
+                    end
+                end
+            end
+
+            if bestAcqPath then
+                insert(items, {
+                    id = entryId,
+                    title = title,
+                    author = author,
+                    summary = summary,
+                    ext = bestExt,
+                    formatLabel = bestFmt,
+                    downloadPath = bestAcqPath,
+                    destPath = ui.storeBuildFilename(title, author, seq, bestExt),
+                    tags = {},
+                    downloads = 0,
+                    lang = bestFmt,
+                })
+            elseif bestNavPath then
+                insert(navItems, {
+                    title = title,
+                    subtitle = summary,
+                    path = bestNavPath,
+                })
+            end
+        end
+    end
+
+    return {
+        feedTitle = feedTitle,
+        navItems = navItems,
+        items = items,
+        totalCount = #navItems + #items,
+        nextPath = nextPath,
+        prevPath = prevPath,
+        searchTemplate = searchTemplate,
+    }
 end
 
 function ui.storeParseCatalogOpds(body)
@@ -6600,7 +7556,7 @@ function ui.storeParseCatalogOpds(body)
     local activeTab = ui.storeTabs[ui.store.tabIdx]
     local defaultTag = (activeTab and not activeTab.isSearch and activeTab.id ~= "popular") and activeTab.label or nil
 
-    for entry in gmatch(body, "<entry>(.-)</entry>") do
+    for entry in string.gmatch(body, "<entry>(.-)</entry>") do
         local idStr = match(entry, "<id>.-/ebooks/(%d+)%.opds</id>")
         local rawTitle = match(entry, "<title[^>]*>(.-)</title>")
         if idStr and rawTitle then
@@ -6626,9 +7582,11 @@ function ui.storeParseCatalogOpds(body)
                     author = author,
                     downloads = dlNum or 0,
                     lang = "EN",
+                    ext = ".epub",
+                    formatLabel = "EPUB",
                     tags = tags,
                     epubUrl = "https://www.gutenberg.org/cache/epub/" .. tostring(id) .. "/pg" .. tostring(id) .. "-images.epub",
-                    destPath = ui.storeBuildFilename(title, author, id),
+                    destPath = ui.storeBuildFilename(title, author, id, ".epub"),
                 })
             end
         end
@@ -6636,6 +7594,7 @@ function ui.storeParseCatalogOpds(body)
 
     return {
         items = items,
+        navItems = {},
         totalCount = #items,
         nextPath = nextPath,
         prevPath = prevPath,
@@ -6643,6 +7602,9 @@ function ui.storeParseCatalogOpds(body)
 end
 
 function ui.storeParseCatalogJson(body)
+    if ui.store.provider == "calibre" then
+        return ui.calibreParseOpds(body, ui.store.curPath)
+    end
     if type(body) == "string" and find(body, "<feed", 1, true) then
         return ui.storeParseCatalogOpds(body)
     end
@@ -6669,9 +7631,11 @@ function ui.storeParseCatalogJson(body)
                 author = author,
                 downloads = tonumber(r.download_count) or 0,
                 lang = "EN",
+                ext = ".epub",
+                formatLabel = "EPUB",
                 tags = {},
                 epubUrl = epubUrl,
-                destPath = ui.storeBuildFilename(title, author, id),
+                destPath = ui.storeBuildFilename(title, author, id, ".epub"),
             })
         end
     end
@@ -6679,6 +7643,7 @@ function ui.storeParseCatalogJson(body)
     collectgarbage("collect")
     return {
         items = items,
+        navItems = {},
         totalCount = #items,
         nextPath = nil,
         prevPath = nil,
@@ -6688,7 +7653,7 @@ end
 function ui.storeLaunchRequest(host, port, ssl, path, reason, mode, cacheKey)
     local st = ui.store
     ui.storeCleanupConn(false)
-    if not ui.netIsAllowedHost(host) then
+    if not ui.storeIsAllowedHost(host) then
         st.busy = false
         st.mode = nil
         if mode == "epub" then
@@ -6710,6 +7675,7 @@ function ui.storeLaunchRequest(host, port, ssl, path, reason, mode, cacheKey)
     st.curHost = host
     st.curPort = port
     st.curSsl = ssl
+    st.curPath = path
     st.curReason = reason
     st.curCacheKey = cacheKey
 
@@ -6787,10 +7753,10 @@ function ui.storeLaunchRequest(host, port, ssl, path, reason, mode, cacheKey)
             end
             if loc and st.redirects < 5 then
                 local rHost, rPort, rSsl, rPath = ui.netParseUrl(loc, st.curHost, st.curPort, st.curSsl)
-                if rHost and rPath and ui.netIsAllowedHost(rHost) then
+                if rHost and rPath and ui.storeIsAllowedHost(rHost) then
                     st.redirects = st.redirects + 1
                     if st.mode == "epub" then
-                        st.detailStatus = "Following mirror redirect..."
+                        st.detailStatus = "Following redirect..."
                     else
                         st.detail = "Following redirect..."
                     end
@@ -6821,7 +7787,7 @@ function ui.storeLaunchRequest(host, port, ssl, path, reason, mode, cacheKey)
             if st.bytesTotal > 0 then
                 st.detailStatus = format("Downloading 0 / %d KB...", max(1, floor((st.bytesTotal + 512) / 1024)))
             else
-                st.detailStatus = "Streaming EPUB to flash..."
+                st.detailStatus = "Streaming book to flash..."
             end
         elseif st.httpStatus == 200 and st.mode == "catalog" then
             st.status = "Receiving catalogue..."
@@ -6862,6 +7828,7 @@ function ui.storeLaunchRequest(host, port, ssl, path, reason, mode, cacheKey)
         local cKey = st.curCacheKey
         local body = (modeDone == "catalog" and st.chunks) and table.concat(st.chunks) or nil
         local head4 = st.headProbe
+        local dlExt = st.downloadExt or ".epub"
 
         ui.storeCleanupConn(false)
         st.busy = false
@@ -6871,6 +7838,10 @@ function ui.storeLaunchRequest(host, port, ssl, path, reason, mode, cacheKey)
             if modeDone == "epub" and pd.file.exists(st.tmpPath) then pd.file.delete(st.tmpPath) end
             local msg = sanitizeDisplayText(tostring(errStr))
             if modeDone == "epub" then st.detailError = msg else st.errorMsg = msg end
+        elseif statusCode == 401 then
+            if modeDone == "epub" and pd.file.exists(st.tmpPath) then pd.file.delete(st.tmpPath) end
+            local msg = "Login required (HTTP 401). Set user & password in Server tab."
+            if modeDone == "epub" then st.detailError = msg else st.errorMsg = msg end
         elseif statusCode ~= 200 then
             if modeDone == "epub" and pd.file.exists(st.tmpPath) then pd.file.delete(st.tmpPath) end
             local msg = format("Server returned HTTP %d.", statusCode)
@@ -6879,10 +7850,13 @@ function ui.storeLaunchRequest(host, port, ssl, path, reason, mode, cacheKey)
             local parsed = ui.storeParseCatalogJson(body)
             body = nil
             if parsed then
-                st.items = parsed.items
-                st.totalCount = parsed.totalCount
+                st.items = parsed.items or {}
+                st.navItems = parsed.navItems or {}
+                st.totalCount = parsed.totalCount or (#st.items + #st.navItems)
                 st.nextPath = parsed.nextPath
                 st.prevPath = parsed.prevPath
+                if parsed.feedTitle then st.calibreFeedTitle = parsed.feedTitle end
+                if parsed.searchTemplate then st.calibreSearchTemplate = parsed.searchTemplate end
                 st.selectedRow = 1
                 st.scrollTop = 1
                 anim.listInit = false
@@ -6901,8 +7875,13 @@ function ui.storeLaunchRequest(host, port, ssl, path, reason, mode, cacheKey)
                 st.errorMsg = "Could not parse catalogue response."
             end
         elseif modeDone == "epub" then
-            local isZip = (#head4 >= 4 and byte(head4, 1) == 80 and byte(head4, 2) == 75 and byte(head4, 3) == 3 and byte(head4, 4) == 4)
-            if isZip and received > 1024 and pd.file.exists(st.tmpPath) and st.destPath then
+            local validDownload
+            if dlExt == ".epub" then
+                validDownload = (#head4 >= 4 and byte(head4, 1) == 80 and byte(head4, 2) == 75 and byte(head4, 3) == 3 and byte(head4, 4) == 4) and received > 1024
+            else
+                validDownload = received > 128
+            end
+            if validDownload and pd.file.exists(st.tmpPath) and st.destPath then
                 if pd.file.exists(st.destPath) then pd.file.delete(st.destPath) end
                 local renamed = pd.file.rename(st.tmpPath, st.destPath)
                 if renamed then
@@ -6911,18 +7890,24 @@ function ui.storeLaunchRequest(host, port, ssl, path, reason, mode, cacheKey)
                     st.detailStatus = format("Saved (%d KB · %.1fs)! Press [A] to Read.", max(1, floor(received / 1024)), elapsed)
                 else
                     pd.file.delete(st.tmpPath)
-                    st.detailError = "Could not save EPUB to books/."
+                    st.detailError = "Could not save book to books/."
                 end
             else
                 if pd.file.exists(st.tmpPath) then pd.file.delete(st.tmpPath) end
-                st.detailError = "Download was not a valid EPUB file."
+                st.detailError = (dlExt == ".epub") and "Download was not a valid EPUB file." or "Download was empty or incomplete."
             end
         end
         isDirty = true
         wakeDisplay()
     end)
 
-    local okGet, getErr = conn:get(path)
+    local reqHeaders = (st.provider == "calibre") and ui.calibreAuthHeaders() or nil
+    local okGet, getErr
+    if reqHeaders then
+        okGet, getErr = conn:get(path, reqHeaders)
+    else
+        okGet, getErr = conn:get(path)
+    end
     if not okGet then
         ui.storeCleanupConn(true)
         st.busy = false
@@ -6955,6 +7940,7 @@ function ui.drawStoreDetailCard(now)
     local st = ui.store
     local item = st.detailBook
     if not item then return end
+    local isCalibre = (st.provider == "calibre")
 
     gfx.setColor(gfx.kColorBlack)
     gfx.setDitherPattern(0.55, gfx.image.kDitherTypeBayer4x4)
@@ -6971,12 +7957,18 @@ function ui.drawStoreDetailCard(now)
     gfx.drawTextInRect(item.author or "Unknown Author", 32, 62 + my, 336, 18, nil, "...")
     gfx.drawLine(32, 82 + my, 368, 82 + my)
 
-    -- Catalogue metadata + genre tag
-    local metaLine = (item.downloads and item.downloads > 0)
-        and format("PG #%d · %s · %s downloads", item.id, item.lang or "EN", ui.storeFormatCount(item.downloads))
-        or format("PG #%d · %s · Project Gutenberg", item.id, item.lang or "EN")
+    -- Catalogue metadata + summary/genre tag
+    local metaLine, tagStr
+    if isCalibre then
+        metaLine = format("Calibre · %s · %s", item.formatLabel or "EPUB", sanitizeDisplayText(st.calibreDisplayHost or "Server"))
+        tagStr = (item.summary and #item.summary > 0) and item.summary or "From your Calibre Content Server."
+    else
+        metaLine = (item.downloads and item.downloads > 0)
+            and format("PG #%d · %s · %s downloads", item.id, item.lang or "EN", ui.storeFormatCount(item.downloads))
+            or format("PG #%d · %s · Project Gutenberg", item.id, item.lang or "EN")
+        tagStr = (item.tags and #item.tags > 0) and table.concat(item.tags, " · ") or "Public Domain Classic"
+    end
     gfx.drawTextInRect(metaLine, 32, 88 + my, 336, 18, nil, "...")
-    local tagStr = (item.tags and #item.tags > 0) and table.concat(item.tags, " · ") or "Public Domain Classic"
     gfx.drawTextInRect(tagStr, 32, 108 + my, 336, 32, nil, "...")
 
     -- Action / Download progress box
@@ -6985,7 +7977,7 @@ function ui.drawStoreDetailCard(now)
     local installed = ui.storeFindInstalledBook(item)
     local isDownloading = st.busy and st.mode == "epub"
     if isDownloading then
-        gfx.drawTextInRect(sanitizeDisplayText(st.detailStatus or "Downloading EPUB..."), 40, boxY + 6, 320, 18, nil, "...")
+        gfx.drawTextInRect(sanitizeDisplayText(st.detailStatus or "Downloading book..."), 40, boxY + 6, 320, 18, nil, "...")
         local barX, barY, barW = 40, boxY + 30, 320
         gfx.drawRect(barX, barY, barW, 10)
         if st.bytesTotal > 0 then
@@ -7004,26 +7996,44 @@ function ui.drawStoreDetailCard(now)
         gfx.drawTextInRect(sanitizeDisplayText(msg), 40, boxY + 8, 320, 18, nil, "...")
         ui.drawRichText("Press [A] to open & start reading.", 40, boxY + 28, kTextAlignment.left)
     else
-        gfx.drawTextInRect("Free Public-Domain EPUB", 40, boxY + 8, 320, 18, nil, "...")
+        gfx.drawTextInRect(isCalibre and ("Calibre " .. (item.formatLabel or "EPUB") .. " Download") or "Free Public-Domain EPUB", 40, boxY + 8, 320, 18, nil, "...")
         gfx.drawTextInRect("Saves to books/ for offline reading.", 40, boxY + 28, 320, 18, nil, "...")
     end
 
+    local dlLabel = "[A] Download " .. (item.formatLabel or "EPUB") .. " · [B] Back"
     local hint = isDownloading and "[B] Cancel Download"
-        or (installed and "[A] Read Now · [B] Back" or "[A] Download EPUB · [B] Back")
+        or (installed and "[A] Read Now · [B] Back" or dlLabel)
     ui.drawRichText(hint, SCREEN_W / 2, 203 + my, kTextAlignment.center)
     setUiFont()
 end
 
 function ui.drawStore(now)
     local st = ui.store
+    local isCalibre = (st.provider == "calibre")
+    local tabs = ui.storeActiveTabs()
     gfx.clear(gfx.kColorWhite)
     gfx.setColor(gfx.kColorBlack)
 
-    -- Top Header (18px): Title + Wi-Fi/Page status
+    -- Top Header (18px): Title + Wi-Fi/Host status
     setUiMetaFont()
-    gfx.drawText("*Gutenberg Store*", 12, 2)
+    if isCalibre then
+        local cat = ui.getActiveOpdsCatalogue()
+        local baseName = (cat and cat.name) or "OPDS Catalogue"
+        local hdrTitle = "*" .. sanitizeDisplayText(baseName) .. "*"
+        local topCrumb = st.calibreStack[#st.calibreStack]
+        if tabs[st.tabIdx] and tabs[st.tabIdx].isPresets and st.presetAddMode then
+            hdrTitle = "*Add OPDS Catalogue*"
+        elseif tabs[st.tabIdx] and not tabs[st.tabIdx].isSetup and not tabs[st.tabIdx].isPresets and not tabs[st.tabIdx].isSearch and topCrumb and #st.calibreStack > 1 then
+            hdrTitle = "*" .. sanitizeDisplayText(baseName) .. "* · " .. sanitizeDisplayText(topCrumb.label or "")
+        end
+        gfx.drawTextInRect(hdrTitle, 12, 2, 230, UI_META_H + 2, nil, "...")
+    else
+        gfx.drawText("*Gutenberg Store*", 12, 2)
+    end
     local rightStatus
-    if st.totalCount > 0 and not st.busy then
+    if isCalibre and #(st.calibreDisplayHost or "") > 0 then
+        rightStatus = sanitizeDisplayText(st.calibreDisplayHost)
+    elseif st.totalCount > 0 and not st.busy then
         rightStatus = format("Pg %d · %s", st.page, ui.netWifiLabel())
     else
         rightStatus = "Wi-Fi: " .. ui.netWifiLabel()
@@ -7032,8 +8042,8 @@ function ui.drawStore(now)
 
     -- Category Tab Strip (y = 19..37) — measure active bold text with gfx.getTextSize(lbl)
     local tx = 10
-    for i = 1, #ui.storeTabs do
-        local tab = ui.storeTabs[i]
+    for i = 1, #tabs do
+        local tab = tabs[i]
         local isSel = (i == st.tabIdx)
         local lbl = isSel and ("*" .. tab.label .. "*") or tab.label
         local textW = gfx.getTextSize(lbl)
@@ -7051,7 +8061,7 @@ function ui.drawStore(now)
     gfx.drawLine(0, 38, SCREEN_W, 38)
 
     local rows = ui.storeGetRows()
-    local activeTab = ui.storeTabs[st.tabIdx]
+    local activeTab = tabs[st.tabIdx]
 
     -- Main Body (y = 40..216)
     if st.busy and st.mode == "catalog" then
@@ -7063,24 +8073,24 @@ function ui.drawStore(now)
         gfx.drawRoundRect(barX, barY, barW, 10, 3)
         local pulse = floor(((now / 14) % max(1, barW - 48)))
         gfx.fillRoundRect(barX + 2 + pulse, barY + 2, 44, 6, 2)
-    elseif st.errorMsg then
+    elseif st.errorMsg and not (activeTab and (activeTab.isSetup or activeTab.isPresets)) then
         setUiFont()
-        gfx.drawTextAligned("*Could Not Reach Store*", SCREEN_W / 2, 86, kTextAlignment.center)
+        gfx.drawTextAligned(isCalibre and "*Could Not Reach Catalogue*" or "*Could Not Reach Store*", SCREEN_W / 2, 82, kTextAlignment.center)
         setUiMetaFont()
-        gfx.drawTextInRect(sanitizeDisplayText(st.errorMsg), 28, 112, 344, 40, nil, "...", kTextAlignment.center)
-        ui.drawRichText("Press [A] to retry · [B] Exit", SCREEN_W / 2, 160, kTextAlignment.center)
+        gfx.drawTextInRect(sanitizeDisplayText(st.errorMsg), 28, 108, 344, 44, nil, "...", kTextAlignment.center)
+        ui.drawRichText(isCalibre and "[A] Retry · [R] Server · [B] Exit" or "Press [A] to retry · [B] Exit", SCREEN_W / 2, 160, kTextAlignment.center)
     elseif #rows == 0 or (activeTab and activeTab.isSearch and #st.searchQuery == 0) then
         if activeTab and activeTab.isSearch and #st.searchQuery == 0 then
             setUiFont()
-            gfx.drawTextAligned("*Search Project Gutenberg*", SCREEN_W / 2, 84, kTextAlignment.center)
+            gfx.drawTextAligned(isCalibre and "*Search Calibre Library*" or "*Search Project Gutenberg*", SCREEN_W / 2, 84, kTextAlignment.center)
             setUiMetaFont()
-            gfx.drawTextAligned("Browse 70,000+ free public-domain EPUBs.", SCREEN_W / 2, 110, kTextAlignment.center)
+            gfx.drawTextAligned(isCalibre and ("Query " .. sanitizeDisplayText(st.calibreDisplayHost or "your Calibre server")) or "Browse 70,000+ free public-domain EPUBs.", SCREEN_W / 2, 110, kTextAlignment.center)
             ui.drawRichText("Press [A] to type a title or author.", SCREEN_W / 2, 134, kTextAlignment.center)
         else
             setUiFont()
             gfx.drawTextAligned("*No Books Found*", SCREEN_W / 2, 94, kTextAlignment.center)
             setUiMetaFont()
-            ui.drawRichText("Try another category or press [A] to search.", SCREEN_W / 2, 122, kTextAlignment.center)
+            ui.drawRichText("Try another section or press [A] to search.", SCREEN_W / 2, 122, kTextAlignment.center)
         end
     else
         local visRows = 4
@@ -7110,7 +8120,14 @@ function ui.drawStore(now)
                 if r.kind == "book" then
                     local b = r.book
                     local installed = ui.storeFindInstalledBook(b) ~= nil
-                    local badge = installed and "Saved" or ((b.downloads and b.downloads > 0) and ui.storeFormatCount(b.downloads) or ("#" .. tostring(b.id)))
+                    local badge
+                    if installed then
+                        badge = "Saved"
+                    elseif isCalibre then
+                        badge = b.formatLabel or "EPUB"
+                    else
+                        badge = (b.downloads and b.downloads > 0) and ui.storeFormatCount(b.downloads) or ("#" .. tostring(b.id))
+                    end
                     local bw = uiMetaFont:getTextWidth(badge)
                     setUiFont()
                     gfx.drawTextInRect(isSel and ("*" .. b.title .. "*") or b.title, 16, y + 2, SCREEN_W - 44 - bw, UI_FONT_H + 2, nil, "...")
@@ -7121,6 +8138,29 @@ function ui.drawStore(now)
                         subTxt = subTxt .. " · " .. b.tags[1]
                     end
                     gfx.drawTextInRect(subTxt, 16, y + 21, SCREEN_W - 42, UI_META_H + 2, nil, "...")
+                elseif r.kind == "nav" and r.nav then
+                    local nav = r.nav
+                    local badge = "Open >"
+                    local bw = uiMetaFont:getTextWidth(badge)
+                    setUiFont()
+                    gfx.drawTextInRect(isSel and ("*" .. nav.title .. "*") or nav.title, 16, y + 2, SCREEN_W - 44 - bw, UI_FONT_H + 2, nil, "...")
+                    setUiMetaFont()
+                    gfx.drawTextAligned(badge, SCREEN_W - 22, y + 4, kTextAlignment.right)
+                    local subTxt = (#(nav.subtitle or "") > 0) and nav.subtitle or "Calibre OPDS section"
+                    gfx.drawTextInRect(subTxt, 16, y + 21, SCREEN_W - 42, UI_META_H + 2, nil, "...")
+                elseif r.kind == "opdsPreset" then
+                    local badge = r.badge or "OPDS"
+                    local bw = uiMetaFont:getTextWidth(badge)
+                    setUiFont()
+                    gfx.drawTextInRect(isSel and ("*" .. r.label .. "*") or r.label, 16, y + 2, SCREEN_W - 44 - bw, UI_FONT_H + 2, nil, "...")
+                    setUiMetaFont()
+                    gfx.drawTextAligned(badge, SCREEN_W - 22, y + 4, kTextAlignment.right)
+                    gfx.drawTextInRect(sanitizeDisplayText(r.value or ""), 16, y + 21, SCREEN_W - 42, UI_META_H + 2, nil, "...")
+                elseif r.kind == "calibreField" or r.kind == "calibreConnect" or r.kind == "removeCatalogue" then
+                    setUiFont()
+                    gfx.drawTextInRect(isSel and ("*" .. r.label .. "*") or r.label, 16, y + 2, SCREEN_W - 42, UI_FONT_H + 2, nil, "...")
+                    setUiMetaFont()
+                    gfx.drawTextInRect(sanitizeDisplayText(r.value or ""), 16, y + 21, SCREEN_W - 42, UI_META_H + 2, nil, "...")
                 else
                     setUiFont()
                     local lbl = isSel and ("*" .. r.label .. "*") or r.label
@@ -7140,9 +8180,20 @@ function ui.drawStore(now)
     -- Bottom Control Strip (20px)
     gfx.drawLine(0, 219, SCREEN_W, 219)
     setUiMetaFont()
-    local footerHint = (st.busy and st.mode == "catalog")
-        and "[B] Cancel"
-        or "[U/D] Browse · [L/R] Genre · [A] Open · [B] Library"
+    local footerHint
+    if st.busy and st.mode == "catalog" then
+        footerHint = "[B] Cancel"
+    elseif isCalibre and activeTab and activeTab.isPresets then
+        footerHint = "[U/D] Presets · [A] Use Preset · [B] Library"
+    elseif isCalibre and activeTab and activeTab.isSetup then
+        footerHint = "[A] Edit/Connect · [L/R] Tabs · [B] Library"
+    elseif isCalibre then
+        footerHint = (#st.calibreStack > 1)
+            and "[U/D] Browse · [A] Open · [B] Up"
+            or "[U/D] Browse · [L/R] Tabs · [A] Open · [B] Library"
+    else
+        footerHint = "[U/D] Browse · [L/R] Genre · [A] Open · [B] Library"
+    end
     ui.drawRichText(footerHint, SCREEN_W / 2, 222, kTextAlignment.center)
     setUiFont()
 
@@ -7602,51 +8653,67 @@ function ui.drawStoreHubCard(card, x, y, w, h, isSelected)
         gfx.drawRoundRect(rx, ry, w, h, 3)
     end
 
-    -- Distinct fixed-design 1-bit emblem per service card (zero Wi-Fi on Home)
+    -- Distinct fixed-design 1-bit emblem per service card (compact to fit full 2-line title cleanly)
     local cx = rx + floor(w / 2)
-    local ey = ry + 12
-    if card.id == "gutenberg" then
+    local ey = ry + 8
+    local iconKind = card.iconKind or card.id
+    if iconKind == "gutenberg" then
         -- Classic open-book press spread
-        gfx.drawRect(rx + 14, ey, 19, 25)
-        gfx.drawRect(rx + 35, ey, 19, 25)
-        gfx.drawLine(rx + 18, ey + 6, rx + 29, ey + 6)
-        gfx.drawLine(rx + 18, ey + 12, rx + 29, ey + 12)
-        gfx.drawLine(rx + 18, ey + 18, rx + 26, ey + 18)
-        gfx.drawLine(rx + 39, ey + 6, rx + 50, ey + 6)
-        gfx.drawLine(rx + 39, ey + 12, rx + 50, ey + 12)
-        gfx.drawLine(rx + 39, ey + 18, rx + 47, ey + 18)
-    elseif card.id == "standard-ebooks" then
+        gfx.drawRect(rx + 15, ey, 18, 22)
+        gfx.drawRect(rx + 35, ey, 18, 22)
+        gfx.drawLine(rx + 19, ey + 5, rx + 29, ey + 5)
+        gfx.drawLine(rx + 19, ey + 11, rx + 29, ey + 11)
+        gfx.drawLine(rx + 19, ey + 16, rx + 26, ey + 16)
+        gfx.drawLine(rx + 39, ey + 5, rx + 49, ey + 5)
+        gfx.drawLine(rx + 39, ey + 11, rx + 49, ey + 11)
+        gfx.drawLine(rx + 39, ey + 16, rx + 46, ey + 16)
+    elseif iconKind == "standard-ebooks" then
         -- Framed monograph diamond medallion
-        gfx.drawRect(rx + 16, ey + 1, 36, 24)
-        gfx.drawPolygon(cx, ey + 4, cx + 11, ey + 13, cx, ey + 22, cx - 11, ey + 13)
-        gfx.fillCircleAtPoint(cx, ey + 13, 3)
-    elseif card.id == "calibre" then
+        gfx.drawRect(rx + 16, ey + 1, 36, 21)
+        gfx.drawPolygon(cx, ey + 3, cx + 10, ey + 11, cx, ey + 19, cx - 10, ey + 11)
+        gfx.fillCircleAtPoint(cx, ey + 11, 3)
+    elseif iconKind == "calibre" then
         -- Three standing spines + sync arrows
-        gfx.drawRect(rx + 15, ey + 3, 9, 21)
-        gfx.drawRect(rx + 26, ey + 1, 9, 23)
-        gfx.drawRect(rx + 37, ey + 5, 9, 19)
-        gfx.fillRect(rx + 17, ey + 7, 5, 2)
-        gfx.fillRect(rx + 28, ey + 5, 5, 2)
-        gfx.drawLine(rx + 49, ey + 10, rx + 55, ey + 10)
-        gfx.fillTriangle(rx + 55, ey + 7, rx + 55, ey + 13, rx + 59, ey + 10)
-        gfx.drawLine(rx + 52, ey + 18, rx + 58, ey + 18)
-        gfx.fillTriangle(rx + 52, ey + 15, rx + 52, ey + 21, rx + 48, ey + 18)
+        gfx.drawRect(rx + 15, ey + 2, 9, 19)
+        gfx.drawRect(rx + 26, ey, 9, 21)
+        gfx.drawRect(rx + 37, ey + 4, 9, 17)
+        gfx.fillRect(rx + 17, ey + 6, 5, 2)
+        gfx.fillRect(rx + 28, ey + 4, 5, 2)
+        gfx.drawLine(rx + 49, ey + 8, rx + 55, ey + 8)
+        gfx.fillTriangle(rx + 55, ey + 5, rx + 55, ey + 11, rx + 59, ey + 8)
+        gfx.drawLine(rx + 52, ey + 16, rx + 58, ey + 16)
+        gfx.fillTriangle(rx + 52, ey + 13, rx + 52, ey + 19, rx + 48, ey + 16)
+    elseif iconKind == "opds" then
+        -- Networked OPDS catalogue globe/feed emblem
+        gfx.drawCircleAtPoint(cx, ey + 11, 10)
+        gfx.drawLine(cx - 10, ey + 11, cx + 10, ey + 11)
+        gfx.drawLine(cx, ey + 1, cx, ey + 21)
+        gfx.drawRect(cx - 5, ey + 4, 10, 14)
+    elseif iconKind == "add" then
+        -- Crisp plus badge for adding a custom OPDS catalogue
+        gfx.drawRoundRect(rx + 18, ey + 1, 32, 20, 3)
+        gfx.fillRect(cx - 1, ey + 5, 3, 12)
+        gfx.fillRect(cx - 6, ey + 10, 13, 3)
     else
         -- Folio Storage drive & capacity gauge
-        gfx.drawRoundRect(rx + 14, ey + 2, 40, 22, 3)
-        gfx.drawRect(rx + 19, ey + 14, 30, 5)
-        gfx.fillRect(rx + 20, ey + 15, 18, 3)
-        gfx.fillCircleAtPoint(rx + 22, ey + 8, 2)
-        gfx.drawLine(rx + 28, ey + 8, rx + 47, ey + 8)
+        gfx.drawRoundRect(rx + 14, ey + 1, 40, 20, 3)
+        gfx.drawRect(rx + 19, ey + 12, 30, 5)
+        gfx.fillRect(rx + 20, ey + 13, 18, 3)
+        gfx.fillCircleAtPoint(rx + 22, ey + 7, 2)
+        gfx.drawLine(rx + 28, ey + 7, rx + 47, ey + 7)
     end
 
-    -- Bold short code + bottom status pill
-    setUiFont()
-    gfx.drawTextAligned("*" .. sanitizeDisplayText(card.shortCode or "") .. "*", cx, ry + 45, kTextAlignment.center)
-
+    -- Full readable 2-line service name (no cryptic abbreviations)
     setUiMetaFont()
+    local line1 = sanitizeDisplayText((card.cardLines and card.cardLines[1]) or card.title or "")
+    local line2 = sanitizeDisplayText((card.cardLines and card.cardLines[2]) or "")
+    gfx.drawTextAligned("*" .. line1 .. "*", cx, ry + 35, kTextAlignment.center)
+    if #line2 > 0 then
+        gfx.drawTextAligned("*" .. line2 .. "*", cx, ry + 51, kTextAlignment.center)
+    end
+
     local badgeStr = sanitizeDisplayText(card.badge or "")
-    local pillX, pillY, pillW, pillH = rx + 6, ry + h - 22, w - 12, 15
+    local pillX, pillY, pillW, pillH = rx + 6, ry + h - 21, w - 12, 15
     if card.available then
         gfx.fillRoundRect(pillX, pillY, pillW, pillH, 3)
         gfx.setImageDrawMode(gfx.kDrawModeInverted)
@@ -7915,7 +8982,63 @@ function ui.drawLibrary(now)
             setUiFont()
         end
 
-        if currentTabIdx == #state.folders + 1 then
+        if currentTabIdx == ui.TAB_STORES_HUB then
+            -- 4-Row Editorial Stores & Sync List (full parity with Home Stores & Sync shelf)
+            local cards = ui.storeHubCards or {}
+            local endIdx = min(#cards, libScrollTop + LIB_VISIBLE_ROWS - 1)
+            local rowH = hasFilter and 36 or 40
+            local rowPitch = hasFilter and 40 or 44
+            local yStart = hasFilter and 52 or 35
+
+            for i = libScrollTop, endIdx do
+                local vis = i - libScrollTop
+                local y = yStart + vis * rowPitch
+                local card = cards[i]
+                local isSel = (i == selectedBookIdx)
+                local badge = card.available and (card.badge or "Open") or "Soon"
+                local rw = uiMetaFont:getTextWidth(badge)
+
+                setUiFont()
+                gfx.drawTextInRect(
+                    isSel and ("*" .. sanitizeDisplayText(card.title) .. "*") or sanitizeDisplayText(card.title),
+                    18,
+                    y + 2,
+                    SCREEN_W - 52 - rw,
+                    UI_FONT_H + 2,
+                    nil,
+                    "...",
+                    kTextAlignment.left
+                )
+                setUiMetaFont()
+                gfx.drawTextAligned(badge, SCREEN_W - 22, y + 4, kTextAlignment.right)
+                gfx.drawTextInRect(
+                    sanitizeDisplayText(card.subtitle or ""),
+                    18,
+                    y + 20,
+                    SCREEN_W - 44,
+                    UI_META_H + 2,
+                    nil,
+                    "...",
+                    kTextAlignment.left
+                )
+                setUiFont()
+
+                if vis < LIB_VISIBLE_ROWS - 1 and i < #cards then
+                    gfx.drawLine(14, y + rowH + 2, SCREEN_W - 18, y + rowH + 2)
+                end
+            end
+
+            if #cards > 0 then
+                local selY = hasFilter
+                    and (yStart + (selectedBookIdx - libScrollTop) * rowPitch)
+                    or floor(evalTween(anim.libSelY, now))
+                gfx.setColor(gfx.kColorXOR)
+                gfx.fillRoundRect(10, selY, SCREEN_W - 24, rowH, 5)
+                gfx.setColor(gfx.kColorBlack)
+            end
+
+            ui.drawScrollBar(SCREEN_W - 8, yStart + 2, 162, #cards, LIB_VISIBLE_ROWS, libScrollTop)
+        elseif currentTabIdx == #state.folders + 1 then
             gfx.drawTextAligned("*Create a Custom Shelf*", SCREEN_W / 2, 90, kTextAlignment.center)
             setUiMetaFont()
             ui.drawRichText("Press [A] to name a new folder.", SCREEN_W / 2, 118, kTextAlignment.center)
@@ -8037,6 +9160,8 @@ function ui.drawLibrary(now)
         else
             bottomHint = "[A] Open · [L/R] Books · [U/D] Shelves · [B] List"
         end
+    elseif currentTabIdx == ui.TAB_STORES_HUB then
+        bottomHint = "[A] Open · [B] Home · [L/R] Tab"
     else
         bottomHint = "[A] Open · Hold [A] Options · [B] Home · [L/R] Tab"
     end
@@ -8315,6 +9440,20 @@ function ui.switchShelfTab(nextTab)
     refreshVisibleBooks()
 end
 
+function ui.stepListTab(delta)
+    local tabs = computeTabLayout()
+    if #tabs == 0 then return end
+    local curPos = 1
+    for i = 1, #tabs do
+        if tabs[i].idx == currentTabIdx then
+            curPos = i
+            break
+        end
+    end
+    local nextPos = max(1, min(#tabs, curPos + delta))
+    ui.switchShelfTab(tabs[nextPos].idx)
+end
+
 function ui.moveSettingsSelection(nextRow)
     local now = pd.getCurrentTimeMilliseconds()
     local prevDockY = evalTween(anim.typoY, now)
@@ -8532,7 +9671,7 @@ function pd.AButtonDown()
         if tutorialStep < TUTORIAL_STEP_COUNT then
             tutorialStep = tutorialStep + 1
         else
-            ui.finishTutorial()
+            ui.finishTutorial(true)
         end
         return
     end
@@ -8555,11 +9694,12 @@ function pd.AButtonDown()
             return
         end
         if st.busy then return end
-        if st.errorMsg then
+        local tabs = ui.storeActiveTabs()
+        local activeTab = tabs[st.tabIdx]
+        if st.errorMsg and not (activeTab and (activeTab.isSetup or activeTab.isPresets)) then
             ui.storeSelectTab(st.tabIdx, true)
             return
         end
-        local activeTab = ui.storeTabs[st.tabIdx]
         if activeTab and activeTab.isSearch and #st.searchQuery == 0 then
             ui.storePromptSearch()
             return
@@ -8567,7 +9707,23 @@ function pd.AButtonDown()
         local rows = ui.storeGetRows()
         local chosen = rows[st.selectedRow]
         if not chosen then return end
-        if chosen.kind == "searchPrompt" then
+        if chosen.kind == "opdsPreset" and chosen.preset then
+            ui.applyOpdsPreset(chosen.preset, chosen.addAsNew)
+        elseif chosen.kind == "removeCatalogue" then
+            ui.removeActiveOpdsCatalogue()
+        elseif chosen.kind == "calibreField" then
+            ui.calibrePromptField(chosen.field)
+        elseif chosen.kind == "calibreConnect" then
+            if ui.calibreSyncServerConfig() then
+                ui.calibreConnectRoot(true)
+            else
+                ui.calibrePromptField("url")
+            end
+        elseif chosen.kind == "calibreBack" then
+            ui.calibrePopStack()
+        elseif chosen.kind == "nav" and chosen.nav then
+            ui.calibreOpenNav(chosen.nav)
+        elseif chosen.kind == "searchPrompt" then
             ui.storePromptSearch()
         elseif chosen.kind == "prevPage" and st.prevPath then
             ui.storeQueueCatalog(st.prevPath, max(1, st.page - 1), "Loading previous page...", false)
@@ -8696,7 +9852,7 @@ function pd.AButtonDown()
             closeModal()
             return
         end
-        if state.libViewMode ~= "list" and currentTabIdx == ui.TAB_STORES_HUB then
+        if currentTabIdx == ui.TAB_STORES_HUB then
             local cards = ui.storeHubCards
             local cIdx = max(1, min(#cards, selectedBookIdx or 1))
             ui.activateStoreHubCard(cards[cIdx])
@@ -8793,6 +9949,8 @@ function pd.BButtonDown()
     end
     if scene == SCENE_STORE then
         local st = ui.store
+        local tabs = ui.storeActiveTabs()
+        local activeTab = tabs[st.tabIdx]
         if st.detailBook then
             if st.busy and st.mode == "epub" then
                 ui.storeCancelRequest(false)
@@ -8808,6 +9966,8 @@ function pd.BButtonDown()
             ui.storeCancelRequest(false)
             st.errorMsg = "Request cancelled."
             wakeDisplay()
+        elseif st.provider == "calibre" and (not activeTab or (not activeTab.isSetup and not activeTab.isPresets and not activeTab.isSearch)) and ui.calibrePopStack() then
+            -- Navigated up one level in OPDS breadcrumb stack
         else
             ui.storeClose(true)
         end
@@ -8853,6 +10013,15 @@ function pd.upButtonDown()
         ui.scrollFootnoteBy(-step)
         return
     end
+    if activeModal == MODAL_TUTORIAL then
+        if tutorialStep == 2 then
+            ui.applyWizardTypography(ui.wizard.typoIdx - 1)
+        elseif tutorialStep == 3 then
+            ui.wizard.bookSourceIdx = ((ui.wizard.bookSourceIdx - 2) % #ui.wizard.bookSources) + 1
+            wakeDisplay()
+        end
+        return
+    end
     if activeModal == MODAL_SETTINGS then
         ui.moveSettingsSelection(((settingsSelectedRow - 2) % SETTINGS_ROW_COUNT) + 1)
         return
@@ -8883,9 +10052,12 @@ function pd.upButtonDown()
             end
         elseif state.libViewMode ~= "list" then
             ui.selectShelfRow(ui.getActiveShelfRowIndex() - 1)
-        elseif #visibleBooks > 0 then
-            selectedBookIdx = ((selectedBookIdx - 2) % #visibleBooks) + 1
-            syncLibrarySelection(true)
+        else
+            local listTotal = (currentTabIdx == ui.TAB_STORES_HUB) and #(ui.storeHubCards or {}) or #visibleBooks
+            if listTotal > 0 then
+                selectedBookIdx = ((selectedBookIdx - 2) % listTotal) + 1
+                syncLibrarySelection(true)
+            end
         end
     elseif scene == SCENE_READER then
         if activeModal == MODAL_NAV then
@@ -8911,6 +10083,15 @@ function pd.downButtonDown()
     if activeModal == MODAL_FOOTNOTE then
         local step = (ui.fnModal.lineH >= 38) and ui.fnModal.lineH or (ui.fnModal.lineH * 2)
         ui.scrollFootnoteBy(step)
+        return
+    end
+    if activeModal == MODAL_TUTORIAL then
+        if tutorialStep == 2 then
+            ui.applyWizardTypography(ui.wizard.typoIdx + 1)
+        elseif tutorialStep == 3 then
+            ui.wizard.bookSourceIdx = (ui.wizard.bookSourceIdx % #ui.wizard.bookSources) + 1
+            wakeDisplay()
+        end
         return
     end
     if activeModal == MODAL_SETTINGS then
@@ -8943,9 +10124,12 @@ function pd.downButtonDown()
             end
         elseif state.libViewMode ~= "list" then
             ui.selectShelfRow(ui.getActiveShelfRowIndex() + 1)
-        elseif #visibleBooks > 0 then
-            selectedBookIdx = (selectedBookIdx % #visibleBooks) + 1
-            syncLibrarySelection(true)
+        else
+            local listTotal = (currentTabIdx == ui.TAB_STORES_HUB) and #(ui.storeHubCards or {}) or #visibleBooks
+            if listTotal > 0 then
+                selectedBookIdx = (selectedBookIdx % listTotal) + 1
+                syncLibrarySelection(true)
+            end
         end
     elseif scene == SCENE_READER then
         if activeModal == MODAL_NAV then
@@ -8991,7 +10175,7 @@ function pd.leftButtonDown()
                 syncLibrarySelection(true)
             end
         else
-            ui.switchShelfTab(max(-1, currentTabIdx - 1))
+            ui.stepListTab(-1)
         end
     elseif scene == SCENE_READER then
         if activeModal == MODAL_NAV then
@@ -9054,8 +10238,7 @@ function pd.rightButtonDown()
                 syncLibrarySelection(true)
             end
         else
-            local maxTab = (#state.folders < MAX_CUSTOM_FOLDERS) and (#state.folders + 1) or #state.folders
-            ui.switchShelfTab(min(maxTab, currentTabIdx + 1))
+            ui.stepListTab(1)
         end
     elseif scene == SCENE_READER then
         if activeModal == MODAL_NAV then
@@ -9104,7 +10287,13 @@ function pd.cranked(change, _)
         local ticks = consumeMenuCrankTicks(change)
         if ticks ~= 0 then
             wakeDisplay()
-            tutorialStep = max(1, min(TUTORIAL_STEP_COUNT, tutorialStep + ticks))
+            if tutorialStep == 2 then
+                ui.applyWizardTypography(ui.wizard.typoIdx + ticks)
+            elseif tutorialStep == 3 then
+                ui.wizard.bookSourceIdx = ((ui.wizard.bookSourceIdx - 1 + ticks) % #ui.wizard.bookSources) + 1
+            else
+                tutorialStep = max(1, min(TUTORIAL_STEP_COUNT, tutorialStep + ticks))
+            end
         end
         return
     end
@@ -9142,9 +10331,14 @@ function pd.cranked(change, _)
                 ui.moveFolderSelection(folderSelectedRow + ticks)
             else
                 local activeRow = (state.libViewMode ~= "list" and ui.getActiveShelfRow) and ui.getActiveShelfRow() or nil
-                local itemTotal = (state.libViewMode ~= "list" and activeRow and ui.getShelfRowItemCount)
-                    and ui.getShelfRowItemCount(activeRow)
-                    or #visibleBooks
+                local itemTotal
+                if state.libViewMode ~= "list" and activeRow and ui.getShelfRowItemCount then
+                    itemTotal = ui.getShelfRowItemCount(activeRow)
+                elseif state.libViewMode == "list" and currentTabIdx == ui.TAB_STORES_HUB then
+                    itemTotal = #(ui.storeHubCards or {})
+                else
+                    itemTotal = #visibleBooks
+                end
                 selectedBookIdx = max(1, min(max(1, itemTotal), selectedBookIdx + ticks))
                 syncLibrarySelection(true)
             end
@@ -9311,10 +10505,18 @@ setupMenus = function()
             ui.store.detailBook = nil
             ui.storePromptSearch()
         end)
-        sysMenu:addMenuItem("Refresh", function()
-            ui.store.detailBook = nil
-            ui.storeSelectTab(ui.store.tabIdx, true)
-        end)
+        if ui.store.provider == "calibre" then
+            sysMenu:addMenuItem("Server URL", function()
+                ui.storeCancelRequest(false)
+                ui.store.detailBook = nil
+                ui.storeSelectTab(3, false)
+            end)
+        else
+            sysMenu:addMenuItem("Refresh", function()
+                ui.store.detailBook = nil
+                ui.storeSelectTab(ui.store.tabIdx, true)
+            end)
+        end
         return
     end
 

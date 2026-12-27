@@ -23,10 +23,12 @@ import {
 } from './types';
 import {
   buildLibraryShelfRows,
+  buildStoreHubCards,
   computeShelfScrollX,
   filterBooksByQuery,
   getShelfRowItemCount,
   searchBookBody,
+  stepListTabIndex,
   TAB_RECENTLY_ADDED,
   TAB_STORES_HUB,
   type BookOpenRect,
@@ -50,7 +52,6 @@ import {
   createFolder,
   deleteFolderAt,
   getBooksForTab,
-  getMaxTabIndex,
   isRangeBookmarked,
   resetBookProgress,
   TAB_ALL_BOOKS,
@@ -69,7 +70,18 @@ import {
   estimateBookStorageBytes,
   formatStorageBytes,
 } from './lib/storageManager';
-import { stepTutorial, TUTORIAL_STEPS } from './lib/tutorialSteps';
+import {
+  buildDefaultOpdsCatalogues,
+  MAX_OPDS_CATALOGUES,
+  type OpdsCataloguePreset,
+  type SavedOpdsCatalogue,
+} from './lib/calibreOpds';
+import {
+  stepTutorial,
+  TUTORIAL_STEPS,
+  WIZARD_BOOK_SOURCES,
+  WIZARD_TYPOGRAPHY_PRESETS,
+} from './lib/tutorialSteps';
 import {
   blitPdbImageToCanvas2D,
   compress1BitPage,
@@ -90,6 +102,11 @@ import {
   GutenbergStoreScreen,
   type GutenbergStoreHandle,
 } from './components/GutenbergStoreScreen';
+import {
+  CalibreSyncScreen,
+  type CalibreSyncHandle,
+  type OpdsTabId,
+} from './components/CalibreSyncScreen';
 import { SHELF_COVER_H, SHELF_COVER_W } from './components/BookCoverCard';
 
 const HOLD_BOOKMARK_MS = 500;
@@ -100,7 +117,14 @@ export function App() {
   const [scene, setScene] = useState<Scene>('LIBRARY');
   const [showGutenbergStore, setShowGutenbergStore] = useState<boolean>(false);
   const storeRef = useRef<GutenbergStoreHandle | null>(null);
+  const [showCalibreSync, setShowCalibreSync] = useState<boolean>(false);
+  const [activeOpdsCatalogueId, setActiveOpdsCatalogueId] = useState<string>('calibre');
+  const [opdsOpenTab, setOpdsOpenTab] = useState<OpdsTabId | undefined>(undefined);
+  const [opdsPresetAddMode, setOpdsPresetAddMode] = useState<boolean>(false);
+  const calibreRef = useRef<CalibreSyncHandle | null>(null);
   const [activeModal, setActiveModal] = useState<ActiveModal>('none');
+  const [wizardTypoIdx, setWizardTypoIdx] = useState<number>(0);
+  const [wizardBookSourceIdx, setWizardBookSourceIdx] = useState<number>(0);
   const [noticeModal, setNoticeModal] = useState<{ title: string; message: string }>({
     title: 'Notice',
     message: '',
@@ -380,6 +404,18 @@ export function App() {
     }
   }, [storageConfirmBook, activeBook?.name, storageReturnToList, storageSummary.items.length]);
 
+  const savedOpdsCatalogues: SavedOpdsCatalogue[] = useMemo(() => {
+    if (persisted.opdsCatalogues && persisted.opdsCatalogues.length > 0) {
+      return persisted.opdsCatalogues;
+    }
+    return buildDefaultOpdsCatalogues(persisted.calibreUrl ?? '', persisted.calibreUser ?? '');
+  }, [persisted.opdsCatalogues, persisted.calibreUrl, persisted.calibreUser]);
+
+  const storeHubCards: StoreHubCard[] = useMemo(
+    () => buildStoreHubCards(savedOpdsCatalogues),
+    [savedOpdsCatalogues]
+  );
+
   const shelfRows = useMemo(
     () =>
       buildLibraryShelfRows(
@@ -388,7 +424,8 @@ export function App() {
         resolvedShelves.effectiveFolderMap,
         persisted.books,
         persisted.libSort,
-        libraryFilterQuery
+        libraryFilterQuery,
+        storeHubCards
       ),
     [
       masterLibrary,
@@ -397,6 +434,7 @@ export function App() {
       persisted.books,
       persisted.libSort,
       libraryFilterQuery,
+      storeHubCards,
     ]
   );
 
@@ -437,9 +475,11 @@ export function App() {
     const activeLen =
       persisted.libViewMode !== 'list'
         ? getShelfRowItemCount(activeShelfRow)
-        : visibleBooks.length;
+        : currentTabIdx === TAB_STORES_HUB
+          ? storeHubCards.length
+          : visibleBooks.length;
     setHighlightedIdx((prev) => Math.max(0, Math.min(prev, Math.max(0, activeLen - 1))));
-  }, [visibleBooks.length, activeShelfRow, persisted.libViewMode, currentTabIdx]);
+  }, [visibleBooks.length, activeShelfRow, persisted.libViewMode, currentTabIdx, storeHubCards.length]);
 
   // Active font & layout metrics
   const activeFont = useMemo(
@@ -770,10 +810,40 @@ export function App() {
     setActiveModal('tutorial');
   }, []);
 
-  const handleCompleteTutorial = useCallback(() => {
-    setPersisted((prev) => (prev.tutorialSeen ? prev : { ...prev, tutorialSeen: true }));
-    setActiveModal('none');
+  const handleSelectWizardTypo = useCallback((idx: number) => {
+    const safeIdx = Math.max(0, Math.min(WIZARD_TYPOGRAPHY_PRESETS.length - 1, idx));
+    const preset = WIZARD_TYPOGRAPHY_PRESETS[safeIdx];
+    setWizardTypoIdx(safeIdx);
+    setPersisted((prev) => ({
+      ...prev,
+      fontFamilyId: preset.fontFamilyId,
+      fontSizeId: preset.fontSizeId,
+      marginPreset: preset.marginPreset,
+      spacingPreset: preset.spacingPreset,
+      darkMode: preset.darkMode,
+    }));
   }, []);
+
+  const handleCompleteTutorial = useCallback(
+    (launchChoice = false) => {
+      setPersisted((prev) => (prev.tutorialSeen ? prev : { ...prev, tutorialSeen: true }));
+      setActiveModal('none');
+      if (launchChoice) {
+        const chosen = WIZARD_BOOK_SOURCES[wizardBookSourceIdx];
+        if (chosen?.id === 'gutenberg') {
+          setShowCalibreSync(false);
+          setShowGutenbergStore(true);
+        } else if (chosen?.id === 'opds') {
+          setShowGutenbergStore(false);
+          setActiveOpdsCatalogueId(savedOpdsCatalogues[0]?.id ?? 'calibre');
+          setOpdsOpenTab('presets');
+          setOpdsPresetAddMode(false);
+          setShowCalibreSync(true);
+        }
+      }
+    },
+    [wizardBookSourceIdx, savedOpdsCatalogues]
+  );
 
   // Page navigation with adaptive reading speed EMA update
   const goToNextPage = useCallback(() => {
@@ -943,9 +1013,7 @@ export function App() {
 
   const handleOpenViewAll = useCallback((targetTabIdx: number) => {
     const safeTab =
-      targetTabIdx === TAB_STORES_HUB || targetTabIdx === TAB_RECENTLY_ADDED
-        ? TAB_ALL_BOOKS
-        : targetTabIdx;
+      targetTabIdx === TAB_RECENTLY_ADDED ? TAB_ALL_BOOKS : targetTabIdx;
     setCurrentTabIdx(safeTab);
     setHighlightedIdx(0);
     setPersisted((prev) => ({
@@ -970,27 +1038,114 @@ export function App() {
     (card: StoreHubCard) => {
       if (card.id === 'gutenberg') {
         setActiveModal('none');
+        setShowCalibreSync(false);
         setShowGutenbergStore(true);
       } else if (card.id === 'storage') {
         handleOpenStorage();
-      } else if (card.id === 'standard-ebooks') {
+      } else if (card.id === 'add-catalogue') {
+        setActiveModal('none');
+        setShowGutenbergStore(false);
+        setActiveOpdsCatalogueId(savedOpdsCatalogues[0]?.id ?? 'calibre');
+        setOpdsOpenTab('presets');
+        setOpdsPresetAddMode(true);
+        setShowCalibreSync(true);
+      } else if (card.catalogueId) {
+        const target = savedOpdsCatalogues.find((c) => c.id === card.catalogueId);
+        setActiveModal('none');
+        setShowGutenbergStore(false);
+        setActiveOpdsCatalogueId(card.catalogueId);
+        setOpdsOpenTab(target?.url.trim() ? 'browse' : 'server');
+        setOpdsPresetAddMode(false);
+        setShowCalibreSync(true);
+      } else {
         setNoticeModal({
-          title: 'Standard Ebooks',
-          message:
-            'Curated classic editions via OPDS are planned for an upcoming Folio update.',
-        });
-        setActiveModal('notice');
-      } else if (card.id === 'calibre') {
-        setNoticeModal({
-          title: 'Calibre Sync',
-          message:
-            'Wireless Calibre Content Server sync is planned.\nUSB Calibre subfolders & metadata.opf already auto-organise shelves.',
+          title: card.title,
+          message: card.subtitle,
         });
         setActiveModal('notice');
       }
     },
-    [handleOpenStorage]
+    [handleOpenStorage, savedOpdsCatalogues]
   );
+
+  const handleUpdateOpdsCatalogue = useCallback((updated: SavedOpdsCatalogue) => {
+    setPersisted((prev) => {
+      const base =
+        prev.opdsCatalogues && prev.opdsCatalogues.length > 0
+          ? prev.opdsCatalogues
+          : buildDefaultOpdsCatalogues(prev.calibreUrl ?? '', prev.calibreUser ?? '');
+      const nextList = base.map((c) => (c.id === updated.id ? updated : c));
+      return {
+        ...prev,
+        opdsCatalogues: nextList,
+        ...(updated.id === 'calibre'
+          ? { calibreUrl: updated.url, calibreUser: updated.username }
+          : {}),
+      };
+    });
+  }, []);
+
+  const handleApplyOpdsPreset = useCallback(
+    (preset: OpdsCataloguePreset, addNew: boolean): SavedOpdsCatalogue => {
+      const currentList = savedOpdsCatalogues;
+      if (addNew && currentList.length < MAX_OPDS_CATALOGUES) {
+        let newId = preset.id as string;
+        let suffix = 2;
+        while (currentList.some((c) => c.id === newId)) {
+          newId = `${preset.id}-${suffix}`;
+          suffix++;
+        }
+        const created: SavedOpdsCatalogue = {
+          id: newId,
+          name: preset.name,
+          url: preset.defaultUrl,
+          username: '',
+          presetId: preset.id,
+        };
+        setPersisted((prev) => {
+          const base =
+            prev.opdsCatalogues && prev.opdsCatalogues.length > 0
+              ? prev.opdsCatalogues
+              : buildDefaultOpdsCatalogues(prev.calibreUrl ?? '', prev.calibreUser ?? '');
+          return {
+            ...prev,
+            opdsCatalogues: [...base, created].slice(0, MAX_OPDS_CATALOGUES),
+          };
+        });
+        setActiveOpdsCatalogueId(created.id);
+        return created;
+      }
+
+      const existing =
+        currentList.find((c) => c.id === activeOpdsCatalogueId) ?? currentList[0];
+      const updated: SavedOpdsCatalogue = {
+        id: existing?.id ?? 'calibre',
+        name: preset.name,
+        url: preset.defaultUrl,
+        username: preset.requiresAuth ? existing?.username ?? '' : '',
+        presetId: preset.id,
+      };
+      handleUpdateOpdsCatalogue(updated);
+      return updated;
+    },
+    [savedOpdsCatalogues, activeOpdsCatalogueId, handleUpdateOpdsCatalogue]
+  );
+
+  const handleRemoveOpdsCatalogue = useCallback((catalogueId: string) => {
+    setPersisted((prev) => {
+      const base =
+        prev.opdsCatalogues && prev.opdsCatalogues.length > 0
+          ? prev.opdsCatalogues
+          : buildDefaultOpdsCatalogues(prev.calibreUrl ?? '', prev.calibreUser ?? '');
+      if (base.length <= 1) return prev;
+      const nextList = base.filter((c) => c.id !== catalogueId);
+      setActiveOpdsCatalogueId(nextList[0]?.id ?? 'calibre');
+      return {
+        ...prev,
+        opdsCatalogues: nextList,
+      };
+    });
+  }, []);
 
   const handleToggleHideBuiltInBooks = useCallback(() => {
     setPersisted((prev) => ({
@@ -1067,6 +1222,10 @@ export function App() {
         storeRef.current?.crankDelta(deltaDeg);
         return;
       }
+      if (showCalibreSync) {
+        calibreRef.current?.crankDelta(deltaDeg);
+        return;
+      }
       if (activeModal === 'tutorial') {
         if ((crankAccumRef.current > 0 && deltaDeg < 0) || (crankAccumRef.current < 0 && deltaDeg > 0)) {
           crankAccumRef.current = 0;
@@ -1075,9 +1234,21 @@ export function App() {
         if (Math.abs(crankAccumRef.current) >= 45) {
           const dir = crankAccumRef.current > 0 ? 1 : -1;
           crankAccumRef.current = 0;
-          setModalSelectedIdx((idx) =>
-            Math.max(0, Math.min(TUTORIAL_STEPS.length - 1, idx + dir))
-          );
+          const step = TUTORIAL_STEPS[modalSelectedIdx];
+          if (step?.interactiveKind === 'typography') {
+            handleSelectWizardTypo(
+              (wizardTypoIdx + dir + WIZARD_TYPOGRAPHY_PRESETS.length) %
+                WIZARD_TYPOGRAPHY_PRESETS.length
+            );
+          } else if (step?.interactiveKind === 'book-source') {
+            setWizardBookSourceIdx(
+              (i) => (i + dir + WIZARD_BOOK_SOURCES.length) % WIZARD_BOOK_SOURCES.length
+            );
+          } else {
+            setModalSelectedIdx((idx) =>
+              Math.max(0, Math.min(TUTORIAL_STEPS.length - 1, idx + dir))
+            );
+          }
         }
         return;
       }
@@ -1149,7 +1320,9 @@ export function App() {
           const activeCount =
             persisted.libViewMode !== 'list'
               ? getShelfRowItemCount(activeShelfRow)
-              : visibleBooks.length;
+              : currentTabIdx === TAB_STORES_HUB
+                ? storeHubCards.length
+                : visibleBooks.length;
           if (activeCount > 0) {
             setActiveBookIndex(
               Math.max(0, Math.min(activeCount - 1, highlightedIdx + dir))
@@ -1217,6 +1390,7 @@ export function App() {
       persisted.libViewMode,
       scene,
       activeShelfRow,
+      currentTabIdx,
       visibleBooks.length,
       highlightedIdx,
       setActiveBookIndex,
@@ -1228,8 +1402,13 @@ export function App() {
       goToPrevPage,
       handleFootnoteScrollDelta,
       showGutenbergStore,
+      showCalibreSync,
       storageConfirmBook,
       storageSummary.items.length,
+      storeHubCards.length,
+      modalSelectedIdx,
+      wizardTypoIdx,
+      handleSelectWizardTypo,
     ]
   );
 
@@ -1240,9 +1419,27 @@ export function App() {
       storeRef.current?.up();
       return;
     }
+    if (showCalibreSync) {
+      calibreRef.current?.up();
+      return;
+    }
     if (activeModal === 'footnote') {
       const step = effectiveLineHeight >= 38 ? effectiveLineHeight : effectiveLineHeight * 2;
       handleFootnoteScrollDelta(-step);
+      return;
+    }
+    if (activeModal === 'tutorial') {
+      const step = TUTORIAL_STEPS[modalSelectedIdx];
+      if (step?.interactiveKind === 'typography') {
+        handleSelectWizardTypo(
+          (wizardTypoIdx - 1 + WIZARD_TYPOGRAPHY_PRESETS.length) %
+            WIZARD_TYPOGRAPHY_PRESETS.length
+        );
+      } else if (step?.interactiveKind === 'book-source') {
+        setWizardBookSourceIdx(
+          (i) => (i - 1 + WIZARD_BOOK_SOURCES.length) % WIZARD_BOOK_SOURCES.length
+        );
+      }
       return;
     }
     if (activeModal === 'settings') {
@@ -1280,7 +1477,9 @@ export function App() {
           selectShelfRow(Math.max(0, activeShelfRowIndex - 1));
         }
       } else {
-        setHighlightedIdx((i) => wrapListIndex(i, -1, visibleBooks.length));
+        const listLen =
+          currentTabIdx === TAB_STORES_HUB ? storeHubCards.length : visibleBooks.length;
+        setHighlightedIdx((i) => wrapListIndex(i, -1, listLen));
       }
     } else {
       goToPrevPage();
@@ -1300,11 +1499,17 @@ export function App() {
     shelfRows.length,
     activeShelfRowIndex,
     selectShelfRow,
+    currentTabIdx,
     visibleBooks.length,
     goToPrevPage,
     showGutenbergStore,
+    showCalibreSync,
     storageConfirmBook,
     storageSummary.items.length,
+    storeHubCards.length,
+    modalSelectedIdx,
+    wizardTypoIdx,
+    handleSelectWizardTypo,
   ]);
 
   const handleDown = useCallback(() => {
@@ -1313,9 +1518,22 @@ export function App() {
       storeRef.current?.down();
       return;
     }
+    if (showCalibreSync) {
+      calibreRef.current?.down();
+      return;
+    }
     if (activeModal === 'footnote') {
       const step = effectiveLineHeight >= 38 ? effectiveLineHeight : effectiveLineHeight * 2;
       handleFootnoteScrollDelta(step);
+      return;
+    }
+    if (activeModal === 'tutorial') {
+      const step = TUTORIAL_STEPS[modalSelectedIdx];
+      if (step?.interactiveKind === 'typography') {
+        handleSelectWizardTypo((wizardTypoIdx + 1) % WIZARD_TYPOGRAPHY_PRESETS.length);
+      } else if (step?.interactiveKind === 'book-source') {
+        setWizardBookSourceIdx((i) => (i + 1) % WIZARD_BOOK_SOURCES.length);
+      }
       return;
     }
     if (activeModal === 'settings') {
@@ -1353,7 +1571,9 @@ export function App() {
           selectShelfRow(Math.min(shelfRows.length - 1, activeShelfRowIndex + 1));
         }
       } else {
-        setHighlightedIdx((i) => wrapListIndex(i, 1, visibleBooks.length));
+        const listLen =
+          currentTabIdx === TAB_STORES_HUB ? storeHubCards.length : visibleBooks.length;
+        setHighlightedIdx((i) => wrapListIndex(i, 1, listLen));
       }
     } else {
       goToNextPage();
@@ -1373,16 +1593,26 @@ export function App() {
     shelfRows.length,
     activeShelfRowIndex,
     selectShelfRow,
+    currentTabIdx,
     visibleBooks.length,
     goToNextPage,
     showGutenbergStore,
+    showCalibreSync,
     storageConfirmBook,
     storageSummary.items.length,
+    storeHubCards.length,
+    modalSelectedIdx,
+    wizardTypoIdx,
+    handleSelectWizardTypo,
   ]);
 
   const handleLeftDown = useCallback(() => {
     if (showGutenbergStore) {
       storeRef.current?.left();
+      return;
+    }
+    if (showCalibreSync) {
+      calibreRef.current?.left();
       return;
     }
     if (activeModal === 'footnote') {
@@ -1410,7 +1640,7 @@ export function App() {
           setActiveBookIndex(Math.max(0, highlightedIdx - 1));
         }
       } else {
-        setCurrentTabIdx((t) => Math.max(TAB_READING, t - 1));
+        setCurrentTabIdx((t) => stepListTabIndex(t, -1, resolvedShelves.folders));
       }
     } else {
       leftHeldRef.current = true;
@@ -1429,12 +1659,14 @@ export function App() {
     activeShelfRow,
     highlightedIdx,
     setActiveBookIndex,
+    resolvedShelves.folders,
     progress,
     showGutenbergStore,
+    showCalibreSync,
   ]);
 
   const handleLeftUp = useCallback(() => {
-    if (showGutenbergStore) return;
+    if (showGutenbergStore || showCalibreSync) return;
     if (scene === 'READER' && leftHeldRef.current) {
       leftHeldRef.current = false;
       if (skimmedDuringHoldRef.current && parsedBook) {
@@ -1446,11 +1678,15 @@ export function App() {
         setActiveModal('nav');
       }
     }
-  }, [showGutenbergStore, scene, parsedBook, skimProgress, activeModal, jumpToCharIndex, focusNavTab]);
+  }, [showGutenbergStore, showCalibreSync, scene, parsedBook, skimProgress, activeModal, jumpToCharIndex, focusNavTab]);
 
   const handleRightDown = useCallback(() => {
     if (showGutenbergStore) {
       storeRef.current?.right();
+      return;
+    }
+    if (showCalibreSync) {
+      calibreRef.current?.right();
       return;
     }
     if (activeModal === 'footnote') {
@@ -1479,8 +1715,7 @@ export function App() {
           setActiveBookIndex(Math.min(count - 1, highlightedIdx + 1));
         }
       } else {
-        const maxTab = getMaxTabIndex(resolvedShelves.folders);
-        setCurrentTabIdx((t) => Math.min(maxTab, t + 1));
+        setCurrentTabIdx((t) => stepListTabIndex(t, 1, resolvedShelves.folders));
       }
     } else if (scene === 'READER' && !isSkimming && pageFootnotes.length > 0) {
       handleOpenFootnotes();
@@ -1502,6 +1737,7 @@ export function App() {
     pageFootnotes.length,
     handleOpenFootnotes,
     showGutenbergStore,
+    showCalibreSync,
   ]);
 
   const handleRightUp = useCallback(() => {}, []);
@@ -1511,6 +1747,10 @@ export function App() {
       storeRef.current?.a();
       return;
     }
+    if (showCalibreSync) {
+      calibreRef.current?.a();
+      return;
+    }
     if (activeModal === 'footnote' || activeModal === 'notice') {
       setActiveModal('none');
       return;
@@ -1518,7 +1758,7 @@ export function App() {
     if (activeModal === 'tutorial') {
       const res = stepTutorial(modalSelectedIdx, 1, TUTORIAL_STEPS.length);
       if (res.completed) {
-        handleCompleteTutorial();
+        handleCompleteTutorial(true);
       } else {
         setModalSelectedIdx(res.nextStep);
       }
@@ -1607,8 +1847,14 @@ export function App() {
     }
     if (activeModal !== 'none') return;
     if (scene === 'LIBRARY') {
-      if (persisted.libViewMode !== 'list' && activeShelfRow?.isStoreHub) {
-        const cards = activeShelfRow.storeCards ?? [];
+      if (
+        (persisted.libViewMode !== 'list' && activeShelfRow?.isStoreHub) ||
+        (persisted.libViewMode === 'list' && currentTabIdx === TAB_STORES_HUB)
+      ) {
+        const cards =
+          persisted.libViewMode !== 'list'
+            ? activeShelfRow?.storeCards ?? storeHubCards
+            : storeHubCards;
         const chosenCard = cards[Math.max(0, Math.min(cards.length - 1, highlightedIdx))];
         if (chosenCard) {
           handleActivateStoreCard(chosenCard);
@@ -1691,6 +1937,7 @@ export function App() {
     goToNextPage,
     handleCompleteTutorial,
     showGutenbergStore,
+    showCalibreSync,
     assignTargetBookCanDelete,
     handleRequestDeleteBook,
     handleOpenStorage,
@@ -1701,6 +1948,7 @@ export function App() {
     storageSummary.items,
     handleActivateStoreCard,
     handleOpenViewAll,
+    storeHubCards,
   ]);
 
   const handleAUp = useCallback(() => {
@@ -1710,7 +1958,7 @@ export function App() {
     }
     if (!aPressActiveRef.current) return;
     aPressActiveRef.current = false;
-    if (scene === 'LIBRARY' && !showGutenbergStore && activeModal === 'none' && !aHoldTriggeredRef.current) {
+    if (scene === 'LIBRARY' && !showGutenbergStore && !showCalibreSync && activeModal === 'none' && !aHoldTriggeredRef.current) {
       const activeList =
         persisted.libViewMode !== 'list' ? activeShelfRow?.books ?? [] : visibleBooks;
       const target = activeList[highlightedIdx];
@@ -1721,6 +1969,7 @@ export function App() {
   }, [
     scene,
     showGutenbergStore,
+    showCalibreSync,
     activeModal,
     persisted.libViewMode,
     activeShelfRow,
@@ -1734,12 +1983,16 @@ export function App() {
       storeRef.current?.b();
       return;
     }
+    if (showCalibreSync) {
+      calibreRef.current?.b();
+      return;
+    }
     if (activeModal === 'storage' && storageConfirmBook) {
       handleCancelDeleteBook();
       return;
     }
     if (activeModal === 'tutorial') {
-      handleCompleteTutorial();
+      handleCompleteTutorial(false);
       return;
     }
     if (activeModal !== 'none') {
@@ -1774,6 +2027,7 @@ export function App() {
     handleToggleBookmark,
     handleCompleteTutorial,
     showGutenbergStore,
+    showCalibreSync,
     storageConfirmBook,
     handleCancelDeleteBook,
   ]);
@@ -1829,6 +2083,8 @@ export function App() {
         e.preventDefault();
         if (showGutenbergStore) {
           storeRef.current?.b();
+        } else if (showCalibreSync) {
+          calibreRef.current?.b();
         } else {
           setActiveModal((m) => (m === 'none' ? 'pause' : 'none'));
         }
@@ -1859,6 +2115,7 @@ export function App() {
     handleBUp,
     handleMenu,
     showGutenbergStore,
+    showCalibreSync,
   ]);
 
   // Import .epub / .pdb / .txt into library + open immediately
@@ -2332,10 +2589,35 @@ export function App() {
                     launchBookFromShelf(book);
                   }}
                 />
+              ) : showCalibreSync ? (
+                <CalibreSyncScreen
+                  ref={calibreRef}
+                  installedBooks={masterLibrary}
+                  catalogues={savedOpdsCatalogues}
+                  activeCatalogueId={activeOpdsCatalogueId}
+                  initialTab={opdsOpenTab}
+                  initialPresetAddMode={opdsPresetAddMode}
+                  onUpdateCatalogue={handleUpdateOpdsCatalogue}
+                  onApplyPreset={handleApplyOpdsPreset}
+                  onRemoveCatalogue={handleRemoveOpdsCatalogue}
+                  onImportDownloadedFile={handleImportFile}
+                  onClose={() => {
+                    setShowCalibreSync(false);
+                    setOpdsOpenTab(undefined);
+                    setOpdsPresetAddMode(false);
+                  }}
+                  onOpenInstalledBook={(book) => {
+                    setShowCalibreSync(false);
+                    setOpdsOpenTab(undefined);
+                    setOpdsPresetAddMode(false);
+                    launchBookFromShelf(book);
+                  }}
+                />
               ) : scene === 'LIBRARY' ? (
                 <LibraryScreen
                   books={visibleBooks}
                   shelfRows={shelfRows}
+                  storeHubCards={storeHubCards}
                   activeShelfRowIndex={activeShelfRowIndex}
                   shelfBookIndices={shelfBookIndices}
                   highlightedIndex={highlightedIdx}
@@ -2502,6 +2784,10 @@ export function App() {
                 onCancelDeleteBook={handleCancelDeleteBook}
                 onOpenTutorial={handleOpenTutorial}
                 onCompleteTutorial={handleCompleteTutorial}
+                wizardTypoIdx={wizardTypoIdx}
+                onSelectWizardTypo={handleSelectWizardTypo}
+                wizardBookSourceIdx={wizardBookSourceIdx}
+                onSelectWizardBookSource={setWizardBookSourceIdx}
                 onToggleLibSort={handleToggleLibSort}
                 onToggleHideBuiltInBooks={handleToggleHideBuiltInBooks}
                 onJumpToIndex={jumpToCharIndex}
@@ -2597,12 +2883,28 @@ export function App() {
                       type="button"
                       onClick={() => {
                         setActiveModal('none');
+                        setShowCalibreSync(false);
                         setShowGutenbergStore((open) => !open);
                       }}
                       data-testid="quick-store-btn"
                       className="px-3 py-1.5 rounded-md border border-[#D9D3C7] bg-white text-[#1C1917] font-medium hover:bg-[#F2EEE6] cursor-pointer whitespace-nowrap"
                     >
                       {showGutenbergStore ? 'Back to Library' : 'Gutenberg Store'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveModal('none');
+                        setShowGutenbergStore(false);
+                        setActiveOpdsCatalogueId(savedOpdsCatalogues[0]?.id ?? 'calibre');
+                        setOpdsOpenTab(undefined);
+                        setOpdsPresetAddMode(false);
+                        setShowCalibreSync((open) => !open);
+                      }}
+                      data-testid="quick-calibre-btn"
+                      className="px-3 py-1.5 rounded-md border border-[#D9D3C7] bg-white text-[#1C1917] font-medium hover:bg-[#F2EEE6] cursor-pointer whitespace-nowrap"
+                    >
+                      {showCalibreSync ? 'Back to Library' : 'OPDS / Calibre'}
                     </button>
                     <button
                       type="button"
@@ -2618,7 +2920,7 @@ export function App() {
                       className="px-3 py-1.5 rounded-md border border-[#D9D3C7] bg-white text-[#1C1917] font-medium hover:bg-[#F2EEE6] cursor-pointer whitespace-nowrap"
                       data-testid="open-tutorial-btn"
                     >
-                      Tutorial
+                      Setup Wizard
                     </button>
                   </>
                 )}

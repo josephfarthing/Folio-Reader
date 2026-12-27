@@ -5,6 +5,7 @@ import {
   FONT_SIZES,
   type PersistedState,
 } from '../types';
+import { buildDefaultOpdsCatalogues, MAX_OPDS_CATALOGUES } from './calibreOpds';
 
 const STORAGE_KEY = 'folio_playdate_state_v1';
 
@@ -34,6 +35,9 @@ export const DEFAULT_PERSISTED_STATE: PersistedState = {
   lastBookKey: null,
   folders: ['Favourites', 'To Read'],
   folderMap: {},
+  calibreUrl: '',
+  calibreUser: '',
+  opdsCatalogues: buildDefaultOpdsCatalogues(),
   customBooks: [],
 };
 
@@ -85,6 +89,17 @@ export function loadPersistedState(): PersistedState {
       folders: Array.isArray(parsed.folders) ? parsed.folders : DEFAULT_PERSISTED_STATE.folders,
       folderMap:
         parsed.folderMap && typeof parsed.folderMap === 'object' ? parsed.folderMap : {},
+      calibreUrl: typeof parsed.calibreUrl === 'string' ? parsed.calibreUrl : '',
+      calibreUser: typeof parsed.calibreUser === 'string' ? parsed.calibreUser : '',
+      opdsCatalogues:
+        Array.isArray(parsed.opdsCatalogues) && parsed.opdsCatalogues.length > 0
+          ? parsed.opdsCatalogues
+              .filter((c) => c && typeof c.id === 'string' && typeof c.name === 'string')
+              .slice(0, MAX_OPDS_CATALOGUES)
+          : buildDefaultOpdsCatalogues(
+              typeof parsed.calibreUrl === 'string' ? parsed.calibreUrl : '',
+              typeof parsed.calibreUser === 'string' ? parsed.calibreUser : ''
+            ),
       customBooks: Array.isArray(parsed.customBooks) ? parsed.customBooks : [],
     };
   } catch {

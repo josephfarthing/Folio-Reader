@@ -23,6 +23,14 @@ import {
   isSafeStorageDeletePath,
 } from './storageManager';
 import {
+  buildCalibreDestPath,
+  buildCalibreSearchPath,
+  encodeBasicAuthHeader,
+  normalizeCalibreServerUrl,
+  parseCalibreOpdsXml,
+  resolveCalibreOpdsUrl,
+} from './calibreOpds';
+import {
   CONTENT_HEIGHT,
   CRANK_MODE_OPTIONS,
   DEFAULT_FONT_FAMILY_ID,
@@ -79,6 +87,8 @@ import {
 } from './libraryLogic';
 import {
   buildLibraryShelfRows,
+  buildListTabs,
+  buildStoreHubCards,
   computeBookOpenFrame,
   computeShelfScrollX,
   extractOpfCoverHref,
@@ -91,6 +101,8 @@ import {
   HOME_STORE_HUB_CARDS,
   isFooterSettingIndex,
   searchBookBody,
+  stepListTabIndex,
+  TAB_STORES_HUB,
 } from './folioV11';
 import {
   buildFlatEpubCacheKey,
@@ -122,7 +134,17 @@ import {
   XTC_PAGE_H,
   XTC_SCREEN_W,
 } from './xtcAndEpub';
-import { stepTutorial, TUTORIAL_STEPS } from './tutorialSteps';
+import {
+  stepTutorial,
+  TUTORIAL_STEPS,
+  WIZARD_BOOK_SOURCES,
+  WIZARD_TYPOGRAPHY_PRESETS,
+} from './tutorialSteps';
+import {
+  buildDefaultOpdsCatalogues,
+  OPDS_CATALOGUE_PRESETS,
+  splitCatalogueCardLines,
+} from './calibreOpds';
 import {
   createInitialBatteryState,
   formatConservativeHours,
@@ -427,7 +449,7 @@ test('12 reading font families x 6 sizes (24-46px) match Playdate .fnt assets an
 test('interactive Folio tutorial has 6 steps and steps forward, backward, and completes cleanly', () => {
   assert.equal(TUTORIAL_STEPS.length, 6);
   assert.equal(TUTORIAL_STEPS[0].id, 'welcome');
-  assert.equal(TUTORIAL_STEPS[5].id, 'books');
+  assert.equal(TUTORIAL_STEPS[5].id, 'ready');
   for (const step of TUTORIAL_STEPS) {
     assert.ok(step.title.length > 0);
     assert.ok(step.body.length > 30);
@@ -977,8 +999,8 @@ test('source/main.lua stays strictly under Playdate Lua 220-local chunk limit wi
   assert.ok(luaSrc.includes('function ui.getCurrentChapterIdx('));
   assert.ok(luaSrc.includes('function ui.focusNavTab('));
   assert.ok(luaSrc.includes('isCurrent = (navTab == 2 and i == curChapIdx)'));
-  assert.ok(luaSrc.includes('((selectedBookIdx - 2) % #visibleBooks) + 1'));
-  assert.ok(luaSrc.includes('(selectedBookIdx % #visibleBooks) + 1'));
+  assert.ok(luaSrc.includes('((selectedBookIdx - 2) % listTotal) + 1'));
+  assert.ok(luaSrc.includes('(selectedBookIdx % listTotal) + 1'));
   assert.ok(luaSrc.includes('((folderSelectedRow - 2) % totalRows) + 1'));
   assert.ok(luaSrc.includes('(folderSelectedRow % totalRows) + 1'));
   assert.ok(luaSrc.includes('((navSelectedRow - 2) % #list) + 1'));
@@ -1566,8 +1588,8 @@ test('c_src/epub_bridge.c uses streaming XHTML extraction, chunked PDB finalizat
   );
 
   const pdxinfo = fs.readFileSync(path.resolve(process.cwd(), 'source/pdxinfo'), 'utf-8');
-  assert.match(pdxinfo, /version=1\.1\.6-a6/);
-  assert.match(pdxinfo, /buildNumber=42/);
+  assert.match(pdxinfo, /version=1\.1\.6-a9/);
+  assert.match(pdxinfo, /buildNumber=45/);
 });
 
 test('parseEpubArrayBuffer extracts EPUB2 (Discworld-style) and EPUB3 footnotes, skips back-links, and round-trips through parseBookContent', async () => {
@@ -2586,7 +2608,7 @@ test('Large-library (119+ books) Cover Shelf performance optimizations are wired
   assert.ok(luaSrc.includes('ui.cover.scanCursor') && luaSrc.includes('ui.cover.scannedSet'), 'ui.stepShelfCoverScan must advance a monotonic cursor instead of O(N^2) Flash rescans');
 
   const pdxinfoRaw = fs.readFileSync(path.resolve(process.cwd(), 'source/pdxinfo'), 'utf-8');
-  assert.ok(pdxinfoRaw.includes('version=1.1.6-a6') && pdxinfoRaw.includes('buildNumber=42'), 'source/pdxinfo must be bumped to 1.1.6-a6 (build 42)');
+  assert.ok(pdxinfoRaw.includes('version=1.1.6-a9') && pdxinfoRaw.includes('buildNumber=45'), 'source/pdxinfo must be bumped to 1.1.6-a9 (build 45)');
 });
 
 test('Folio Storage & Book Deletion (1.1.6-a5) validates safe delete paths, formats sizes, sorts largest-first, and wires Playdate ui.MODAL_STORAGE', () => {
@@ -2724,14 +2746,14 @@ test('Unified Hybrid Home Screen (1.1.6-a6) caps Home cover shelves, surfaces Re
   assert.equal(hubRow.storeCards?.length, HOME_STORE_HUB_CARDS.length);
   assert.deepEqual(
     hubRow.storeCards?.map((c) => c.id),
-    ['gutenberg', 'standard-ebooks', 'calibre', 'storage']
+    ['gutenberg', 'standard-ebooks', 'calibre', 'add-catalogue', 'storage']
   );
-  assert.equal(getShelfRowItemCount(hubRow), 4);
+  assert.equal(getShelfRowItemCount(hubRow), 5);
 
   // 2. Playdate Lua Hybrid Home Screen static invariants
   const luaSrc = fs.readFileSync(path.resolve(process.cwd(), 'source/main.lua'), 'utf-8');
   assert.ok(luaSrc.includes('ui.HOME_SHELF_LIMIT = 8'), 'Playdate Lua must cap Home shelves to 8 covers');
-  assert.ok(luaSrc.includes('ui.storeHubCards = {'), 'Playdate Lua must define fixed-design Stores & Sync cards');
+  assert.ok(luaSrc.includes('ui.storeHubCards = {}'), 'Playdate Lua must define dynamic Stores & Sync cards table');
   assert.ok(luaSrc.includes('function ui.drawViewAllCard('), 'Playdate Lua must render 1-bit View All cards');
   assert.ok(luaSrc.includes('function ui.drawStoreHubCard('), 'Playdate Lua must render 1-bit Stores & Sync cards');
   assert.ok(luaSrc.includes('function ui.openListForShelf('), 'Playdate Lua must support drilling straight from View All into Full Catalogue List');
@@ -2739,4 +2761,287 @@ test('Unified Hybrid Home Screen (1.1.6-a6) caps Home cover shelves, surfaces Re
   assert.ok(luaSrc.includes('label = "Recently Added"'), 'Playdate Lua must build Recently Added shelf sorted by file modtime');
   assert.ok(luaSrc.includes('local homeBooks = {}'), 'Background cover scan must only scan books visible on curated Home shelves');
 });
+
+test('Calibre Content Server OPDS integration (1.1.6-a7), full-text Stores & Sync cards, and Playdate Lua bare-global guard', () => {
+  // 1. Stores & Sync cards must display full readable 2-line titles (no PG / SE / CAL / MEM codes)
+  assert.deepEqual(
+    HOME_STORE_HUB_CARDS.map((c) => c.cardLines),
+    [
+      ['Project', 'Gutenberg'],
+      ['Standard', 'Ebooks'],
+      ['Calibre', 'Sync'],
+      ['+ Add', 'Catalogue'],
+      ['Folio', 'Storage'],
+    ]
+  );
+  const calibreCard = HOME_STORE_HUB_CARDS.find((c) => c.id === 'calibre');
+  assert.ok(calibreCard && calibreCard.available === true && calibreCard.badge === 'Set Up', 'Unconfigured Calibre Sync card must be enabled with Set Up badge');
+  const configuredCalibreCard = buildStoreHubCards(buildDefaultOpdsCatalogues('http://192.168.1.50:8080', '')).find((c) => c.id === 'calibre');
+  assert.ok(configuredCalibreCard && configuredCalibreCard.badge === 'Wi-Fi', 'Configured Calibre Sync card must show Wi-Fi badge');
+
+  // 2. Calibre server URL normalisation
+  const lan = normalizeCalibreServerUrl('192.168.1.50:8080');
+  assert.ok(lan);
+  assert.equal(lan.origin, 'http://192.168.1.50:8080');
+  assert.equal(lan.host, '192.168.1.50');
+  assert.equal(lan.port, 8080);
+  assert.equal(lan.ssl, false);
+  assert.equal(lan.opdsPath, '/opds');
+
+  const withOpds = normalizeCalibreServerUrl('http://my-mac.local:8080/opds/');
+  assert.ok(withOpds);
+  assert.equal(withOpds.basePath, '');
+  assert.equal(withOpds.opdsPath, '/opds');
+
+  const reverseProxy = normalizeCalibreServerUrl('https://books.example.com/calibre');
+  assert.ok(reverseProxy);
+  assert.equal(reverseProxy.ssl, true);
+  assert.equal(reverseProxy.basePath, '/calibre');
+  assert.equal(reverseProxy.opdsPath, '/calibre/opds');
+  assert.equal(buildCalibreSearchPath(reverseProxy, 'jane austen'), '/calibre/opds/search/jane%20austen');
+
+  assert.equal(normalizeCalibreServerUrl(''), null);
+  assert.equal(normalizeCalibreServerUrl('ftp://192.168.1.50:21'), null);
+
+  // 3. Strict same-host link resolution (rejects cross-host redirects)
+  assert.deepEqual(resolveCalibreOpdsUrl(lan, '/opds/navcatalog/4e6577657374'), {
+    path: '/opds/navcatalog/4e6577657374',
+    url: 'http://192.168.1.50:8080/opds/navcatalog/4e6577657374',
+  });
+  assert.deepEqual(resolveCalibreOpdsUrl(lan, 'navcatalog/123', '/opds/index'), {
+    path: '/opds/navcatalog/123',
+    url: 'http://192.168.1.50:8080/opds/navcatalog/123',
+  });
+  assert.equal(resolveCalibreOpdsUrl(lan, 'https://evil.example.com/get/epub/1'), null);
+
+  // 4. Optional HTTP Basic Auth header encoding & safe destination filenames
+  assert.equal(encodeBasicAuthHeader('', ''), null);
+  assert.equal(encodeBasicAuthHeader('reader', 'secret'), 'Basic cmVhZGVyOnNlY3JldA==');
+  assert.equal(
+    buildCalibreDestPath('Dune: Messiah?', 'Frank Herbert', '.epub', '42'),
+    'books/Dune Messiah - Frank Herbert.epub'
+  );
+
+  // 5. Real Calibre Content Server OPDS 1.2 XML feed parsing (folders + books + EPUB preference + pagination)
+  const sampleCalibreOpds = `<?xml version="1.0" encoding="utf-8"?>
+  <feed xmlns="http://www.w3.org/2005/Atom">
+    <title>Calibre Library</title>
+    <link rel="search" type="application/atom+xml" href="/opds/search/{searchTerms}"/>
+    <link rel="previous" type="application/atom+xml" href="/opds/navcatalog/root?offset=0"/>
+    <link rel="next" type="application/atom+xml" href="/opds/navcatalog/root?offset=50"/>
+    <entry>
+      <title>Newest</title>
+      <id>calibre:newest</id>
+      <content type="text">Sorted by date added</content>
+      <link rel="subsection" type="application/atom+xml;profile=opds-catalog" href="/opds/navcatalog/4e6577657374"/>
+    </entry>
+    <entry>
+      <title>By Author</title>
+      <id>calibre:authors</id>
+      <summary>Browse library authors</summary>
+      <link rel="subsection" type="application/atom+xml;profile=opds-catalog" href="/opds/categorygroup/617574686f7273"/>
+    </entry>
+    <entry>
+      <title>The Left Hand of Darkness</title>
+      <id>urn:uuid:1111</id>
+      <author><name>Ursula K. Le Guin</name></author>
+      <summary>Sci-Fi classic on Winter.</summary>
+      <link rel="http://opds-spec.org/acquisition" type="text/plain" href="/get/txt/42/Calibre_Library"/>
+      <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="/get/epub/42/Calibre_Library"/>
+    </entry>
+    <entry>
+      <title>Field Notes</title>
+      <id>urn:uuid:2222</id>
+      <author><name>A. Explorer</name></author>
+      <link rel="http://opds-spec.org/acquisition" type="text/plain" href="/get/txt/99/Calibre_Library"/>
+    </entry>
+  </feed>`;
+
+  const parsed = parseCalibreOpdsXml(sampleCalibreOpds, lan, '/opds');
+  assert.ok(parsed, 'Calibre OPDS XML must parse cleanly');
+  assert.equal(parsed.title, 'Calibre Library');
+  assert.equal(parsed.prevPath, '/opds/navcatalog/root?offset=0');
+  assert.equal(parsed.nextPath, '/opds/navcatalog/root?offset=50');
+  assert.equal(parsed.searchTemplate, '/opds/search/{searchTerms}');
+  assert.equal(parsed.navItems.length, 2);
+  assert.equal(parsed.navItems[0].title, 'Newest');
+  assert.equal(parsed.navItems[0].path, '/opds/navcatalog/4e6577657374');
+  assert.equal(parsed.books.length, 2);
+  assert.equal(parsed.books[0].title, 'The Left Hand of Darkness');
+  assert.equal(parsed.books[0].author, 'Ursula K. Le Guin');
+  assert.equal(parsed.books[0].ext, '.epub', 'Must prefer EPUB over TXT when both acquisition links exist');
+  assert.equal(parsed.books[0].downloadPath, '/get/epub/42/Calibre_Library');
+  assert.equal(parsed.books[1].ext, '.txt', 'Must fall back cleanly to TXT when EPUB is absent');
+
+  // 6. Playdate Lua Calibre Sync invariants & bare-global regression guard (catches global 'gmatch' nil crash!)
+  const luaSrc = fs.readFileSync(path.resolve(process.cwd(), 'source/main.lua'), 'utf-8');
+  assert.ok(!luaSrc.includes('shortCode ='), 'Playdate Lua Stores & Sync cards must use full-text cardLines instead of cryptic shortCode');
+  assert.ok(luaSrc.includes('cardLines = { "Project", "Gutenberg" }') && luaSrc.includes('cardLines = { "+ Add", "Catalogue" }'), 'Playdate Lua must define full-text 2-line titles on Stores & Sync cards');
+  assert.ok(luaSrc.includes('function ui.openCalibre('), 'Playdate Lua must implement ui.openCalibre');
+  assert.ok(luaSrc.includes('function ui.calibreParseOpds('), 'Playdate Lua must implement OPDS parser for Calibre');
+  assert.ok(luaSrc.includes('function ui.storeIsAllowedHost('), 'Playdate Lua must strictly lock Calibre requests to configured host');
+  assert.ok(luaSrc.includes('function ui.netBase64('), 'Playdate Lua must support optional HTTP Basic Auth via Base64');
+  assert.ok(luaSrc.includes('calibreUrl = ""'), 'Playdate Lua must persist state.calibreUrl');
+
+  // Guard against un-aliased standard Lua library globals (e.g. bare gmatch/upper/char/concat/sort)
+  const luaLines = luaSrc.split('\n');
+  const forbiddenBareGlobals = /(?:^|[^.:_a-zA-Z0-9])(gmatch|upper|char|rep|reverse|concat|sort|sqrt|sin|cos)\s*\(/;
+  for (let i = 0; i < luaLines.length; i++) {
+    const codePart = luaLines[i].split('--')[0];
+    const m = codePart.match(forbiddenBareGlobals);
+    assert.equal(
+      m,
+      null,
+      `Bare Lua stdlib call '${m?.[1]}' on source/main.lua:${i + 1} — must use string.*/table.*/math.* prefix`
+    );
+  }
+});
+
+test('Stores & Sync tab parity in Compact List view (1.1.6-a8) across Web Simulator and Playdate Lua', () => {
+  // 1. Default tab order with no custom folders: Reading -> All Books -> Stores & Sync -> + Folder
+  const baseTabs = buildListTabs([]);
+  assert.deepEqual(
+    baseTabs.map((t) => ({ idx: t.idx, label: t.label })),
+    [
+      { idx: TAB_READING, label: 'Reading' },
+      { idx: TAB_ALL_BOOKS, label: 'All Books' },
+      { idx: TAB_STORES_HUB, label: 'Stores & Sync' },
+      { idx: 1, label: '+ Folder' },
+    ]
+  );
+
+  // 2. Custom folders sit before Stores & Sync; + Folder disappears at MAX_CUSTOM_FOLDERS
+  const withFolders = buildListTabs(['Sci-Fi', 'History']);
+  assert.deepEqual(
+    withFolders.map((t) => t.label),
+    ['Reading', 'All Books', 'Sci-Fi', 'History', 'Stores & Sync', '+ Folder']
+  );
+
+  const fullFolders = buildListTabs(['A', 'B', 'C', 'D', 'E']);
+  assert.equal(fullFolders.length, 8);
+  assert.equal(fullFolders[fullFolders.length - 1].idx, TAB_STORES_HUB);
+  assert.equal(fullFolders[fullFolders.length - 1].label, 'Stores & Sync');
+
+  // 3. Left/Right tab stepping traverses custom folders -> Stores & Sync -> + Folder seamlessly
+  assert.equal(stepListTabIndex(TAB_READING, -1, ['Sci-Fi']), TAB_READING);
+  assert.equal(stepListTabIndex(TAB_READING, 1, ['Sci-Fi']), TAB_ALL_BOOKS);
+  assert.equal(stepListTabIndex(TAB_ALL_BOOKS, 1, ['Sci-Fi']), 1);
+  assert.equal(stepListTabIndex(1, 1, ['Sci-Fi']), TAB_STORES_HUB);
+  assert.equal(stepListTabIndex(TAB_STORES_HUB, 1, ['Sci-Fi']), 2);
+  assert.equal(stepListTabIndex(2, 1, ['Sci-Fi']), 2);
+  assert.equal(stepListTabIndex(2, -1, ['Sci-Fi']), TAB_STORES_HUB);
+  assert.equal(stepListTabIndex(TAB_STORES_HUB, -1, ['Sci-Fi']), 1);
+
+  // 4. Playdate Lua Compact List parity invariants
+  const luaSrc = fs.readFileSync(path.resolve(process.cwd(), 'source/main.lua'), 'utf-8');
+  assert.ok(
+    luaSrc.includes('insert(tabs, { idx = ui.TAB_STORES_HUB, label = "Stores & Sync" })'),
+    'Playdate computeTabLayout must include the Stores & Sync tab'
+  );
+  assert.ok(
+    luaSrc.includes('function ui.stepListTab(delta)'),
+    'Playdate list view must step left/right through ordered tabs via ui.stepListTab'
+  );
+  assert.ok(
+    luaSrc.includes('if currentTabIdx == ui.TAB_STORES_HUB then') &&
+      luaSrc.includes('local cards = ui.storeHubCards or {}'),
+    'Playdate list view must render the 4-row Stores & Sync service list'
+  );
+  assert.ok(
+    luaSrc.includes('ui.stepListTab(-1)') && luaSrc.includes('ui.stepListTab(1)'),
+    'Playdate left/right buttons in list mode must use ui.stepListTab'
+  );
+});
+
+test('Customisable OPDS catalogues with presets & auth + expanded interactive Setup Wizard (1.1.6-a9)', () => {
+  // 1. Built-in presets include Standard Ebooks public feed, Standard Ebooks Patrons, Calibre, Gutenberg OPDS, and Custom
+  assert.deepEqual(
+    OPDS_CATALOGUE_PRESETS.map((p) => p.id),
+    ['standard-ebooks-public', 'standard-ebooks-patrons', 'calibre', 'gutenberg-opds', 'custom']
+  );
+
+  // 2. Explicit OPDS / Atom feed URLs are preserved verbatim (never mangled with /opds)
+  const sePublic = normalizeCalibreServerUrl('https://standardebooks.org/feeds/atom/new-releases');
+  assert.ok(sePublic);
+  assert.equal(sePublic.ssl, true);
+  assert.equal(sePublic.host, 'standardebooks.org');
+  assert.equal(sePublic.opdsPath, '/feeds/atom/new-releases');
+
+  const sePatrons = normalizeCalibreServerUrl('https://standardebooks.org/feeds/opds');
+  assert.ok(sePatrons);
+  assert.equal(sePatrons.opdsPath, '/feeds/opds');
+
+  const pgOpds = normalizeCalibreServerUrl('https://www.gutenberg.org/ebooks/search.opds/');
+  assert.ok(pgOpds);
+  assert.equal(pgOpds.opdsPath, '/ebooks/search.opds/');
+
+  // 3. Atom rel="enclosure" parsing (Standard Ebooks public feed) prefers compatible .epub over _advanced.epub / .kepub.epub
+  const seAtomXml = `<?xml version="1.0" encoding="utf-8"?>
+  <feed xmlns="http://www.w3.org/2005/Atom">
+    <title>Standard Ebooks - New Releases</title>
+    <entry>
+      <id>https://standardebooks.org/ebooks/jane-austen/persuasion</id>
+      <title>Persuasion</title>
+      <author><name>Jane Austen</name></author>
+      <summary>Anne Elliot's quiet second chance at love.</summary>
+      <link rel="enclosure" type="application/epub+zip" href="https://standardebooks.org/ebooks/jane-austen/persuasion/downloads/jane-austen_persuasion_advanced.epub"/>
+      <link rel="enclosure" type="application/epub+zip" href="https://standardebooks.org/ebooks/jane-austen/persuasion/downloads/jane-austen_persuasion.epub"/>
+      <link rel="enclosure" type="application/epub+zip" href="https://standardebooks.org/ebooks/jane-austen/persuasion/downloads/jane-austen_persuasion.kepub.epub"/>
+    </entry>
+  </feed>`;
+  const parsedSe = parseCalibreOpdsXml(seAtomXml, sePublic, '/feeds/atom/new-releases');
+  assert.ok(parsedSe);
+  assert.equal(parsedSe.books.length, 1);
+  assert.equal(parsedSe.books[0].title, 'Persuasion');
+  assert.equal(parsedSe.books[0].author, 'Jane Austen');
+  assert.equal(
+    parsedSe.books[0].downloadPath,
+    '/ebooks/jane-austen/persuasion/downloads/jane-austen_persuasion.epub',
+    'Must prefer compatible .epub over _advanced.epub and .kepub.epub'
+  );
+
+  // 4. Dynamic Stores & Sync cards grow when custom OPDS catalogues are added
+  const customCats = [
+    ...buildDefaultOpdsCatalogues('http://192.168.1.50:8080', 'reader'),
+    {
+      id: 'kavita-home',
+      name: 'Kavita Home',
+      url: 'https://kavita.example.com/api/opds/abc123.xml',
+      username: 'joe',
+      presetId: 'custom' as const,
+    },
+  ];
+  const cards = buildStoreHubCards(customCats);
+  assert.deepEqual(
+    cards.map((c) => c.id),
+    ['gutenberg', 'standard-ebooks', 'calibre', 'kavita-home', 'add-catalogue', 'storage']
+  );
+  assert.deepEqual(splitCatalogueCardLines('Kavita Home'), ['Kavita', 'Home']);
+  assert.equal(cards[3].iconKind, 'opds');
+  assert.equal(cards[4].iconKind, 'add');
+
+  // 5. Interactive Setup Wizard defines 4 typography presets + 4 book sources across 6 steps
+  assert.equal(WIZARD_TYPOGRAPHY_PRESETS.length, 4);
+  assert.equal(WIZARD_BOOK_SOURCES.length, 4);
+  assert.equal(TUTORIAL_STEPS[1].interactiveKind, 'typography');
+  assert.equal(TUTORIAL_STEPS[2].interactiveKind, 'book-source');
+  assert.equal(TUTORIAL_STEPS[5].interactiveKind, 'summary');
+  for (const preset of WIZARD_TYPOGRAPHY_PRESETS) {
+    assert.ok(preset.sample.length > 20);
+    assert.ok(preset.summary.length > 5);
+  }
+
+  // 6. Playdate Lua static invariants for customisable OPDS catalogues & Setup Wizard
+  const luaSrc = fs.readFileSync(path.resolve(process.cwd(), 'source/main.lua'), 'utf-8');
+  assert.ok(luaSrc.includes('ui.opdsPresets = {'), 'Playdate Lua must define built-in OPDS catalogue presets');
+  assert.ok(luaSrc.includes('function ui.refreshStoreHubCards()'), 'Playdate Lua must dynamically rebuild Stores & Sync cards');
+  assert.ok(luaSrc.includes('function ui.applyOpdsPreset('), 'Playdate Lua must support applying or adding OPDS presets');
+  assert.ok(luaSrc.includes('function ui.removeActiveOpdsCatalogue()'), 'Playdate Lua must support removing custom OPDS catalogues');
+  assert.ok(luaSrc.includes('ui.wizard = {'), 'Playdate Lua must define interactive Setup Wizard state & presets');
+  assert.ok(luaSrc.includes('function ui.applyWizardTypography('), 'Playdate Lua must apply live typography presets during Setup Wizard');
+  assert.ok(luaSrc.includes('function ui.finishTutorial(launchChoice)'), 'Playdate Lua must launch the chosen book source on Setup Wizard finish');
+});
+
+
+
 

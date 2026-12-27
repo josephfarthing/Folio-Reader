@@ -147,6 +147,20 @@ export interface PersistedState extends FolioSettings {
   lastBookKey: string | null;
   folders: string[];
   folderMap: Record<string, string>;
+  calibreUrl?: string;
+  calibreUser?: string;
+  opdsCatalogues?: Array<{
+    id: string;
+    name: string;
+    url: string;
+    username: string;
+    presetId:
+      | 'standard-ebooks-public'
+      | 'standard-ebooks-patrons'
+      | 'calibre'
+      | 'gutenberg-opds'
+      | 'custom';
+  }>;
   customBooks: Array<{
     name: string;
     filename: string;

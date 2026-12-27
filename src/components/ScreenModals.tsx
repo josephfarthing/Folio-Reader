@@ -5,6 +5,7 @@ import {
   FONT_SIZES,
   FOOTER_MODE_OPTIONS,
   MARGIN_PRESET_MAP,
+  resolveReaderFont,
   SPACING_PRESET_MAP,
   type Bookmark,
   type Chapter,
@@ -20,7 +21,13 @@ import {
 } from '../types';
 import { isFooterSettingIndex, type BookSearchMatch } from '../lib/folioV11';
 import { FOLIO_VERSION_LABEL } from '../lib/appVersion';
-import { TUTORIAL_STEPS, stepTutorial, type TutorialStep } from '../lib/tutorialSteps';
+import {
+  TUTORIAL_STEPS,
+  WIZARD_BOOK_SOURCES,
+  WIZARD_TYPOGRAPHY_PRESETS,
+  stepTutorial,
+  type TutorialStep,
+} from '../lib/tutorialSteps';
 import { ControlPrompt, FolioColophon, PlaydateButtonGlyph } from './PlaydateButtonIcon';
 import {
   formatStorageBytes,
@@ -94,7 +101,11 @@ export interface ScreenModalsProps {
   onConfirmDeleteBook?: () => void;
   onCancelDeleteBook?: () => void;
   onOpenTutorial: () => void;
-  onCompleteTutorial: () => void;
+  onCompleteTutorial: (launchChoice?: boolean) => void;
+  wizardTypoIdx?: number;
+  onSelectWizardTypo?: (idx: number) => void;
+  wizardBookSourceIdx?: number;
+  onSelectWizardBookSource?: (idx: number) => void;
   onToggleLibSort: () => void;
   onToggleHideBuiltInBooks?: () => void;
   onJumpToIndex: (charIndex: number) => void;
@@ -175,16 +186,13 @@ const TutorialArt: React.FC<{ id: TutorialStep['id'] }> = ({ id }) => {
           </text>
         </svg>
       )}
-      {id === 'shelves' && (
+      {id === 'ready' && (
         <svg viewBox="0 0 82 88" className="w-full h-full">
-          <rect x="8" y="10" width="26" height="13" rx="3" fill="currentColor" />
-          <rect x="38" y="10" width="36" height="13" rx="3" fill="none" stroke="currentColor" strokeWidth="1.5" />
-          <line x1="6" y1="28" x2="76" y2="28" stroke="currentColor" strokeWidth="1.2" />
-          <rect x="8" y="33" width="66" height="15" rx="3" fill="currentColor" />
-          <line x1="14" y1="40.5" x2="54" y2="40.5" stroke="#B7B5AD" strokeWidth="2" className="[.playdate-lcd-inverted_&]:stroke-[#1A1918]" />
-          <line x1="13" y1="57" x2="64" y2="57" stroke="currentColor" strokeWidth="1.5" />
-          <rect x="13" y="61" width="34" height="3" fill="currentColor" />
-          <line x1="13" y1="73" x2="58" y2="73" stroke="currentColor" strokeWidth="1.5" />
+          <circle cx="41" cy="36" r="21" fill="none" stroke="currentColor" strokeWidth="2" />
+          <polyline points="30,36 38,44 53,27" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+          <text x="41" y="75" textAnchor="middle" fontSize="10" fontWeight="700" fill="currentColor">
+            READY
+          </text>
         </svg>
       )}
       {id === 'typography' && (
@@ -284,6 +292,10 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
   onCancelDeleteBook,
   onOpenTutorial,
   onCompleteTutorial,
+  wizardTypoIdx = 0,
+  onSelectWizardTypo,
+  wizardBookSourceIdx = 0,
+  onSelectWizardBookSource,
   onToggleLibSort,
   onToggleHideBuiltInBooks,
   onJumpToIndex,
@@ -1600,7 +1612,7 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
     );
   }
 
-  // 6. Interactive 6-Step Folio Tutorial (1:1 parity with source/main.lua MODAL_TUTORIAL)
+  // 6. Interactive 6-Step Folio Setup Wizard (1:1 parity with source/main.lua MODAL_TUTORIAL)
   if (modal === 'tutorial') {
     const total = TUTORIAL_STEPS.length;
     const stepIdx = Math.max(0, Math.min(total - 1, selectedIndex));
@@ -1608,10 +1620,17 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
     const isFirst = stepIdx === 0;
     const isLast = stepIdx === total - 1;
 
+    const safeTypoIdx = Math.max(0, Math.min(WIZARD_TYPOGRAPHY_PRESETS.length - 1, wizardTypoIdx));
+    const chosenTypo = WIZARD_TYPOGRAPHY_PRESETS[safeTypoIdx];
+    const previewFont = resolveReaderFont(chosenTypo.fontFamilyId, chosenTypo.fontSizeId);
+
+    const safeSourceIdx = Math.max(0, Math.min(WIZARD_BOOK_SOURCES.length - 1, wizardBookSourceIdx));
+    const chosenSource = WIZARD_BOOK_SOURCES[safeSourceIdx];
+
     const handleNext = () => {
       const res = stepTutorial(stepIdx, 1, total);
       if (res.completed) {
-        onCompleteTutorial();
+        onCompleteTutorial(true);
       } else {
         onSelectIndex(res.nextStep);
       }
@@ -1627,13 +1646,13 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
         className="absolute inset-0 z-20 flex items-center justify-center p-2 bg-[#B7B5AD]/90 [.playdate-lcd-inverted_&]:bg-[#1A1918]/90"
         style={{ fontFamily: "'PT Sans', system-ui, sans-serif" }}
         role="dialog"
-        aria-label="Folio Tutorial"
+        aria-label="Folio Setup Wizard"
         data-testid="tutorial-modal"
       >
-        <div className={`w-[372px] h-[222px] px-2.5 py-2 flex flex-col justify-between ${modalShellClass}`}>
+        <div className={`w-[376px] h-[224px] px-2.5 py-2 flex flex-col justify-between ${modalShellClass}`}>
           {/* Header */}
-          <div className="flex items-center justify-between pb-1 border-b border-current">
-            <span className="text-[14px] font-bold truncate pr-2" data-testid="tutorial-title">
+          <div className="flex items-center justify-between pb-1 border-b border-current shrink-0">
+            <span className="text-[13.5px] font-bold truncate pr-2" data-testid="tutorial-title">
               {card.title}
             </span>
             <span className="text-[11px] font-bold font-mono-tabular shrink-0" data-testid="tutorial-step-counter">
@@ -1641,26 +1660,127 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
             </span>
           </div>
 
-          {/* Left 1-Bit Art + Right Copy */}
-          <div className="flex items-start gap-2.5 pt-1">
-            <TutorialArt id={card.id} />
-            <p className="text-[11.5px] leading-[1.38] font-medium flex-1 min-w-0">
-              <ControlPrompt text={card.body} glyphSize={11} />
-            </p>
-          </div>
+          {/* Step Body */}
+          {card.interactiveKind === 'typography' ? (
+            <div className="flex-1 flex flex-col justify-between py-1 gap-1 overflow-hidden" data-testid="wizard-typography-step">
+              <div className="grid grid-cols-2 gap-1">
+                {WIZARD_TYPOGRAPHY_PRESETS.map((preset, pIdx) => {
+                  const active = pIdx === safeTypoIdx;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      data-testid={`wizard-typo-${preset.id}`}
+                      onClick={() => onSelectWizardTypo?.(pIdx)}
+                      className={`px-2 py-[3px] rounded-[3px] border border-current text-left text-[10.5px] leading-tight flex items-center justify-between gap-1 cursor-pointer ${
+                        active ? solidBtnClass : hoverInvertBtnClass
+                      }`}
+                    >
+                      <span className="font-bold truncate">{preset.name}</span>
+                      <span className="text-[9px] font-mono-tabular opacity-85 shrink-0">
+                        {preset.darkMode ? 'Dark' : 'Light'}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
 
-          {/* Control Highlight Strip */}
-          <div className="px-2 py-0.5 rounded-[3px] border border-current text-center text-[11px] font-bold font-mono-tabular truncate">
-            <ControlPrompt text={card.controlNote} glyphSize={11} />
-          </div>
+              {/* Live Typography Specimen Box */}
+              <div
+                data-testid="wizard-typo-preview"
+                className={`flex-1 rounded-[4px] border border-current px-2.5 py-1.5 flex flex-col justify-between overflow-hidden ${
+                  chosenTypo.darkMode
+                    ? 'bg-[#1A1918] text-[#B7B5AD] [.playdate-lcd-inverted_&]:bg-[#B7B5AD] [.playdate-lcd-inverted_&]:text-[#1A1918]'
+                    : 'bg-[#B7B5AD] text-[#1A1918] [.playdate-lcd-inverted_&]:bg-[#1A1918] [.playdate-lcd-inverted_&]:text-[#B7B5AD]'
+                }`}
+              >
+                <div
+                  className="line-clamp-2 overflow-hidden"
+                  style={{
+                    fontFamily: previewFont.fontFamily,
+                    fontSize: `${Math.min(18, Math.max(12, Math.round(previewFont.fontSizePx * 0.78)))}px`,
+                    fontWeight: previewFont.fontWeight ?? 400,
+                    lineHeight: chosenTypo.spacingPreset === 'relaxed' ? 1.32 : 1.2,
+                  }}
+                >
+                  {chosenTypo.sample}
+                </div>
+                <div className="text-[9.5px] font-mono-tabular opacity-85 truncate">
+                  {chosenTypo.summary}
+                </div>
+              </div>
+            </div>
+          ) : card.interactiveKind === 'book-source' ? (
+            <div className="flex-1 flex flex-col justify-between py-1 gap-1 overflow-hidden" data-testid="wizard-books-step">
+              <div className="flex flex-col gap-[3px]">
+                {WIZARD_BOOK_SOURCES.map((src, sIdx) => {
+                  const active = sIdx === safeSourceIdx;
+                  return (
+                    <button
+                      key={src.id}
+                      type="button"
+                      data-testid={`wizard-source-${src.id}`}
+                      onClick={() => onSelectWizardBookSource?.(sIdx)}
+                      className={`w-full px-2 py-[3px] rounded-[3px] border border-current text-left flex items-center justify-between gap-2 cursor-pointer ${
+                        active ? solidBtnClass : hoverInvertBtnClass
+                      }`}
+                    >
+                      <span className="text-[11px] font-bold truncate">{src.label}</span>
+                      <span className="text-[9.5px] font-mono-tabular opacity-85 shrink-0">
+                        {src.badge}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="px-2 py-[3px] rounded-[3px] border border-current/70 text-[10px] leading-snug truncate">
+                {chosenSource.detail}
+              </div>
+            </div>
+          ) : card.interactiveKind === 'summary' ? (
+            <div className="flex-1 flex flex-col justify-between py-1 gap-1.5 overflow-hidden" data-testid="wizard-summary-step">
+              <div className="rounded-[4px] border border-current p-2 flex flex-col gap-1">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="opacity-80">Style</span>
+                  <span className="font-bold truncate">{chosenTypo.name} ({chosenTypo.summary})</span>
+                </div>
+                <div className="border-t border-current/35" />
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="opacity-80">Books</span>
+                  <span className="font-bold truncate">{chosenSource.label}</span>
+                </div>
+              </div>
+              <p className="text-[11px] leading-[1.34] font-medium">
+                <ControlPrompt text={card.body} glyphSize={11} />
+              </p>
+              <div className="px-2 py-0.5 rounded-[3px] border border-current text-center text-[10.5px] font-bold font-mono-tabular truncate">
+                <ControlPrompt text={`[A] ${chosenSource.launchLabel} · [B] Library · [Left] Back`} glyphSize={11} />
+              </div>
+            </div>
+          ) : (
+            <>
+              {/* Left 1-Bit Art + Right Copy */}
+              <div className="flex items-start gap-2.5 pt-1">
+                <TutorialArt id={card.id} />
+                <p className="text-[11.5px] leading-[1.36] font-medium flex-1 min-w-0">
+                  <ControlPrompt text={card.body} glyphSize={11} />
+                </p>
+              </div>
+
+              {/* Control Highlight Strip */}
+              <div className="px-2 py-0.5 rounded-[3px] border border-current text-center text-[10.5px] font-bold font-mono-tabular truncate">
+                <ControlPrompt text={card.controlNote} glyphSize={11} />
+              </div>
+            </>
+          )}
 
           {/* Step Dots + Action Footer */}
-          <div className="flex items-center justify-between pt-1 border-t border-current gap-2">
+          <div className="flex items-center justify-between pt-1 border-t border-current gap-2 shrink-0">
             <div className="flex items-center gap-1.5">
               {isFirst ? (
                 <button
                   type="button"
-                  onClick={onCompleteTutorial}
+                  onClick={() => onCompleteTutorial(false)}
                   className={`px-2 py-0.5 rounded-[3px] border border-current text-[11px] font-semibold ${hoverInvertBtnClass} cursor-pointer`}
                 >
                   Skip
@@ -1676,7 +1796,7 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
               )}
             </div>
 
-            <div className="flex items-center gap-1.5" aria-label="Tutorial progress">
+            <div className="flex items-center gap-1.5" aria-label="Setup wizard progress">
               {TUTORIAL_STEPS.map((s, i) => (
                 <button
                   key={s.id}
@@ -1696,7 +1816,7 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
               className={`px-2.5 py-0.5 rounded-[3px] text-[11px] font-bold ${solidBtnClass} cursor-pointer whitespace-nowrap`}
               data-testid="tutorial-next-btn"
             >
-              {isLast ? 'Start Reading' : 'Next'}
+              {isLast ? chosenSource.launchLabel : 'Next'}
             </button>
           </div>
         </div>

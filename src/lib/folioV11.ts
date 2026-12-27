@@ -1,5 +1,11 @@
 import type { BookEntry, BookProgressState, LibrarySortMode } from '../types';
 import {
+  DEFAULT_OPDS_CATALOGUES,
+  OPDS_CATALOGUE_PRESETS,
+  splitCatalogueCardLines,
+  type SavedOpdsCatalogue,
+} from './calibreOpds';
+import {
   MAX_CUSTOM_FOLDERS,
   TAB_ALL_BOOKS,
   TAB_READING,
@@ -44,51 +50,111 @@ export const HOME_SHELF_LIMIT = 8;
 export const TAB_RECENTLY_ADDED = -3;
 export const TAB_STORES_HUB = -2;
 
-export type StoreHubCardId = 'gutenberg' | 'standard-ebooks' | 'calibre' | 'storage';
+export type StoreHubCardId = string;
+
+export type StoreHubIconKind = 'gutenberg' | 'standard-ebooks' | 'calibre' | 'opds' | 'add' | 'storage';
 
 export interface StoreHubCard {
   id: StoreHubCardId;
   title: string;
-  shortCode: string;
+  cardLines: [string, string];
   badge: string;
   subtitle: string;
   available: boolean;
+  iconKind?: StoreHubIconKind;
+  catalogueId?: string;
 }
 
-export const HOME_STORE_HUB_CARDS: StoreHubCard[] = [
-  {
-    id: 'gutenberg',
-    title: 'Project Gutenberg',
-    shortCode: 'PG',
-    badge: '70k+ Free',
-    subtitle: 'Browse & download free public-domain EPUBs over Wi-Fi.',
-    available: true,
-  },
-  {
-    id: 'standard-ebooks',
-    title: 'Standard Ebooks',
-    shortCode: 'SE',
-    badge: 'Coming Soon',
-    subtitle: 'Curated classic editions — OPDS catalogue integration planned.',
-    available: false,
-  },
-  {
-    id: 'calibre',
-    title: 'Calibre Sync',
-    shortCode: 'CAL',
-    badge: 'Coming Soon',
-    subtitle: 'Wireless Calibre Content Server sync — USB auto-shelves already active.',
-    available: false,
-  },
-  {
-    id: 'storage',
-    title: 'Folio Storage',
-    shortCode: 'MEM',
-    badge: 'Manage',
-    subtitle: 'Inspect book sizes, delete books & clear EPUB cache.',
-    available: true,
-  },
-];
+export function buildStoreHubCards(
+  opdsCatalogues: SavedOpdsCatalogue[] = DEFAULT_OPDS_CATALOGUES
+): StoreHubCard[] {
+  const list =
+    opdsCatalogues && opdsCatalogues.length > 0 ? opdsCatalogues : DEFAULT_OPDS_CATALOGUES;
+
+  const cards: StoreHubCard[] = [
+    {
+      id: 'gutenberg',
+      title: 'Project Gutenberg',
+      cardLines: ['Project', 'Gutenberg'],
+      badge: '70k+ Free',
+      subtitle: 'Browse & download free public-domain EPUBs over Wi-Fi.',
+      available: true,
+      iconKind: 'gutenberg',
+    },
+  ];
+
+  for (const cat of list) {
+    const preset = OPDS_CATALOGUE_PRESETS.find((p) => p.id === cat.presetId);
+    const isStandard =
+      cat.presetId === 'standard-ebooks-public' || cat.presetId === 'standard-ebooks-patrons';
+    const isCalibre = cat.presetId === 'calibre';
+    const hasAuth = Boolean(cat.username?.trim());
+    const badge =
+      cat.presetId === 'standard-ebooks-patrons'
+        ? hasAuth
+          ? 'Patrons'
+          : 'Login'
+        : isStandard
+          ? 'Free'
+          : isCalibre
+            ? cat.url?.trim()
+              ? 'Wi-Fi'
+              : 'Set Up'
+            : hasAuth
+              ? 'Auth'
+              : preset?.badge ?? 'OPDS';
+    const subtitle =
+      cat.presetId === 'standard-ebooks-patrons'
+        ? hasAuth
+          ? 'Full Standard Ebooks Patrons Circle OPDS catalogue.'
+          : 'Full curated OPDS catalogue · enter Patrons email in Server tab.'
+        : isStandard
+          ? 'Curated classic editions · public New Releases or Patrons OPDS.'
+          : isCalibre
+            ? cat.url?.trim()
+              ? `Calibre server: ${cat.url.trim()}`
+              : 'Browse & download books from your Calibre Content Server over Wi-Fi.'
+            : cat.url?.trim()
+              ? `OPDS catalogue: ${cat.url.trim()}`
+              : preset?.subtitle ?? 'Custom OPDS 1.2 library with optional authentication.';
+
+    cards.push({
+      id: cat.id,
+      title: cat.name,
+      cardLines: splitCatalogueCardLines(cat.name),
+      badge,
+      subtitle,
+      available: true,
+      iconKind: isStandard ? 'standard-ebooks' : isCalibre ? 'calibre' : 'opds',
+      catalogueId: cat.id,
+    });
+  }
+
+  cards.push(
+    {
+      id: 'add-catalogue',
+      title: 'Add Catalogue',
+      cardLines: ['+ Add', 'Catalogue'],
+      badge: 'Presets',
+      subtitle: 'Add Standard Ebooks, Calibre, or any custom OPDS server with auth.',
+      available: true,
+      iconKind: 'add',
+    },
+    {
+      id: 'storage',
+      title: 'Folio Storage',
+      cardLines: ['Folio', 'Storage'],
+      badge: 'Manage',
+      subtitle: 'Inspect book sizes, delete books & clear EPUB cache.',
+      available: true,
+      iconKind: 'storage',
+    }
+  );
+
+  return cards;
+}
+
+export const HOME_STORE_HUB_CARDS: StoreHubCard[] = buildStoreHubCards(DEFAULT_OPDS_CATALOGUES);
 
 export interface LibraryShelfRow {
   tabIdx: number;
@@ -108,6 +174,47 @@ export function getShelfRowItemCount(row: LibraryShelfRow | null | undefined): n
   if (row.isStoreHub) return row.storeCards?.length ?? 0;
   if (row.isNewFolder) return 1;
   return row.books.length + (row.hasViewAll ? 1 : 0);
+}
+
+export interface LibraryListTab {
+  idx: number;
+  label: string;
+}
+
+/**
+ * Builds the canonical Compact List tab strip in the same order as the Hybrid Home screen:
+ * Reading -> All Books -> Custom Folders -> Stores & Sync -> + Folder (when slots remain).
+ */
+export function buildListTabs(folders: string[]): LibraryListTab[] {
+  const tabs: LibraryListTab[] = [
+    { idx: TAB_READING, label: 'Reading' },
+    { idx: TAB_ALL_BOOKS, label: 'All Books' },
+  ];
+  folders.forEach((name, i) => {
+    tabs.push({ idx: i + 1, label: name });
+  });
+  tabs.push({ idx: TAB_STORES_HUB, label: 'Stores & Sync' });
+  if (folders.length < MAX_CUSTOM_FOLDERS) {
+    tabs.push({ idx: folders.length + 1, label: '+ Folder' });
+  }
+  return tabs;
+}
+
+/**
+ * Steps left/right through the ordered Compact List tabs, clamping cleanly at both ends.
+ */
+export function stepListTabIndex(
+  currentTabIdx: number,
+  delta: number,
+  folders: string[]
+): number {
+  const tabs = buildListTabs(folders);
+  if (tabs.length === 0) return TAB_ALL_BOOKS;
+  const curPos = tabs.findIndex((t) => t.idx === currentTabIdx);
+  const basePos = curPos >= 0 ? curPos : tabs.findIndex((t) => t.idx === TAB_ALL_BOOKS);
+  const safeBase = basePos >= 0 ? basePos : 0;
+  const nextPos = Math.max(0, Math.min(tabs.length - 1, safeBase + delta));
+  return tabs[nextPos].idx;
 }
 
 export interface BookSearchMatch {
@@ -363,7 +470,8 @@ export function buildLibraryShelfRows(
   folderMap: Record<string, string>,
   booksState: Record<string, BookProgressState>,
   sortMode: LibrarySortMode,
-  filterQuery: string
+  filterQuery: string,
+  storeCards: StoreHubCard[] = HOME_STORE_HUB_CARDS
 ): LibraryShelfRow[] {
   const trimmed = filterQuery.trim();
   if (trimmed.length > 0) {
@@ -468,9 +576,9 @@ export function buildLibraryShelfRows(
     tabIdx: TAB_STORES_HUB,
     label: 'Stores & Sync',
     books: [],
-    totalCount: HOME_STORE_HUB_CARDS.length,
+    totalCount: storeCards.length,
     isStoreHub: true,
-    storeCards: HOME_STORE_HUB_CARDS,
+    storeCards,
   });
 
   // 6. + New Folder creation row when custom shelf slots remain

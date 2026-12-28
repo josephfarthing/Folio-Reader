@@ -980,3 +980,94 @@ export function buildGetBooksRows(storeHubCards: StoreHubCard[]): UnifiedLibrary
   }));
 }
 
+export interface LibraryBookFocusResolution {
+  tab: UnifiedLibraryTab;
+  drillTarget: ShelfDrillTarget | null;
+  clearFilter: boolean;
+  index: number;
+}
+
+export function resolveBookSelectionInLibrary(params: {
+  bookName: string;
+  currentTab: UnifiedLibraryTab;
+  currentDrillTarget: ShelfDrillTarget | null;
+  currentFilterQuery: string;
+  masterLibrary: BookEntry[];
+  booksState: Record<string, BookProgressState>;
+  libSort: LibrarySortMode;
+  effectiveFolderMap: Record<string, string>;
+}): LibraryBookFocusResolution | null {
+  const {
+    bookName,
+    currentTab,
+    currentDrillTarget,
+    currentFilterQuery,
+    masterLibrary,
+    booksState,
+    libSort,
+    effectiveFolderMap,
+  } = params;
+
+  const findInRows = (rows: UnifiedLibraryRow[]): number =>
+    rows.findIndex((r) => r.kind === 'book' && r.book.name === bookName);
+
+  const buildRowsForView = (
+    tab: UnifiedLibraryTab,
+    drill: ShelfDrillTarget | null,
+    filter: string
+  ): UnifiedLibraryRow[] => {
+    if (tab === 'home') {
+      return buildHomeRows(masterLibrary, booksState, filter);
+    }
+    if (tab === 'library') {
+      return buildLibraryRows(masterLibrary, booksState, libSort, filter);
+    }
+    if (tab === 'shelves' && drill) {
+      return buildShelfDrillRows(drill, masterLibrary, booksState, effectiveFolderMap, libSort, filter);
+    }
+    return [];
+  };
+
+  // 1. Prefer the book's updated position inside the current tab / shelf view
+  const curIdx = findInRows(buildRowsForView(currentTab, currentDrillTarget, currentFilterQuery));
+  if (curIdx >= 0) {
+    return {
+      tab: currentTab,
+      drillTarget: currentDrillTarget,
+      clearFilter: false,
+      index: curIdx,
+    };
+  }
+
+  // 2. If an active search filter hid the book, clear it and re-check the current view
+  const hadFilter = currentFilterQuery.trim().length > 0;
+  if (hadFilter) {
+    const unfilteredIdx = findInRows(buildRowsForView(currentTab, currentDrillTarget, ''));
+    if (unfilteredIdx >= 0) {
+      return {
+        tab: currentTab,
+        drillTarget: currentDrillTarget,
+        clearFilter: true,
+        index: unfilteredIdx,
+      };
+    }
+  }
+
+  // 3. Book graduated out of its previous shelf (e.g. Unread -> Reading) or came from Get Books:
+  //    check Home first, then fall back to the full Library tab.
+  for (const fallbackTab of ['home', 'library'] as const) {
+    const idx = findInRows(buildRowsForView(fallbackTab, null, ''));
+    if (idx >= 0) {
+      return {
+        tab: fallbackTab,
+        drillTarget: null,
+        clearFilter: hadFilter,
+        index: idx,
+      };
+    }
+  }
+
+  return null;
+}
+
+

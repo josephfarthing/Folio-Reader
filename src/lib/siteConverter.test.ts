@@ -830,6 +830,40 @@ test('site converter extracts inline EPUB images into PDB v5 header without hyph
   assert.ok(decoded && decoded.length === Math.ceil(rt.images[0].w / 8) * rt.images[0].h);
 });
 
+test('XTC typesetter force-hyphenates oversized Latin words both at line start and mid-paragraph without overflow', () => {
+  const mockCtx = {
+    measureText: (s: string) => ({ width: s.length * 10 }),
+  };
+  const monster = 'bcdfghjklmnpqrstvwxyzbcdfghjklmnpqrstvwxyz';
+  const maxWidth = 100; // 10 chars per line
+
+  const linesStart = FC.wrapParagraphForCtx(mockCtx, monster, maxWidth, 10);
+  assert.ok(linesStart.length >= 5);
+  for (let i = 0; i < linesStart.length; i++) {
+    const avail = i === 0 ? maxWidth - 10 : maxWidth;
+    assert.ok(
+      mockCtx.measureText(linesStart[i].text).width <= avail,
+      `XTC line ${i} ("${linesStart[i].text}") must fit within ${avail}px`
+    );
+    if (i < linesStart.length - 1) {
+      assert.ok(linesStart[i].text.endsWith('-'), `XTC forced-break line ${i} must end with hyphen`);
+    }
+  }
+
+  const linesMid = FC.wrapParagraphForCtx(mockCtx, `See ${monster} end.`, maxWidth, 0);
+  assert.ok(linesMid.length >= 5);
+  for (const ln of linesMid) {
+    assert.ok(
+      mockCtx.measureText(ln.text).width <= maxWidth,
+      `Mid-paragraph XTC line ("${ln.text}") must fit within ${maxWidth}px`
+    );
+  }
+  assert.equal(linesMid[0].text, 'See');
+  assert.ok(linesMid[1].text.endsWith('-'));
+  assert.ok(linesMid[linesMid.length - 1].text.endsWith('end.'));
+});
+
+
 
 
 

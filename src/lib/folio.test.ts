@@ -109,6 +109,7 @@ import {
   HOME_SHELF_LIMIT,
   HOME_STORE_HUB_CARDS,
   isFooterSettingIndex,
+  resolveBookSelectionInLibrary,
   searchBookBody,
   stepListTabIndex,
   stepUnifiedTab,
@@ -235,7 +236,11 @@ test('wrapParagraph supports soft hyphens, suffix hyphenation fallback, and stri
     hyphenationEnabled: false,
     measureText: fixedMeasure,
   });
-  assert.equal(linesWithoutHyphen[0].text, 'hyphenatio');
+  // Soft hyphens are ignored when hyphenation is off, but a single word wider than maxWidth
+  // still force-hyphenates cleanly instead of overflowing or chopping without a hyphen.
+  assert.equal(linesWithoutHyphen[0].text, 'hyphenati-');
+  assert.equal(linesWithoutHyphen[1].text, 'on works');
+  assert.ok(linesWithoutHyphen.every((l) => fixedMeasure(l.text) <= 80));
   assert.ok(!linesWithoutHyphen.some((l) => l.text.includes('\u00AD')));
 });
 
@@ -3283,4 +3288,147 @@ test('Folio 1.2.0 release hardening: Gutenberg/OPDS download completion & progre
   assert.ok(siteHtml.includes('Get Books'), 'Website must reference the unified Get Books tab');
   assert.ok(siteHtml.includes('Wireless Calibre OPDS'), 'Website Calibre section must document wireless OPDS sync');
 });
+
+test('Oversized words with no logical hyphenation points force-hyphenate cleanly without overflowing page edges', () => {
+  const maxWidth = 96; // 12 chars at 8px/char
+  const unbreakable = 'bcdfghjklmnpqrstvwxyzbcdfghjklmnpqrstvwxyz'; // 42 consonants, zero vowels / zero syllable breaks
+
+  // 1. Standalone oversized unbreakable word at line start (both hyphenation On and Off)
+  for (const hyphenationEnabled of [true, false]) {
+    const lines = wrapParagraph(unbreakable, 0, {
+      maxWidth,
+      lineHeight: 20,
+      hyphenationEnabled,
+      measureText: fixedMeasure,
+    });
+    assert.ok(lines.length >= 4, '42-char unbreakable word must wrap across 4+ lines at 12-char width');
+    for (const ln of lines) {
+      assert.ok(fixedMeasure(ln.text) <= maxWidth, `Line "${ln.text}" must fit strictly within ${maxWidth}px`);
+    }
+    for (let i = 0; i < lines.length - 1; i++) {
+      assert.ok(lines[i].text.endsWith('-'), `Forced-break line ${i} ("${lines[i].text}") must end with hyphen`);
+    }
+    // Reconstruct original word losslessly
+    const reconstructed = lines
+      .map((ln, idx) => (idx < lines.length - 1 ? ln.text.slice(0, -1) : ln.text))
+      .join('');
+    assert.equal(reconstructed, unbreakable, 'Forced hyphenation must preserve every single character losslessly');
+  }
+
+  // 2. Oversized word appearing mid-paragraph after earlier words & inside inline italic styling
+  const midPara = `See \u0002${unbreakable}\u0003 now.`;
+  const midLines = wrapParagraph(midPara, 0, {
+    maxWidth,
+    lineHeight: 20,
+    hyphenationEnabled: true,
+    measureText: fixedMeasure,
+  });
+  for (const ln of midLines) {
+    assert.ok(fixedMeasure(ln.text) <= maxWidth, `Mid-paragraph line "${ln.text}" must not exceed ${maxWidth}px`);
+  }
+  assert.ok(midLines[0].text.startsWith('See ') && midLines[0].text.endsWith('-'), 'Mid-paragraph oversized word starts cleanly on line 0 when room permits');
+  assert.ok(midLines[midLines.length - 1].text.endsWith('now.'), 'Trailing prose after oversized word must remain intact');
+
+  // 3. Oversized word in a centered heading must also wrap within maxWidth
+  const headingLines = wrapParagraph(`*${unbreakable}*`, 0, {
+    maxWidth,
+    lineHeight: 20,
+    hyphenationEnabled: true,
+    measureText: fixedMeasure,
+  });
+  assert.ok(headingLines.length >= 4);
+  for (const ln of headingLines) {
+    assert.ok(fixedMeasure(ln.text) <= maxWidth, `Heading line "${ln.text}" must not exceed ${maxWidth}px`);
+  }
+
+  // 4. Backward page pagination across forced-hyphenated lines works cleanly
+  const backLines = layoutBackwardLines(unbreakable, unbreakable.length, 10, {
+    maxWidth,
+    lineHeight: 20,
+    hyphenationEnabled: true,
+    measureText: fixedMeasure,
+  });
+  assert.equal(backLines.length, 4);
+  assert.equal(backLines[0].start, 0);
+
+  // 5. Playdate Lua invariants for forced hyphenation across prose, headings, and footnotes
+  const luaSrc = fs.readFileSync(path.resolve(process.cwd(), 'source/main.lua'), 'utf-8');
+  assert.ok(luaSrc.includes('local function splitOversizedWord('), 'Playdate renderPageToBuffer must define splitOversizedWord for oversized tokens');
+  assert.ok(luaSrc.includes('if wordW > fullLineW then'), 'Playdate renderPageToBuffer must branch on wordW > fullLineW to prevent right-edge overflow');
+  assert.ok(luaSrc.includes('function ui.forceBreakLongWord('), 'Playdate Lua must define ui.forceBreakLongWord for headings and footnotes');
+  assert.ok(luaSrc.includes('local chunks = ui.forceBreakLongWord(word, maxW, f)'), 'wrapCenteredHeadingLines must break oversized heading words');
+  assert.ok(luaSrc.includes('local chunks = ui.forceBreakLongWord(word, maxW, font)'), 'ui.wrapFootnoteText must break oversized footnote words');
+});
+
+test('Returning to the Library always focuses the just-read book even if it reordered or moved shelves', () => {
+  const books = [
+    { name: 'Alpha', filename: 'alpha.pdb', ext: '.pdb' as const, path: '', isPDB: true, author: 'A', addedAt: 100 },
+    { name: 'Beta', filename: 'beta.pdb', ext: '.pdb' as const, path: '', isPDB: true, author: 'B', addedAt: 200 },
+    { name: 'Gamma', filename: 'gamma.pdb', ext: '.pdb' as const, path: '', isPDB: true, author: 'C', addedAt: 300 },
+  ];
+  // Gamma was just opened and read, jumping ahead of Alpha & Beta in Recent/Home
+  const progress = {
+    Alpha: { readIndex: 100, progress: 0.2, bookmarks: [], lastReadAt: 500 },
+    Gamma: { readIndex: 200, progress: 0.35, bookmarks: [], lastReadAt: 900 },
+  };
+
+  // 1. On Home tab, Gamma moved to index 0
+  const homeRes = resolveBookSelectionInLibrary({
+    bookName: 'Gamma',
+    currentTab: 'home',
+    currentDrillTarget: null,
+    currentFilterQuery: '',
+    masterLibrary: books,
+    booksState: progress,
+    libSort: 'recent',
+    effectiveFolderMap: {},
+  });
+  assert.deepEqual(homeRes, { tab: 'home', drillTarget: null, clearFilter: false, index: 0 });
+
+  // 2. On Library tab sorted by A-Z, Gamma stays on Library at index 2
+  const libAzRes = resolveBookSelectionInLibrary({
+    bookName: 'Gamma',
+    currentTab: 'library',
+    currentDrillTarget: null,
+    currentFilterQuery: '',
+    masterLibrary: books,
+    booksState: progress,
+    libSort: 'az',
+    effectiveFolderMap: {},
+  });
+  assert.deepEqual(libAzRes, { tab: 'library', drillTarget: null, clearFilter: false, index: 2 });
+
+  // 3. Graduated out of Shelves -> Unread (now Reading): falls back cleanly to Home row 0
+  const gradRes = resolveBookSelectionInLibrary({
+    bookName: 'Gamma',
+    currentTab: 'shelves',
+    currentDrillTarget: { kind: 'smart', id: 'unread', label: 'Unread' },
+    currentFilterQuery: '',
+    masterLibrary: books,
+    booksState: progress,
+    libSort: 'recent',
+    effectiveFolderMap: {},
+  });
+  assert.deepEqual(gradRes, { tab: 'home', drillTarget: null, clearFilter: false, index: 0 });
+
+  // 4. Opened straight from Get Books: switches to Home and selects Gamma at row 0
+  const storeRes = resolveBookSelectionInLibrary({
+    bookName: 'Gamma',
+    currentTab: 'stores',
+    currentDrillTarget: null,
+    currentFilterQuery: '',
+    masterLibrary: books,
+    booksState: progress,
+    libSort: 'recent',
+    effectiveFolderMap: {},
+  });
+  assert.deepEqual(storeRes, { tab: 'home', drillTarget: null, clearFilter: false, index: 0 });
+
+  // 5. Playdate Lua wires ui.focusBookInLibrary(currentBook) on Library menu return
+  const luaSrc = fs.readFileSync(path.resolve(process.cwd(), 'source/main.lua'), 'utf-8');
+  assert.ok(luaSrc.includes('function ui.focusBookInLibrary(targetBook)'), 'Playdate Lua must define ui.focusBookInLibrary');
+  assert.ok(luaSrc.includes('ui.focusBookInLibrary(currentBook)'), 'Playdate Library menu return must call ui.focusBookInLibrary(currentBook)');
+});
+
+
 

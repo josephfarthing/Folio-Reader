@@ -2526,6 +2526,47 @@
     let currentLine = '';
     let isFirst = true;
 
+    function pushOversizedToken(tokText) {
+      const useHyphen = /[A-Za-z0-9\u00C0-\u024F\u0370-\u04FF]/.test(tokText);
+      let rem = tokText;
+      let guard = 0;
+      while (rem.length > 0 && guard < 128) {
+        guard++;
+        const curAvail = isFirst ? maxWidth - firstLineIndent : maxWidth;
+        if (ctx.measureText(rem).width <= curAvail) {
+          currentLine = rem;
+          return;
+        }
+        let bestLen = 0;
+        let bestDash = '';
+        for (let k = 1; k < rem.length; k++) {
+          const code = rem.charCodeAt(k - 1);
+          if (code >= 0xd800 && code <= 0xdbff && k < rem.length) continue;
+          const prefix = rem.slice(0, k);
+          const dash = useHyphen && !/[-—/]$/.test(prefix) ? '-' : '';
+          if (ctx.measureText(prefix + dash).width <= curAvail) {
+            bestLen = k;
+            bestDash = dash;
+          } else {
+            break;
+          }
+        }
+        if (bestLen <= 0) {
+          bestLen = 1;
+          if (rem.length >= 2) {
+            const c0 = rem.charCodeAt(0);
+            if (c0 >= 0xd800 && c0 <= 0xdbff) bestLen = 2;
+          }
+          const prefix = rem.slice(0, bestLen);
+          bestDash = useHyphen && bestLen < rem.length && !/[-—/]$/.test(prefix) ? '-' : '';
+        }
+        lines.push({ text: rem.slice(0, bestLen) + bestDash, indent: isFirst ? firstLineIndent : 0 });
+        isFirst = false;
+        rem = rem.slice(bestLen);
+      }
+      currentLine = rem;
+    }
+
     for (let i = 0; i < tokens.length; i++) {
       const tok = tokens[i];
       const availWidth = isFirst ? maxWidth - firstLineIndent : maxWidth;
@@ -2535,22 +2576,16 @@
       if (ctx.measureText(candidate).width <= availWidth) {
         currentLine = candidate;
       } else if (!currentLine) {
-        // Hard-break an oversized single token cleanly
-        let chunk = '';
-        for (let c = 0; c < tok.text.length; c++) {
-          if (ctx.measureText(chunk + tok.text[c]).width > availWidth && chunk.length > 0) {
-            lines.push({ text: chunk, indent: isFirst ? firstLineIndent : 0 });
-            isFirst = false;
-            chunk = tok.text[c];
-          } else {
-            chunk += tok.text[c];
-          }
-        }
-        currentLine = chunk;
+        pushOversizedToken(tok.text);
       } else {
         lines.push({ text: currentLine, indent: isFirst ? firstLineIndent : 0 });
         isFirst = false;
-        currentLine = tok.text;
+        currentLine = '';
+        if (ctx.measureText(tok.text).width <= maxWidth) {
+          currentLine = tok.text;
+        } else {
+          pushOversizedToken(tok.text);
+        }
       }
     }
 

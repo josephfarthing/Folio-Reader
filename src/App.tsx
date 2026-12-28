@@ -32,6 +32,7 @@ import {
   buildShelvesIndexRows,
   buildStoreHubCards,
   HEADER_TOOLS,
+  resolveBookSelectionInLibrary,
   searchBookBody,
   stepUnifiedTab,
   type BookOpenRect,
@@ -500,6 +501,47 @@ export function App() {
     setShelfDrillTarget(null);
     setLibraryFocusZone('list');
   }, []);
+
+  const handleReturnToLibrary = useCallback(() => {
+    if (activeBook) {
+      const resolved = resolveBookSelectionInLibrary({
+        bookName: activeBook.name,
+        currentTab: activeUnifiedTab,
+        currentDrillTarget: shelfDrillTarget,
+        currentFilterQuery: libraryFilterQuery,
+        masterLibrary,
+        booksState: persisted.books,
+        libSort: persisted.libSort,
+        effectiveFolderMap: resolvedShelves.effectiveFolderMap,
+      });
+      if (resolved) {
+        setActiveUnifiedTab(resolved.tab);
+        setShelfDrillTarget(resolved.drillTarget);
+        if (resolved.clearFilter) setLibraryFilterQuery('');
+        setLibraryFocusZone('list');
+        if (resolved.tab === 'shelves' && resolved.drillTarget) {
+          setDrillSelectedIdx(resolved.index);
+        } else {
+          setSelectedIndexByTab((prev) =>
+            prev[resolved.tab] === resolved.index
+              ? prev
+              : { ...prev, [resolved.tab]: resolved.index }
+          );
+        }
+      }
+    }
+    setScene('LIBRARY');
+    setActiveModal('none');
+  }, [
+    activeBook,
+    activeUnifiedTab,
+    shelfDrillTarget,
+    libraryFilterQuery,
+    masterLibrary,
+    persisted.books,
+    persisted.libSort,
+    resolvedShelves.effectiveFolderMap,
+  ]);
 
   const drilledCustomFolderPauseIdx = useMemo(() => {
     if (activeUnifiedTab !== 'shelves' || shelfDrillTarget?.kind !== 'folder') return 0;
@@ -2469,8 +2511,12 @@ export function App() {
           <button
             type="button"
             onClick={() => {
-              setScene('LIBRARY');
-              setActiveModal('none');
+              if (scene === 'READER') {
+                handleReturnToLibrary();
+              } else {
+                setScene('LIBRARY');
+                setActiveModal('none');
+              }
             }}
             className="font-display text-2xl font-medium tracking-tight text-[#1C1917] whitespace-nowrap shrink-0 cursor-pointer"
           >
@@ -2754,10 +2800,7 @@ export function App() {
                   setStorageConfirmBook(null);
                   setActiveModal('none');
                 }}
-                onReturnToLibrary={() => {
-                  setScene('LIBRARY');
-                  setActiveModal('none');
-                }}
+                onReturnToLibrary={handleReturnToLibrary}
                 onOpenNav={(tab) => {
                   focusNavTab(tab ?? 'bookmarks');
                   setActiveModal('nav');
@@ -2816,10 +2859,7 @@ export function App() {
                   <>
                     <button
                       type="button"
-                      onClick={() => {
-                        setScene('LIBRARY');
-                        setActiveModal('none');
-                      }}
+                      onClick={handleReturnToLibrary}
                       className="px-3 py-1.5 rounded-md border border-[#D9D3C7] bg-white text-[#1C1917] font-medium hover:bg-[#F2EEE6] cursor-pointer whitespace-nowrap"
                     >
                       Library

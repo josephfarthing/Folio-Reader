@@ -1610,18 +1610,52 @@ local function getSyllableBreaks(core)
     return pts
 end
 
--- Three-stage hyphenation pipeline (returns `leftHalf, rightHalf` or `nil, nil`):
+local function mapCleanBytesToRawEnd(rawWord, targetCleanBytes)
+    if targetCleanBytes <= 0 then return 0 end
+    local rawLen = #rawWord
+    local pos = 1
+    local cleanCount = 0
+    while pos <= rawLen and cleanCount < targetCleanBytes do
+        local b = byte(rawWord, pos)
+        if b >= 1 and b <= 6 then
+            pos = pos + 1
+        elseif b == 194 and byte(rawWord, pos + 1) == 173 then
+            pos = pos + 2
+        elseif b == 226 and byte(rawWord, pos + 1) == 128 and byte(rawWord, pos + 2) == 139 then
+            pos = pos + 3
+        elseif b == 194 and byte(rawWord, pos + 1) == 160 then
+            cleanCount = cleanCount + 1
+            pos = pos + 2
+        elseif b == 226 and byte(rawWord, pos + 1) == 128 and (byte(rawWord, pos + 2) == 137 or byte(rawWord, pos + 2) == 175) then
+            cleanCount = cleanCount + 1
+            pos = pos + 3
+        else
+            cleanCount = cleanCount + 1
+            pos = pos + 1
+        end
+    end
+    while pos <= rawLen do
+        if byte(rawWord, pos) == 194 and byte(rawWord, pos + 1) == 173 then
+            pos = pos + 2
+        else
+            break
+        end
+    end
+    return pos - 1
+end
+
+-- Three-stage hyphenation pipeline (returns `leftHalf, rightHalf, splitRawEnd` or `nil, nil, nil`):
 --   1. Pre-baked UTF-8 soft hyphens (`U+00AD` = `\194\173`) — language-agnostic.
---   2. Existing ASCII hyphens or em-dashes (`U+2014` = `\226\128\148`) in compounds.
+--   2. Existing ASCII hyphens, em-dashes (`U+2014` = `\226\128\148`), or `/` (when `ignoreToggle` is set for oversized tokens).
 --   3. English multi-point syllable heuristic (`getSyllableBreaks`) for plain `.txt`/`.epub`.
 -- Always picks the rightmost split whose `leftHalf` fits within `maxPixelWidth`.
-function tryHyphenateWord(rawWord, maxPixelWidth, activeFont)
-    if not state.hyphenate then return nil, nil end
+function tryHyphenateWord(rawWord, maxPixelWidth, activeFont, ignoreToggle)
+    if not ignoreToggle and not state.hyphenate then return nil, nil, nil end
     local measureFont = activeFont or readerFont
 
     -- 1. Pre-baked soft hyphen breakpoints (Folio .pdb & soft-hyphenated EPUBs — works for all languages)
     if find(rawWord, "\194\173", 1, true) then
-        local bestLeft, bestRight = nil, nil
+        local bestLeft, bestRight, bestRawEnd = nil, nil, nil
         local searchPos = 1
         while true do
             local s, e = find(rawWord, "\194\173", searchPos, true)
@@ -1630,37 +1664,42 @@ function tryHyphenateWord(rawWord, maxPixelWidth, activeFont)
             if measureFont:getTextWidth(leftClean) <= maxPixelWidth then
                 bestLeft = leftClean
                 bestRight = sanitizeDisplayText(sub(rawWord, e + 1))
+                bestRawEnd = e
                 searchPos = e + 1
             else
                 break
             end
         end
         if bestLeft and bestRight and #bestRight > 0 then
-            return bestLeft, bestRight
+            return bestLeft, bestRight, bestRawEnd
         end
     end
 
     local clean = sanitizeDisplayText(rawWord)
 
-    -- 2. Existing hyphen or em-dash inside compound words (e.g. "self-educated", "time—and")
-    local bestDashLeft, bestDashRight = nil, nil
+    -- 2. Existing hyphen, em-dash, or slash (for oversized URLs/paths) inside compound tokens
+    local bestDashLeft, bestDashRight, bestDashCleanEnd = nil, nil, nil
     local searchPos = 2
     while searchPos < #clean do
         local hPos = find(clean, "-", searchPos, true)
         local emS, emE = find(clean, "\226\128\148", searchPos, true)
+        local slPos = ignoreToggle and find(clean, "/", searchPos, true) or nil
         local dStart, dEnd = nil, nil
-        if hPos and (not emS or hPos < emS) then
+        if hPos then
             dStart, dEnd = hPos, hPos
-        elseif emS then
-            dStart, dEnd = emS, emE
-        else
-            break
         end
+        if emS and (not dStart or emS < dStart) then
+            dStart, dEnd = emS, emE
+        end
+        if slPos and (not dStart or slPos < dStart) then
+            dStart, dEnd = slPos, slPos
+        end
+        if not dStart then break end
         if dEnd < #clean then
             local leftPart = sub(clean, 1, dEnd)
             local rightPart = sub(clean, dEnd + 1)
             if #rightPart > 0 and measureFont:getTextWidth(leftPart) <= maxPixelWidth then
-                bestDashLeft, bestDashRight = leftPart, rightPart
+                bestDashLeft, bestDashRight, bestDashCleanEnd = leftPart, rightPart, dEnd
             else
                 break
             end
@@ -1668,26 +1707,92 @@ function tryHyphenateWord(rawWord, maxPixelWidth, activeFont)
         searchPos = dEnd + 1
     end
     if bestDashLeft and bestDashRight then
-        return bestDashLeft, bestDashRight
+        return bestDashLeft, bestDashRight, mapCleanBytesToRawEnd(rawWord, bestDashCleanEnd)
     end
 
     -- 3. Multi-point syllable hyphenation for plain .txt / on-device .epub
     local leadPunct, core, trailPunct = match(clean, "^([^a-zA-Z]*)([a-zA-Z]+)([^a-zA-Z]*)$")
-    if not core or #core < 6 then return nil, nil end
+    if not core or #core < 6 then return nil, nil, nil end
 
     local pts = getSyllableBreaks(core)
-    if not pts then return nil, nil end
+    if not pts then return nil, nil, nil end
 
     for idx = #pts, 1, -1 do
         local pos = pts[idx]
         local leftPart = leadPunct .. sub(core, 1, pos) .. "-"
         if measureFont:getTextWidth(leftPart) <= maxPixelWidth then
-            return leftPart, sub(core, pos + 1) .. trailPunct
+            return leftPart, sub(core, pos + 1) .. trailPunct, mapCleanBytesToRawEnd(rawWord, #leadPunct + pos)
         end
     end
 
-    return nil, nil
+    return nil, nil, nil
 end
+end
+
+-- Breaks an oversized single token into lines <= `maxW`, preferring logical hyphenation
+-- and falling back to forced UTF-8 character hyphenation so no word overflows the page edge.
+function ui.forceBreakLongWord(word, maxW, font)
+    local f = font or readerFont
+    local out = {}
+    local rem = word or ""
+    local guard = 0
+    while #rem > 0 and guard < 64 do
+        guard = guard + 1
+        if f:getTextWidth(rem) <= maxW then
+            insert(out, rem)
+            break
+        end
+        local leftHalf, rightHalf = tryHyphenateWord(rem, maxW, f, true)
+        if leftHalf and rightHalf and #rightHalf > 0 and #rightHalf < #rem then
+            local lw = f:getTextWidth(leftHalf)
+            local rw = f:getTextWidth(rightHalf)
+            if lw >= floor(maxW * 0.35) or rw <= maxW then
+                insert(out, leftHalf)
+                rem = rightHalf
+            else
+                leftHalf = nil
+            end
+        else
+            leftHalf = nil
+        end
+        if not leftHalf then
+            local pos = 1
+            local remLen = #rem
+            local bestEnd = 0
+            local bestDash = true
+            local vis = 0
+            while pos <= remLen do
+                local b = byte(rem, pos)
+                local step = 1
+                if b >= 240 then step = 4
+                elseif b >= 224 then step = 3
+                elseif b >= 192 then step = 2
+                end
+                local cEnd = min(remLen, pos + step - 1)
+                local ch = sub(rem, pos, cEnd)
+                vis = vis + 1
+                local hasMore = (cEnd < remLen)
+                local needDash = hasMore and (ch ~= "-" and ch ~= "\226\128\148" and ch ~= "/")
+                local cand = sub(rem, 1, cEnd) .. (needDash and "-" or "")
+                local cw = f:getTextWidth(cand)
+                if cw <= maxW or vis == 1 then
+                    bestEnd = cEnd
+                    bestDash = needDash
+                    if cw > maxW then break end
+                else
+                    break
+                end
+                pos = cEnd + 1
+            end
+            if bestEnd <= 0 or bestEnd >= remLen then
+                insert(out, rem)
+                break
+            end
+            insert(out, sub(rem, 1, bestEnd) .. (bestDash and "-" or ""))
+            rem = sub(rem, bestEnd + 1)
+        end
+    end
+    return out
 end
 
 local function readSafeChunk(startByte, length)
@@ -1856,7 +1961,21 @@ local function wrapCenteredHeadingLines(text, maxW, font)
     local curW = 0
     for word in string.gmatch(text, "[^%s]+") do
         local ww = f:getTextWidth(word)
-        if cur == "" then
+        if ww > maxW then
+            if cur ~= "" then
+                insert(lines, cur)
+                cur = ""
+                curW = 0
+            end
+            local chunks = ui.forceBreakLongWord(word, maxW, f)
+            for ci = 1, #chunks - 1 do
+                insert(lines, chunks[ci])
+            end
+            if #chunks > 0 then
+                cur = chunks[#chunks]
+                curW = f:getTextWidth(cur)
+            end
+        elseif cur == "" then
             cur = word
             curW = ww
         elseif curW + spaceW + ww <= maxW then
@@ -1978,6 +2097,145 @@ local function drawStyledSegments(segments, x, y)
         seg.font:drawText(seg.text, cx, y)
         cx = cx + seg.w
     end
+end
+
+local function utf8CharEnd(s, pos)
+    local b = byte(s, pos)
+    if not b then return pos end
+    local step = 1
+    if b >= 240 then step = 4
+    elseif b >= 224 then step = 3
+    elseif b >= 192 then step = 2
+    end
+    return min(#s, pos + step - 1)
+end
+
+-- Force-splits an oversized token that exceeds a single line (or available width).
+-- Prefers logical breaks (soft hyphen, dash/slash, English syllable) when they fill a
+-- reasonable portion of `availW` or allow the tail to fit on the next line; otherwise
+-- hyphenates cleanly on a UTF-8 character boundary so no word ever overflows the page edge.
+-- Returns `segments, consumedBytes, endIt, endBd, visChars`.
+local function splitOversizedWord(rawWord, availW, fullLineW, initIt, initBd)
+    local rawLen = #rawWord
+    local isUniform = (not find(rawWord, "[\2-\5]"))
+    local baseFont = getFontForInlineStyle(initIt, initBd)
+
+    if isUniform and availW > 0 then
+        local leftHalf, rightHalf, splitRawEnd = tryHyphenateWord(rawWord, availW, baseFont, true)
+        if leftHalf and rightHalf and splitRawEnd and splitRawEnd >= 1 and splitRawEnd < rawLen then
+            local lw = baseFont:getTextWidth(leftHalf)
+            local rw = baseFont:getTextWidth(rightHalf)
+            if lw >= floor(availW * 0.35) or rw <= fullLineW then
+                return { { text = leftHalf, font = baseFont, w = lw } }, splitRawEnd, initIt, initBd, #leftHalf
+            end
+        end
+    end
+
+    local curIt, curBd = initIt, initBd
+    local pos = 1
+    local visCount = 0
+    local runs = {}
+    local bestRawEnd = 0
+    local bestIt, bestBd = initIt, initBd
+    local bestRuns = nil
+    local bestNeedsDash = true
+    local bestVisCount = 0
+
+    local function cloneRuns(src)
+        local out = {}
+        for ri = 1, #src do
+            out[ri] = { text = src[ri].text, font = src[ri].font }
+        end
+        return out
+    end
+
+    local function measureRunsWithDash(rList, addDash)
+        local total = 0
+        local n = #rList
+        for ri = 1, n do
+            local seg = rList[ri]
+            local txt = (addDash and ri == n) and (seg.text .. "-") or seg.text
+            total = total + seg.font:getTextWidth(txt)
+        end
+        return total
+    end
+
+    while pos <= rawLen do
+        local b = byte(rawWord, pos)
+        if b == 2 then
+            curIt = true
+            pos = pos + 1
+        elseif b == 3 then
+            curIt = false
+            pos = pos + 1
+        elseif b == 4 then
+            curBd = true
+            pos = pos + 1
+        elseif b == 5 then
+            curBd = false
+            pos = pos + 1
+        elseif b == 1 or b == 6 then
+            pos = pos + 1
+        elseif b == 194 and byte(rawWord, pos + 1) == 173 then
+            pos = pos + 2
+        elseif b == 226 and byte(rawWord, pos + 1) == 128 and byte(rawWord, pos + 2) == 139 then
+            pos = pos + 3
+        else
+            local cEnd = utf8CharEnd(rawWord, pos)
+            local ch = sub(rawWord, pos, cEnd)
+            if ch == "\194\160" or ch == "\226\128\137" or ch == "\226\128\175" then
+                ch = " "
+            end
+            local f = getFontForInlineStyle(curIt, curBd)
+            local lastRun = runs[#runs]
+            if lastRun and lastRun.font == f then
+                lastRun.text = lastRun.text .. ch
+            else
+                insert(runs, { text = ch, font = f })
+            end
+            visCount = visCount + 1
+
+            local hasMoreVisible = (cEnd < rawLen) and (find(rawWord, "[^\1-\6]", cEnd + 1) ~= nil)
+            local needsDash = hasMoreVisible and (ch ~= "-" and ch ~= "\226\128\148" and ch ~= "/")
+            local candW = measureRunsWithDash(runs, needsDash)
+
+            if candW <= availW or visCount == 1 then
+                bestRawEnd = hasMoreVisible and cEnd or rawLen
+                bestIt, bestBd = curIt, curBd
+                bestRuns = cloneRuns(runs)
+                bestNeedsDash = needsDash
+                bestVisCount = visCount
+                if candW > availW then
+                    break
+                end
+            else
+                break
+            end
+            pos = cEnd + 1
+        end
+    end
+
+    while bestRawEnd < rawLen do
+        if byte(rawWord, bestRawEnd + 1) == 194 and byte(rawWord, bestRawEnd + 2) == 173 then
+            bestRawEnd = bestRawEnd + 2
+        else
+            break
+        end
+    end
+
+    if not bestRuns or #bestRuns == 0 then
+        local clean = sanitizeDisplayText(rawWord)
+        return { { text = clean, font = baseFont, w = baseFont:getTextWidth(clean) } }, rawLen, curIt, curBd, 1
+    end
+
+    if bestNeedsDash and bestRawEnd < rawLen then
+        local lastSeg = bestRuns[#bestRuns]
+        lastSeg.text = lastSeg.text .. "-"
+    end
+    for ri = 1, #bestRuns do
+        bestRuns[ri].w = bestRuns[ri].font:getTextWidth(bestRuns[ri].text)
+    end
+    return bestRuns, bestRawEnd, bestIt, bestBd, bestVisCount
 end
 
 -- Renders one page starting at `startByte` (1-based byte offset for reflowable, or
@@ -2338,67 +2596,90 @@ function renderPageToBuffer(startByte, targetImage, stopBeforeByte, lineLog)
                         inBold = nextBd
                         bytePos = wEnd + 1
                     else
-                        -- Only hyphenate when a second line fits on this page; never split a word across a page break
+                        local fullLineW = rightLimit - leftMargin
+                        local availW = rightLimit - cursorX
+                        -- Only hyphenate normal words when a second line fits on this page
                         local canFitSecondLine = (cursorY + lineHeight + lastLineH <= maxH)
-                        local leftHalf, rightHalf = nil, nil
-                        if canFitSecondLine and uniformFont then
-                            local availW = rightLimit - cursorX
-                            leftHalf, rightHalf = tryHyphenateWord(rawWord, availW, uniformFont)
-                        end
 
-                        if leftHalf and rightHalf then
-                            if lineLog then
-                                local lStart = lineStartPos or blockStartPos or wStart
-                                insert(lineLog, { startByte = startByte + lStart - 1, height = lineHeight })
-                                lineStartPos = wStart
-                                blockStartPos = nil
-                            end
-                            if doDraw then
-                                ensureBlockquoteRule(cursorY)
-                                uniformFont:drawText(leftHalf, cursorX, cursorY)
-                            end
-                            cursorY = cursorY + lineHeight
-                            cursorX = leftMargin
-                            local rightW = uniformFont:getTextWidth(rightHalf)
-                            if doDraw then
-                                ensureBlockquoteRule(cursorY)
-                                uniformFont:drawText(rightHalf, cursorX, cursorY)
-                            end
-                            cursorX = cursorX + rightW + activeSpaceW
-                            inItalic = nextIt
-                            inBold = nextBd
-                            bytePos = wEnd + 1
-                        elseif not lineHasDrawn then
-                            -- Oversized token at the start of an empty line: draw it in place
-                            -- rather than skipping the line blank (which would drop the bottom line).
-                            if leftMargin + wordW <= rightLimit then
+                        if wordW > fullLineW then
+                            -- Oversized word wider than a single full line: must hyphenate/wrap cleanly
+                            if lineHasDrawn and (not canFitSecondLine or availW < floor(fullLineW * 0.25)) then
+                                if lineLog and lineStartPos then
+                                    insert(lineLog, { startByte = startByte + lineStartPos - 1, height = lineHeight })
+                                    lineStartPos = nil
+                                end
+                                cursorY = cursorY + lineHeight
                                 cursorX = leftMargin
-                            end
-                            if lineLog and not lineStartPos then
-                                lineStartPos = blockStartPos or wStart
-                                blockStartPos = nil
-                            end
-                            if doDraw then
-                                ensureBlockquoteRule(cursorY)
-                                if isPlain then
-                                    readerFont:drawText(cleanWord, cursorX, cursorY)
+                                if cursorY + lastLineH > maxH then
+                                    break
+                                end
+                            else
+                                local splitSegs, consumedBytes, splitIt, splitBd, splitVis =
+                                    splitOversizedWord(rawWord, availW, fullLineW, inItalic, inBold)
+                                if lineHasDrawn and splitVis < 2 and consumedBytes < #rawWord then
+                                    if lineLog and lineStartPos then
+                                        insert(lineLog, { startByte = startByte + lineStartPos - 1, height = lineHeight })
+                                        lineStartPos = nil
+                                    end
+                                    cursorY = cursorY + lineHeight
+                                    cursorX = leftMargin
+                                    if cursorY + lastLineH > maxH then
+                                        break
+                                    end
                                 else
-                                    drawStyledSegments(segments, cursorX, cursorY)
+                                    if lineLog then
+                                        local lStart = lineStartPos or blockStartPos or wStart
+                                        insert(lineLog, { startByte = startByte + lStart - 1, height = lineHeight })
+                                        lineStartPos = nil
+                                        blockStartPos = nil
+                                    end
+                                    if doDraw then
+                                        ensureBlockquoteRule(cursorY)
+                                        drawStyledSegments(splitSegs, cursorX, cursorY)
+                                    end
+                                    cursorY = cursorY + lineHeight
+                                    cursorX = leftMargin
+                                    inItalic = splitIt
+                                    inBold = splitBd
+                                    if consumedBytes >= #rawWord then
+                                        bytePos = wEnd + 1
+                                    else
+                                        bytePos = wStart + consumedBytes
+                                    end
                                 end
                             end
-                            cursorX = cursorX + wordW + activeSpaceW
-                            inItalic = nextIt
-                            inBold = nextBd
-                            bytePos = wEnd + 1
                         else
-                            if lineLog and lineStartPos then
-                                insert(lineLog, { startByte = startByte + lineStartPos - 1, height = lineHeight })
-                                lineStartPos = nil
+                            local leftHalf, rightHalf = nil, nil
+                            if canFitSecondLine and uniformFont then
+                                leftHalf, rightHalf = tryHyphenateWord(rawWord, availW, uniformFont)
                             end
-                            cursorY = cursorY + lineHeight
-                            cursorX = leftMargin
-                            if cursorY + lastLineH <= maxH then
+
+                            if leftHalf and rightHalf then
                                 if lineLog then
+                                    local lStart = lineStartPos or blockStartPos or wStart
+                                    insert(lineLog, { startByte = startByte + lStart - 1, height = lineHeight })
+                                    lineStartPos = wStart
+                                    blockStartPos = nil
+                                end
+                                if doDraw then
+                                    ensureBlockquoteRule(cursorY)
+                                    uniformFont:drawText(leftHalf, cursorX, cursorY)
+                                end
+                                cursorY = cursorY + lineHeight
+                                cursorX = leftMargin
+                                local rightW = uniformFont:getTextWidth(rightHalf)
+                                if doDraw then
+                                    ensureBlockquoteRule(cursorY)
+                                    uniformFont:drawText(rightHalf, cursorX, cursorY)
+                                end
+                                cursorX = cursorX + rightW + activeSpaceW
+                                inItalic = nextIt
+                                inBold = nextBd
+                                bytePos = wEnd + 1
+                            elseif not lineHasDrawn then
+                                -- Word fits on an unindented line (dropped paraIndent on first line)
+                                cursorX = leftMargin
+                                if lineLog and not lineStartPos then
                                     lineStartPos = blockStartPos or wStart
                                     blockStartPos = nil
                                 end
@@ -2415,7 +2696,32 @@ function renderPageToBuffer(startByte, targetImage, stopBeforeByte, lineLog)
                                 inBold = nextBd
                                 bytePos = wEnd + 1
                             else
-                                break
+                                if lineLog and lineStartPos then
+                                    insert(lineLog, { startByte = startByte + lineStartPos - 1, height = lineHeight })
+                                    lineStartPos = nil
+                                end
+                                cursorY = cursorY + lineHeight
+                                cursorX = leftMargin
+                                if cursorY + lastLineH <= maxH then
+                                    if lineLog then
+                                        lineStartPos = blockStartPos or wStart
+                                        blockStartPos = nil
+                                    end
+                                    if doDraw then
+                                        ensureBlockquoteRule(cursorY)
+                                        if isPlain then
+                                            readerFont:drawText(cleanWord, cursorX, cursorY)
+                                        else
+                                            drawStyledSegments(segments, cursorX, cursorY)
+                                        end
+                                    end
+                                    cursorX = cursorX + wordW + activeSpaceW
+                                    inItalic = nextIt
+                                    inBold = nextBd
+                                    bytePos = wEnd + 1
+                                else
+                                    break
+                                end
                             end
                         end
                     end
@@ -4595,6 +4901,61 @@ function ui.rebuildUnifiedLibraryRows()
         ui.cover.prewarmPending = true
         ui.cover.scanDone = false
     end
+end
+
+function ui.focusBookInLibrary(targetBook)
+    if not targetBook or not ui.lib then return false end
+    local targetPath = targetBook.path
+    local targetTitle = targetBook.title
+
+    local function findRowIndex()
+        local rows = ui.lib.rows or {}
+        for i = 1, #rows do
+            local r = rows[i]
+            if r and r.kind == "book" and r.book then
+                if (targetPath and r.book.path == targetPath) or (targetTitle and r.book.title == targetTitle) then
+                    return i
+                end
+            end
+        end
+        return nil
+    end
+
+    local function applyFound(idx)
+        selectedBookIdx = idx
+        ui.lib.focusZone = "list"
+        syncLibrarySelection(false)
+        setupMenus()
+        wakeDisplay()
+        return true
+    end
+
+    -- 1. Prefer the book's updated position inside the current tab / shelf view
+    local idx = findRowIndex()
+    if idx then return applyFound(idx) end
+
+    -- 2. If an active search filter hid the book, clear it and re-check
+    if ui.libFilter and #ui.libFilter > 0 then
+        ui.libFilter = ""
+        ui.rebuildUnifiedLibraryRows()
+        idx = findRowIndex()
+        if idx then return applyFound(idx) end
+    end
+
+    -- 3. Book graduated out of its previous shelf (e.g. Unread -> Reading) or came from Get Books:
+    --    check Home first, then fall back to the full Library tab.
+    local fallbacks = { "home", "library" }
+    for fi = 1, #fallbacks do
+        ui.lib.tab = fallbacks[fi]
+        ui.lib.drill = nil
+        ui.lib.focusZone = "list"
+        libScrollTop = 1
+        ui.rebuildUnifiedLibraryRows()
+        idx = findRowIndex()
+        if idx then return applyFound(idx) end
+    end
+
+    return false
 end
 
 ui.search = {
@@ -9073,8 +9434,17 @@ function ui.wrapFootnoteText(text, font, maxW)
                 else
                     if cur ~= "" then
                         insert(lines, cur)
+                        cur = ""
                     end
-                    cur = word
+                    if font:getTextWidth(word) > maxW then
+                        local chunks = ui.forceBreakLongWord(word, maxW, font)
+                        for ci = 1, #chunks - 1 do
+                            insert(lines, chunks[ci])
+                        end
+                        cur = (#chunks > 0) and chunks[#chunks] or ""
+                    else
+                        cur = word
+                    end
                 end
             end
             if cur ~= "" then
@@ -11030,6 +11400,9 @@ setupMenus = function()
             scene = SCENE_LIBRARY
             anim.tabInit = false
             refreshVisibleBooks()
+            if currentBook and ui.focusBookInLibrary then
+                ui.focusBookInLibrary(currentBook)
+            end
         end)
         sysMenu:addMenuItem("Chapters", function()
             ui.focusNavTab(2)

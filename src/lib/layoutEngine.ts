@@ -525,48 +525,85 @@ export function wrapParagraph(
       } else if (lastSpaceVisIdx > 0) {
         // Optional syllable-hyphenation fallback if current word has no soft hyphens
         let splitHandled = false;
-        if (hyphenationEnabled && !isHeading) {
-          let wordEnd = i;
-          while (wordEnd < rawPara.length && rawPara[wordEnd] !== ' ' && rawPara[wordEnd] !== SOFT_HYPHEN) {
-            wordEnd++;
+        let wordEnd = i;
+        while (wordEnd < rawPara.length && rawPara[wordEnd] !== ' ') {
+          wordEnd++;
+        }
+        const rawWordStart = lastSpaceRawIdx + 1;
+        const rawWordSlice = rawPara.slice(rawWordStart, wordEnd);
+        const cleanWord = stripInlineMarkers(rawWordSlice).replace(/\u00AD/g, '');
+        const prefix = visibleLine.slice(0, lastSpaceVisIdx);
+        const availW = activeMaxW - measureText(prefix);
+
+        const emitWordSplitAt = (splitAt: number, addDash: boolean) => {
+          let seenVis = 0;
+          let rawSplitPos = rawWordStart;
+          let wordStyle = styleBitmaskAtRawIndex(rawPara, rawWordStart);
+          const wordSegStyles: number[] = [];
+          while (rawSplitPos < wordEnd && seenVis < splitAt) {
+            const wc = rawPara[rawSplitPos];
+            if (isInlineMarker(wc)) {
+              if (wc === INLINE_ITALIC_ON) wordStyle |= STYLE_ITALIC;
+              else if (wc === INLINE_ITALIC_OFF) wordStyle &= ~STYLE_ITALIC;
+              else if (wc === INLINE_BOLD_ON) wordStyle |= STYLE_BOLD;
+              else if (wc === INLINE_BOLD_OFF) wordStyle &= ~STYLE_BOLD;
+            } else if (wc !== SOFT_HYPHEN) {
+              wordSegStyles.push(wordStyle);
+              seenVis++;
+            }
+            rawSplitPos++;
           }
-          const rawWordStart = lastSpaceRawIdx + 1;
-          const rawWordSlice = rawPara.slice(rawWordStart, wordEnd);
-          const cleanWord = stripInlineMarkers(rawWordSlice);
-          if (!rawWordSlice.includes(SOFT_HYPHEN) && cleanWord.length > 0) {
-            const prefix = visibleLine.slice(0, lastSpaceVisIdx);
-            const availW = activeMaxW - measureText(prefix);
-            const splitAt = findSuffixHyphenBreak(cleanWord, availW, measureText);
-            if (splitAt > 0) {
-              // Map clean split index back to raw index while building exact styles
-              let seenVis = 0;
-              let rawSplitPos = rawWordStart;
-              let wordStyle = styleBitmaskAtRawIndex(rawPara, rawWordStart);
-              const wordSegStyles: number[] = [];
-              while (rawSplitPos < wordEnd && seenVis < splitAt) {
-                const wc = rawPara[rawSplitPos];
-                if (isInlineMarker(wc)) {
-                  if (wc === INLINE_ITALIC_ON) wordStyle |= STYLE_ITALIC;
-                  else if (wc === INLINE_ITALIC_OFF) wordStyle &= ~STYLE_ITALIC;
-                  else if (wc === INLINE_BOLD_ON) wordStyle |= STYLE_BOLD;
-                  else if (wc === INLINE_BOLD_OFF) wordStyle &= ~STYLE_BOLD;
-                } else {
-                  wordSegStyles.push(wordStyle);
-                  seenVis++;
-                }
-                rawSplitPos++;
+          while (rawSplitPos < wordEnd && rawPara[rawSplitPos] === SOFT_HYPHEN) {
+            rawSplitPos++;
+          }
+          const emitted = prefix + cleanWord.slice(0, splitAt) + (addDash ? '-' : '');
+          const emittedStyles = [
+            ...visibleStyles.slice(0, lastSpaceVisIdx),
+            ...wordSegStyles,
+            ...(addDash ? [wordStyle] : []),
+          ];
+          commitLine(emitted, emittedStyles, lineStartInPara, Math.max(lineStartInPara, rawSplitPos - 1));
+          i = rawSplitPos;
+          lineStartInPara = i;
+          curStyle = styleBitmaskAtRawIndex(rawPara, i);
+          splitHandled = true;
+        };
+
+        if (hyphenationEnabled && !isHeading && !rawWordSlice.includes(SOFT_HYPHEN) && cleanWord.length > 0) {
+          const splitAt = findSuffixHyphenBreak(cleanWord, availW, measureText);
+          if (splitAt > 0) {
+            emitWordSplitAt(splitAt, true);
+          }
+        }
+
+        // If the word itself is wider than a full line and enough room remains on this line,
+        // start force-hyphenating right here (matching Playdate Lua behaviour).
+        if (!splitHandled && cleanWord.length > 1 && measureText(cleanWord) > blockMaxWidth && availW >= Math.floor(activeMaxW * 0.25)) {
+          // Try logical syllable break first even if hyphenation toggle is off, if it uses >=35% of availW
+          const logicalSplit = !isHeading ? findSuffixHyphenBreak(cleanWord, availW, measureText) : -1;
+          if (
+            logicalSplit > 0 &&
+            (measureText(cleanWord.slice(0, logicalSplit) + '-') >= Math.floor(availW * 0.35) ||
+              measureText(cleanWord.slice(logicalSplit)) <= blockMaxWidth)
+          ) {
+            emitWordSplitAt(logicalSplit, true);
+          } else {
+            let cutLen = 0;
+            let cutDash = true;
+            for (let k = 1; k < cleanWord.length; k++) {
+              const code = cleanWord.charCodeAt(k - 1);
+              if (code >= 0xd800 && code <= 0xdbff && k < cleanWord.length) continue;
+              const lastCh = cleanWord[k - 1];
+              const needDash = lastCh !== '-' && lastCh !== '—' && lastCh !== '/';
+              if (measureText(cleanWord.slice(0, k) + (needDash ? '-' : '')) <= availW) {
+                cutLen = k;
+                cutDash = needDash;
+              } else {
+                break;
               }
-              const emitted = prefix + cleanWord.slice(0, splitAt) + '-';
-              const emittedStyles = [
-                ...visibleStyles.slice(0, lastSpaceVisIdx),
-                ...wordSegStyles,
-                wordStyle,
-              ];
-              commitLine(emitted, emittedStyles, lineStartInPara, rawSplitPos - 1);
-              i = rawSplitPos;
-              lineStartInPara = i;
-              curStyle = styleBitmaskAtRawIndex(rawPara, i);
-              splitHandled = true;
+            }
+            if (cutLen >= 2) {
+              emitWordSplitAt(cutLen, cutDash);
             }
           }
         }
@@ -582,9 +619,86 @@ export function wrapParagraph(
           curStyle = styleBitmaskAtRawIndex(rawPara, i);
         }
       } else {
-        commitLine(visibleLine, visibleStyles, lineStartInPara, Math.max(lineStartInPara, i - 1));
-        lineStartInPara = i;
-        curStyle = styleBitmaskAtRawIndex(rawPara, i);
+        // Oversized single word starting a line (wider than activeMaxW): prefer logical syllable
+        // break if it fits nicely, otherwise force-hyphenate on a character boundary within activeMaxW.
+        let lineSplitHandled = false;
+        let wordEnd = i;
+        while (wordEnd < rawPara.length && rawPara[wordEnd] !== ' ') {
+          wordEnd++;
+        }
+        const rawWordSlice = rawPara.slice(lineStartInPara, wordEnd);
+        const cleanWord = stripInlineMarkers(rawWordSlice).replace(/\u00AD/g, '');
+
+        const emitOversizedStartSplit = (splitAt: number, addDash: boolean) => {
+          let seenVis = 0;
+          let rawSplitPos = lineStartInPara;
+          let wordStyle = styleBitmaskAtRawIndex(rawPara, lineStartInPara);
+          const segStyles: number[] = [];
+          while (rawSplitPos < wordEnd && seenVis < splitAt) {
+            const wc = rawPara[rawSplitPos];
+            if (isInlineMarker(wc)) {
+              if (wc === INLINE_ITALIC_ON) wordStyle |= STYLE_ITALIC;
+              else if (wc === INLINE_ITALIC_OFF) wordStyle &= ~STYLE_ITALIC;
+              else if (wc === INLINE_BOLD_ON) wordStyle |= STYLE_BOLD;
+              else if (wc === INLINE_BOLD_OFF) wordStyle &= ~STYLE_BOLD;
+            } else if (wc !== SOFT_HYPHEN) {
+              segStyles.push(wordStyle);
+              seenVis++;
+            }
+            rawSplitPos++;
+          }
+          while (rawSplitPos < wordEnd && rawPara[rawSplitPos] === SOFT_HYPHEN) {
+            rawSplitPos++;
+          }
+          const emitted = cleanWord.slice(0, splitAt) + (addDash ? '-' : '');
+          const emittedStyles = addDash ? [...segStyles, wordStyle] : segStyles;
+          commitLine(emitted, emittedStyles, lineStartInPara, Math.max(lineStartInPara, rawSplitPos - 1));
+          i = rawSplitPos;
+          lineStartInPara = i;
+          curStyle = styleBitmaskAtRawIndex(rawPara, i);
+          lineSplitHandled = true;
+        };
+
+        if (hyphenationEnabled && !isHeading && !rawWordSlice.includes(SOFT_HYPHEN) && cleanWord.length > 0) {
+          const splitAt = findSuffixHyphenBreak(cleanWord, activeMaxW, measureText);
+          if (
+            splitAt > 0 &&
+            (measureText(cleanWord.slice(0, splitAt) + '-') >= Math.floor(activeMaxW * 0.35) ||
+              measureText(cleanWord.slice(splitAt)) <= blockMaxWidth)
+          ) {
+            emitOversizedStartSplit(splitAt, true);
+          }
+        }
+
+        if (!lineSplitHandled) {
+          // Guaranteed forced hyphenation on a character boundary so text never overflows
+          let cutLen = visibleLine.length;
+          let cutDash = true;
+          while (cutLen > 1) {
+            const prevCode = visibleLine.charCodeAt(cutLen - 1);
+            if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
+              cutLen--;
+              continue;
+            }
+            const lastCh = visibleLine[cutLen - 1];
+            const needDash = lastCh !== '-' && lastCh !== '—' && lastCh !== '/';
+            if (measureText(visibleLine.slice(0, cutLen) + (needDash ? '-' : '')) <= activeMaxW) {
+              cutDash = needDash;
+              break;
+            }
+            cutLen--;
+          }
+          if (cutLen <= 1) {
+            cutLen = 1;
+            if (visibleLine.length >= 2) {
+              const c0 = visibleLine.charCodeAt(0);
+              if (c0 >= 0xd800 && c0 <= 0xdbff) cutLen = 2;
+            }
+            const lastCh = visibleLine[cutLen - 1];
+            cutDash = lastCh !== '-' && lastCh !== '—' && lastCh !== '/';
+          }
+          emitOversizedStartSplit(cutLen, cutDash && cutLen < cleanWord.length);
+        }
       }
 
       visibleLine = '';

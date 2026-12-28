@@ -47,6 +47,7 @@ export type ActiveModal =
   | 'library-search'
   | 'tutorial'
   | 'footnote'
+  | 'book-end'
   | 'notice';
 
 export interface ScreenModalsProps {
@@ -126,6 +127,11 @@ export interface ScreenModalsProps {
   activeFont?: FontOption;
   noticeTitle?: string;
   noticeMessage?: string;
+  bookEndAuthor?: string | null;
+  bookEndAlreadyFinished?: boolean;
+  bookEndNextBook?: { book: BookEntry; reason: string } | null;
+  onFinishAndReturnToLibrary?: () => void;
+  onFinishAndOpenNextBook?: (book: BookEntry) => void;
 }
 
 const MARGIN_KEYS: MarginPreset[] = ['compact', 'normal', 'wide'];
@@ -316,6 +322,11 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
   activeFont,
   noticeTitle = 'Notice',
   noticeMessage = '',
+  bookEndAuthor = null,
+  bookEndAlreadyFinished = false,
+  bookEndNextBook = null,
+  onFinishAndReturnToLibrary,
+  onFinishAndOpenNextBook,
 }) => {
   const [folderNameInput, setFolderNameInput] = useState('');
   const [folderError, setFolderError] = useState<string | null>(null);
@@ -1983,6 +1994,110 @@ export const ScreenModals: React.FC<ScreenModalsProps> = ({
             >
               <ControlPrompt text="Press [A] or [B] to dismiss" glyphSize={11} />
             </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (modal === 'book-end') {
+    const endRows: Array<{
+      id: 'finish-library' | 'next-book' | 'keep-reading';
+      label: string;
+      badge: string;
+      onActivate: () => void;
+    }> = [
+      {
+        id: 'finish-library',
+        label: bookEndAlreadyFinished ? 'Back to Library' : 'Mark Finished & Library',
+        badge: bookEndAlreadyFinished ? 'Finished' : 'Done',
+        onActivate: () => {
+          onFinishAndReturnToLibrary?.();
+        },
+      },
+    ];
+    if (bookEndNextBook) {
+      endRows.push({
+        id: 'next-book',
+        label: `Next: ${bookEndNextBook.book.name}`,
+        badge: bookEndNextBook.reason,
+        onActivate: () => {
+          onFinishAndOpenNextBook?.(bookEndNextBook.book);
+        },
+      });
+    }
+    endRows.push({
+      id: 'keep-reading',
+      label: 'Keep Reading',
+      badge: 'Stay',
+      onActivate: onClose,
+    });
+
+    const safeIdx = Math.max(0, Math.min(endRows.length - 1, selectedIndex));
+    const bmCount = bookmarks.length;
+    const summaryParts: string[] = [];
+    if (bookEndAuthor) summaryParts.push(bookEndAuthor);
+    if (bmCount > 0) {
+      summaryParts.push(`${bmCount} ${bmCount === 1 ? 'bookmark' : 'bookmarks'}`);
+    } else if (bookEndAuthor) {
+      summaryParts.push('Final page');
+    } else {
+      summaryParts.push("You've reached the final page");
+    }
+
+    return (
+      <div
+        className="absolute inset-0 z-30 flex items-center justify-center bg-[#B7B5AD]/85 [.playdate-lcd-inverted_&]:bg-[#1A1918]/85 p-3"
+        data-testid="book-end-modal"
+      >
+        <div
+          className="w-[360px] h-[196px] rounded-[5px] border-2 border-current bg-[#B7B5AD] [.playdate-lcd-inverted_&]:bg-[#1A1918] shadow-[3px_3px_0_currentColor] px-3 py-2 flex flex-col justify-between"
+          style={{ fontFamily: "'PT Sans', system-ui, sans-serif" }}
+        >
+          <div>
+            <div className="pb-1 border-b border-current flex items-baseline justify-between gap-2">
+              <span className="text-[13px] font-bold leading-none">Book Complete</span>
+              <span className="text-[11px] font-mono-tabular font-semibold opacity-85 leading-none">
+                100%
+              </span>
+            </div>
+            <div className="pt-1.5 pb-1.5 border-b border-current/70">
+              <div className="text-[13px] font-bold leading-tight truncate">
+                {bookTitle || 'Book'}
+              </div>
+              <div className="text-[11px] leading-tight opacity-80 truncate mt-0.5">
+                {summaryParts.join(' · ')}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-1 my-auto">
+            {endRows.map((row, idx) => {
+              const isSel = idx === safeIdx;
+              return (
+                <button
+                  key={row.id}
+                  type="button"
+                  data-testid={`book-end-row-${row.id}`}
+                  onMouseEnter={() => onSelectIndex(idx)}
+                  onClick={row.onActivate}
+                  className={`w-full h-[25px] px-2 rounded-[4px] flex items-center justify-between gap-2 text-left cursor-pointer transition-colors ${
+                    isSel
+                      ? 'bg-[#1A1918] text-[#B7B5AD] [.playdate-lcd-inverted_&]:bg-[#B7B5AD] [.playdate-lcd-inverted_&]:text-[#1A1918] font-bold'
+                      : 'hover:bg-current/10'
+                  }`}
+                >
+                  <span className="text-[12px] leading-none truncate">{row.label}</span>
+                  <span className="text-[10px] leading-none shrink-0 opacity-85">
+                    {row.badge}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="pt-1 border-t border-current/60 text-center text-[10px] font-semibold opacity-85">
+            <ControlPrompt text="[A] Select · [U/D] Choose · [B] Stay" glyphSize={10} />
           </div>
         </div>
       </div>

@@ -2919,8 +2919,12 @@ end
 local function nextPage(keepScrollRemainder)
     if currPageMeta.endByte >= bookLength then
         scrollY = 0
+        if not keepScrollRemainder and scene == SCENE_READER and activeModal == MODAL_NONE and currentBook and ui.openBookEndModal then
+            ui.openBookEndModal()
+        end
         return
     end
+    if ui.bookEnd then ui.bookEnd.endPullAccum = 0 end
     wakeDisplay()
 
     if pendingPreRender == "next" or pendingPreRender == "both" then
@@ -2959,6 +2963,7 @@ local function nextPage(keepScrollRemainder)
 end
 
 local function prevPage(keepScrollRemainder)
+    if ui.bookEnd then ui.bookEnd.endPullAccum = 0 end
     if currPageMeta.startByte <= 1 then
         scrollY = 0
         return
@@ -3550,6 +3555,8 @@ do
                                 sortKey = lower(displayTitle),
                                 author = author,
                                 subtitle = subtitle,
+                                series = meta and meta.series or nil,
+                                seriesIndex = meta and meta.seriesIndex or nil,
                                 tags = tags,
                                 ext = ext,
                                 isBuiltIn = isBuiltIn,
@@ -3836,6 +3843,8 @@ end
 -- or indexer upgrades automatically invalidate stale caches (or via manual Re-index).
 local function openBook(book, forceReindex, skipImages)
     wakeDisplay()
+    if ui.bookEnd then ui.bookEnd.endPullAccum = 0 end
+    if ui.lib then ui.lib.letterBadge = nil end
     if lower(sub(book.path, -5)) == ".epub" then
         if not pd.file.isdir("cache") then pd.file.mkdir("cache") end
         local safeName = calibre.buildCacheSlug(book.path)
@@ -4642,6 +4651,10 @@ ui.lib = {
     scrollTop = 1,
     sortToast = nil,
     sortToastUntil = 0,
+    letterBadge = nil,
+    letterBadgeUntil = 0,
+    lastMoveMs = 0,
+    rapidMoves = 0,
 }
 
 function ui.getFocusedLibraryRow()
@@ -4903,7 +4916,7 @@ function ui.rebuildUnifiedLibraryRows()
     end
 end
 
-function ui.focusBookInLibrary(targetBook)
+function ui.focusBookInLibrary(targetBook, preferLibraryTab)
     if not targetBook or not ui.lib then return false end
     local targetPath = targetBook.path
     local targetTitle = targetBook.title
@@ -4924,10 +4937,23 @@ function ui.focusBookInLibrary(targetBook)
     local function applyFound(idx)
         selectedBookIdx = idx
         ui.lib.focusZone = "list"
+        ui.lib.letterBadge = nil
         syncLibrarySelection(false)
         setupMenus()
         wakeDisplay()
         return true
+    end
+
+    -- 0. When jumping straight to a newly downloaded book, open the Library tab directly.
+    if preferLibraryTab then
+        ui.lib.tab = "library"
+        ui.lib.drill = nil
+        ui.lib.focusZone = "list"
+        if ui.libFilter and #ui.libFilter > 0 then ui.libFilter = "" end
+        libScrollTop = 1
+        ui.rebuildUnifiedLibraryRows()
+        local libIdx = findRowIndex()
+        if libIdx then return applyFound(libIdx) end
     end
 
     -- 1. Prefer the book's updated position inside the current tab / shelf view
@@ -4956,6 +4982,55 @@ function ui.focusBookInLibrary(targetBook)
     end
 
     return false
+end
+
+function ui.getFastScrollLetter(book)
+    if not book then return nil end
+    local raw
+    if state.libSort == ui.LIB_SORT_AUTHOR then
+        raw = book.author or book.subtitle or ""
+    else
+        raw = book.title or ""
+    end
+    local ch = string.match(raw, "[%a%d]")
+    if not ch then return "#" end
+    local up = string.upper(ch)
+    if string.match(up, "%a") then
+        return up
+    end
+    return "#"
+end
+
+function ui.maybeShowFastScrollBadge(fromCrank)
+    local lib = ui.lib
+    if not lib then return end
+    local inSortableView = (lib.tab == "library") or (lib.tab == "shelves" and lib.drill ~= nil)
+    local isAlphaSort = (state.libSort ~= LIB_SORT_RECENT and state.libSort ~= ui.LIB_SORT_UNREAD)
+    if not inSortableView or not isAlphaSort or #(lib.rows or {}) < 6 then
+        lib.letterBadge = nil
+        lib.rapidMoves = 0
+        return
+    end
+    local now = pd.getCurrentTimeMilliseconds()
+    if fromCrank then
+        lib.rapidMoves = 2
+    else
+        if now - (lib.lastMoveMs or 0) <= 380 then
+            lib.rapidMoves = (lib.rapidMoves or 0) + 1
+        else
+            lib.rapidMoves = 1
+        end
+    end
+    lib.lastMoveMs = now
+    if lib.rapidMoves >= 2 then
+        local focused = ui.getFocusedLibraryBook()
+        local letter = ui.getFastScrollLetter(focused)
+        if letter then
+            lib.letterBadge = letter
+            lib.letterBadgeUntil = now + 750
+            isDirty = true
+        end
+    end
 end
 
 ui.search = {
@@ -6630,6 +6705,240 @@ function ui.drawSettingsModal(now)
 end
 
 ui.MODAL_STORAGE = 8
+ui.MODAL_BOOK_END = 9
+
+ui.bookEnd = {
+    selected = 1,
+    rows = {},
+    nextBook = nil,
+    nextReason = nil,
+    endPullAccum = 0,
+}
+
+function ui.findNextBookRecommendation(book)
+    if not book then return nil, nil end
+    local others = {}
+    for i = 1, #masterLibrary do
+        local b = masterLibrary[i]
+        if b and b ~= book and b.path ~= book.path and b.title ~= book.title and calibre.isBookVisible(b) then
+            insert(others, b)
+        end
+    end
+    if #others == 0 then return nil, nil end
+
+    -- 1. Same Calibre series, next volume in order
+    local curSeries = book.series and lower(trimStr(book.series)) or ""
+    if #curSeries > 0 then
+        local sameSeries = {}
+        for i = 1, #others do
+            local b = others[i]
+            if b.series and lower(trimStr(b.series)) == curSeries then
+                insert(sameSeries, b)
+            end
+        end
+        if #sameSeries > 0 then
+            table.sort(sameSeries, function(a, b)
+                local ia = tonumber(a.seriesIndex) or 1e9
+                local ib = tonumber(b.seriesIndex) or 1e9
+                if ia ~= ib then return ia < ib end
+                return (a.sortKey or lower(a.title)) < (b.sortKey or lower(b.title))
+            end)
+            local curIdx = tonumber(book.seriesIndex)
+            local later = {}
+            for i = 1, #sameSeries do
+                local b = sameSeries[i]
+                if curIdx ~= nil then
+                    local bi = tonumber(b.seriesIndex)
+                    if bi ~= nil and bi > curIdx then
+                        insert(later, b)
+                    end
+                elseif not ui.isBookFinished(b) then
+                    insert(later, b)
+                end
+            end
+            local pick = nil
+            for i = 1, #later do
+                if not ui.isBookFinished(later[i]) then
+                    pick = later[i]
+                    break
+                end
+            end
+            if not pick then pick = later[1] end
+            if pick then
+                local idxNum = tonumber(pick.seriesIndex)
+                local badge = idxNum and ("Series #" .. tostring(idxNum)) or "Next in series"
+                return pick, badge
+            end
+        end
+    end
+
+    -- 2. Next unfinished book in the same custom shelf (A-Z)
+    local curFolder = calibre.getBookFolder(book.title)
+    if curFolder and #curFolder > 0 then
+        local shelfList = {}
+        for i = 1, #others do
+            local b = others[i]
+            if calibre.getBookFolder(b.title) == curFolder and not ui.isBookFinished(b) then
+                insert(shelfList, b)
+            end
+        end
+        if #shelfList > 0 then
+            table.sort(shelfList, function(a, b)
+                return (a.sortKey or lower(a.title)) < (b.sortKey or lower(b.title))
+            end)
+            return shelfList[1], curFolder
+        end
+    end
+
+    -- 3. Next unfinished book in the Library (A-Z)
+    local libList = {}
+    for i = 1, #others do
+        local b = others[i]
+        if not ui.isBookFinished(b) then
+            insert(libList, b)
+        end
+    end
+    if #libList > 0 then
+        table.sort(libList, function(a, b)
+            return (a.sortKey or lower(a.title)) < (b.sortKey or lower(b.title))
+        end)
+        return libList[1], "Up next"
+    end
+
+    return nil, nil
+end
+
+function ui.openBookEndModal()
+    if not currentBook then return end
+    local alreadyFinished = ui.isBookFinished(currentBook)
+    local nextBook, nextReason = ui.findNextBookRecommendation(currentBook)
+    local rows = {
+        {
+            id = "finish_library",
+            label = alreadyFinished and "Back to Library" or "Mark Finished & Library",
+            badge = alreadyFinished and "Finished" or "Done",
+        },
+    }
+    if nextBook then
+        insert(rows, {
+            id = "next_book",
+            label = "Next: " .. sanitizeDisplayText(nextBook.title or ""),
+            badge = nextReason or "Up next",
+            book = nextBook,
+        })
+    end
+    insert(rows, {
+        id = "keep_reading",
+        label = "Keep Reading",
+        badge = "Stay",
+    })
+    ui.bookEnd.rows = rows
+    ui.bookEnd.selected = 1
+    ui.bookEnd.nextBook = nextBook
+    ui.bookEnd.nextReason = nextReason
+    ui.bookEnd.endPullAccum = 0
+    openModal(ui.MODAL_BOOK_END)
+end
+
+function ui.activateBookEndRow()
+    local row = ui.bookEnd.rows and ui.bookEnd.rows[ui.bookEnd.selected]
+    if not row then
+        closeModal()
+        return
+    end
+    if row.id == "keep_reading" then
+        closeModal()
+        return
+    end
+    local finishedBook = currentBook
+    if finishedBook then
+        local st = state.books[finishedBook.title]
+        if not st then
+            st = { byte = currPageMeta.startByte or 1, pct = 1, bookmarks = {}, lutKey = "", lut = { 1 } }
+            state.books[finishedBook.title] = st
+        end
+        st.finished = true
+        st.pct = 1
+        st.lastReadAt = (pd.getSecondsSinceEpoch and pd.getSecondsSinceEpoch()) or (st.lastReadAt or 0)
+        flushStateToDisk()
+    end
+    closeModal()
+    if row.id == "next_book" and row.book then
+        openBook(row.book)
+        return
+    end
+    scene = SCENE_LIBRARY
+    refreshVisibleBooks()
+    if finishedBook then
+        ui.focusBookInLibrary(finishedBook, false)
+    else
+        setupMenus()
+        wakeDisplay()
+    end
+end
+
+function ui.drawBookEndModal(now)
+    local my = floor(evalTween(anim.modalY, now))
+    local cardX, cardY, cardW, cardH = 20, 22 + my, 360, 196
+    ui.drawCard(cardX, cardY, cardW, cardH)
+    setUiFont()
+    gfx.drawText("*Book Complete*", cardX + 12, cardY + 9)
+    setUiMetaFont()
+    gfx.drawTextAligned("100%", cardX + cardW - 12, cardY + 11, kTextAlignment.right)
+    gfx.drawLine(cardX + 10, cardY + 28, cardX + cardW - 10, cardY + 28)
+
+    local titleStr = sanitizeDisplayText((currentBook and currentBook.title) or "Book")
+    setUiFont()
+    gfx.drawTextInRect("*" .. titleStr .. "*", cardX + 12, cardY + 34, cardW - 24, UI_FONT_H + 1, nil, "...", kTextAlignment.left)
+
+    local authorStr = (currentBook and currentBook.author and #currentBook.author > 0) and sanitizeDisplayText(currentBook.author) or nil
+    local bmCount = (currentBook and state.books[currentBook.title] and state.books[currentBook.title].bookmarks and #state.books[currentBook.title].bookmarks) or 0
+    local metaLine
+    if authorStr and bmCount > 0 then
+        metaLine = authorStr .. " · " .. tostring(bmCount) .. (bmCount == 1 and " bookmark" or " bookmarks")
+    elseif authorStr then
+        metaLine = authorStr .. " · Final page"
+    elseif bmCount > 0 then
+        metaLine = "Final page · " .. tostring(bmCount) .. (bmCount == 1 and " bookmark" or " bookmarks")
+    else
+        metaLine = "You've reached the final page"
+    end
+    setUiMetaFont()
+    gfx.drawTextInRect(metaLine, cardX + 12, cardY + 52, cardW - 24, UI_META_H + 2, nil, "...", kTextAlignment.left)
+    gfx.drawLine(cardX + 10, cardY + 69, cardX + cardW - 10, cardY + 69)
+
+    local rows = ui.bookEnd.rows or {}
+    local rowH = 25
+    local rowPitch = 29
+    local startY = cardY + 76 + ((#rows <= 2) and 14 or 0)
+    for i = 1, #rows do
+        local row = rows[i]
+        local ry = startY + (i - 1) * rowPitch
+        local isSel = (i == ui.bookEnd.selected)
+        local badgeStr = row.badge or ""
+        setUiMetaFont()
+        local badgeW = (#badgeStr > 0) and (uiMetaFont:getTextWidth(badgeStr) + 10) or 0
+        setUiFont()
+        local labelMaxW = (cardW - 36) - badgeW
+        local labelText = isSel and ("*" .. row.label .. "*") or row.label
+        gfx.drawTextInRect(labelText, cardX + 18, ry + floor((rowH - UI_FONT_H) / 2), labelMaxW, UI_FONT_H + 1, nil, "...", kTextAlignment.left)
+        if #badgeStr > 0 then
+            setUiMetaFont()
+            gfx.drawTextAligned(badgeStr, cardX + cardW - 18, ry + floor((rowH - UI_META_H) / 2), kTextAlignment.right)
+            setUiFont()
+        end
+        if isSel then
+            gfx.setColor(gfx.kColorXOR)
+            gfx.fillRoundRect(cardX + 10, ry, cardW - 20, rowH, 4)
+            gfx.setColor(gfx.kColorBlack)
+        end
+    end
+
+    gfx.drawLine(cardX + 10, cardY + cardH - 25, cardX + cardW - 10, cardY + cardH - 25)
+    setUiMetaFont()
+    ui.drawRichText("[A] Select · [U/D] Choose · [B] Stay", SCREEN_W / 2, cardY + cardH - 19, kTextAlignment.center)
+    setUiFont()
+end
 
 ui.storage = {
     rows = {},
@@ -7236,6 +7545,7 @@ ui.store = {
     detailBook = nil,
     detailStatus = "",
     detailError = nil,
+    lastDownloadedBook = nil,
     busy = false,
     mode = nil,
     conn = nil,
@@ -7598,19 +7908,23 @@ function ui.registerDownloadedBook(destPath, item, fileBytes)
             remove(masterLibrary, i)
         end
     end
-    insert(masterLibrary, {
+    local newBook = {
         path = relPath,
         title = displayTitle,
         sortKey = lower(displayTitle),
         author = author,
         subtitle = author,
+        series = (item and item.series and #item.series > 0) and sanitizeDisplayText(item.series) or nil,
+        seriesIndex = item and item.seriesIndex or nil,
         tags = (item and item.tags) or {},
         ext = ext,
         isBuiltIn = false,
         builtinCover = nil,
         addedAt = addedAt,
         _fileBytes = fileBytes or pd.file.getSize(destPath) or 0,
-    })
+    }
+    insert(masterLibrary, newBook)
+    ui.store.lastDownloadedBook = newBook
     table.sort(masterLibrary, function(a, b) return (a.sortKey or lower(a.title)) < (b.sortKey or lower(b.title)) end)
     refreshVisibleBooks()
 end
@@ -7634,18 +7948,24 @@ function ui.storeCancelRequest(turnOffWifi)
     isDirty = true
 end
 
-function ui.storeClose(turnOffWifi)
+function ui.storeClose(turnOffWifi, skipDownloadFocus)
     ui.storeCancelRequest(turnOffWifi)
     ui.store.detailBook = nil
     ui.store.detailStatus = ""
     ui.store.detailError = nil
+    local dlBook = ui.store.lastDownloadedBook
+    ui.store.lastDownloadedBook = nil
     if scene == SCENE_STORE then
         scene = SCENE_LIBRARY
         if ui.store.returnTabIdx ~= nil then
             currentTabIdx = ui.store.returnTabIdx
         end
         refreshVisibleBooks()
-        setupMenus()
+        if not skipDownloadFocus and dlBook then
+            ui.focusBookInLibrary(dlBook, true)
+        else
+            setupMenus()
+        end
     end
     wakeDisplay()
 end
@@ -9989,6 +10309,18 @@ function ui.drawLibrary(now)
         if #rows > visCount then
             ui.drawScrollBar(SCREEN_W - 6, listTop + 2, (visCount * rowPitch) - 6, #rows, visCount, scrollTop)
         end
+
+        if activeModal == MODAL_NONE and lib.letterBadge and now < (lib.letterBadgeUntil or 0) then
+            local bx, by, bs = SCREEN_W - 40, 104, 28
+            gfx.setColor(gfx.kColorWhite)
+            gfx.fillRoundRect(bx - 2, by - 2, bs + 4, bs + 4, 6)
+            gfx.setColor(gfx.kColorBlack)
+            gfx.fillRoundRect(bx, by, bs, bs, 5)
+            gfx.setImageDrawMode(gfx.kDrawModeFillWhite)
+            setUiFont()
+            gfx.drawTextAligned("*" .. lib.letterBadge .. "*", bx + floor(bs / 2), by + floor((bs - UI_FONT_H) / 2), kTextAlignment.center)
+            gfx.setImageDrawMode(gfx.kDrawModeCopy)
+        end
     end
 
     -- 3. BOTTOM HARDWARE CONTROL BAR (y = 216..239)
@@ -10206,6 +10538,8 @@ function ui.drawReader(now)
         ui.drawNavModal(now)
     elseif activeModal == MODAL_FOOTNOTE then
         ui.drawFootnoteModal(now)
+    elseif activeModal == ui.MODAL_BOOK_END then
+        ui.drawBookEndModal(now)
     elseif activeModal == MODAL_SETTINGS then
         ui.drawSettingsModal(now)
     elseif activeModal == MODAL_ALERT then
@@ -10370,6 +10704,11 @@ function pd.update()
         isDirty = true
     end
 
+    if scene == SCENE_LIBRARY and ui.lib and ui.lib.letterBadge and now >= (ui.lib.letterBadgeUntil or 0) then
+        ui.lib.letterBadge = nil
+        isDirty = true
+    end
+
     if scene == SCENE_LIBRARY and activeModal == MODAL_NONE and isHoldingA and not aHoldTriggered then
         if now - aHoldStart >= 600 then
             aHoldTriggered = true
@@ -10521,6 +10860,10 @@ function pd.AButtonDown()
         closeModal()
         return
     end
+    if activeModal == ui.MODAL_BOOK_END then
+        ui.activateBookEndRow()
+        return
+    end
     if activeModal == MODAL_RECOVERY then
         local recBook = ui.recovery.book
         local choice = ui.recovery.selected
@@ -10550,7 +10893,7 @@ function pd.AButtonDown()
             local installed = ui.storeFindInstalledBook(st.detailBook)
             if installed then
                 local bookToOpen = installed
-                ui.storeClose(true)
+                ui.storeClose(true, true)
                 openBook(bookToOpen)
             else
                 ui.storeStartDownload(st.detailBook)
@@ -10936,14 +11279,22 @@ function pd.upButtonDown()
             local listTotal = #(ui.lib.rows or {})
             if listTotal == 0 or selectedBookIdx <= 1 then
                 ui.lib.focusZone = "header"
+                ui.lib.letterBadge = nil
                 wakeDisplay()
             else
                 selectedBookIdx = selectedBookIdx - 1
                 syncLibrarySelection(true)
+                ui.maybeShowFastScrollBadge(false)
             end
         end
     elseif scene == SCENE_READER then
-        if activeModal == MODAL_NAV then
+        if activeModal == ui.MODAL_BOOK_END then
+            local count = #(ui.bookEnd.rows or {})
+            if count > 0 then
+                ui.bookEnd.selected = ((ui.bookEnd.selected - 2) % count) + 1
+                wakeDisplay()
+            end
+        elseif activeModal == MODAL_NAV then
             if ui.search.scanning then return end
             local list = ui.getNavModalItems()
             if #list > 0 then
@@ -11013,10 +11364,17 @@ function pd.downButtonDown()
             if listTotal > 0 and selectedBookIdx < listTotal then
                 selectedBookIdx = selectedBookIdx + 1
                 syncLibrarySelection(true)
+                ui.maybeShowFastScrollBadge(false)
             end
         end
     elseif scene == SCENE_READER then
-        if activeModal == MODAL_NAV then
+        if activeModal == ui.MODAL_BOOK_END then
+            local count = #(ui.bookEnd.rows or {})
+            if count > 0 then
+                ui.bookEnd.selected = (ui.bookEnd.selected % count) + 1
+                wakeDisplay()
+            end
+        elseif activeModal == MODAL_NAV then
             if ui.search.scanning then return end
             local list = ui.getNavModalItems()
             if #list > 0 then
@@ -11213,11 +11571,19 @@ function pd.cranked(change, _)
                 if itemTotal > 0 then
                     selectedBookIdx = max(1, min(itemTotal, selectedBookIdx + ticks))
                     syncLibrarySelection(true)
+                    ui.maybeShowFastScrollBadge(true)
                 end
             end
         end
     elseif scene == SCENE_READER then
-        if activeModal == MODAL_NAV then
+        if activeModal == ui.MODAL_BOOK_END then
+            local ticks = consumeMenuCrankTicks(change)
+            local count = #(ui.bookEnd.rows or {})
+            if ticks ~= 0 and count > 0 then
+                wakeDisplay()
+                ui.bookEnd.selected = max(1, min(count, ui.bookEnd.selected + ticks))
+            end
+        elseif activeModal == MODAL_NAV then
             if ui.search.scanning then return end
             local ticks = consumeMenuCrankTicks(change)
             if ticks ~= 0 then
@@ -11249,6 +11615,17 @@ function pd.cranked(change, _)
             wakeDisplay()
             if pendingPreRender then
                 executePendingPreRender()
+            end
+            if currPageMeta.endByte >= bookLength and change > 0 then
+                ui.bookEnd.endPullAccum = (ui.bookEnd.endPullAccum or 0) + change
+                scrollY = 0
+                if ui.bookEnd.endPullAccum >= 90 then
+                    ui.bookEnd.endPullAccum = 0
+                    ui.openBookEndModal()
+                end
+                return
+            elseif change < 0 then
+                ui.bookEnd.endPullAccum = 0
             end
             scrollY = scrollY - floor(change * 1.3)
 

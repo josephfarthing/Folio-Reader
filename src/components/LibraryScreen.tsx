@@ -30,6 +30,7 @@ export interface LibraryScreenProps {
   selectedIndex: number;
   sortMode: LibrarySortMode;
   sortToast?: string | null;
+  fastScrollLetter?: string | null;
   filterQuery: string;
   folderMap: Record<string, string>;
   booksState: Record<string, BookProgressState>;
@@ -171,6 +172,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   selectedIndex,
   sortMode,
   sortToast = null,
+  fastScrollLetter = null,
   filterQuery,
   folderMap,
   booksState,
@@ -729,6 +731,17 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                 className="absolute left-0 w-[3px] rounded-[1px] bg-current"
                 style={{ top: `${thumbY}px`, height: `${thumbH}px` }}
               />
+            </div>
+          )}
+
+          {/* Fast-Scroll Letter Badge (A–Z / #) */}
+          {fastScrollLetter && (
+            <div
+              className="pointer-events-none absolute right-[11px] top-1/2 -translate-y-1/2 z-20 w-[28px] h-[28px] rounded-[5px] border-2 border-[#B7B5AD] [.playdate-lcd-inverted_&]:border-[#1A1918] bg-[#1A1918] text-[#B7B5AD] [.playdate-lcd-inverted_&]:bg-[#B7B5AD] [.playdate-lcd-inverted_&]:text-[#1A1918] shadow-[1px_1px_0_currentColor] flex items-center justify-center text-[15px] font-bold leading-none"
+              data-testid="fast-scroll-letter-badge"
+              aria-hidden="true"
+            >
+              {fastScrollLetter}
             </div>
           )}
         </div>

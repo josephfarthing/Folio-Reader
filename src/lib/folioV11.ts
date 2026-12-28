@@ -996,6 +996,7 @@ export function resolveBookSelectionInLibrary(params: {
   booksState: Record<string, BookProgressState>;
   libSort: LibrarySortMode;
   effectiveFolderMap: Record<string, string>;
+  preferLibraryTab?: boolean;
 }): LibraryBookFocusResolution | null {
   const {
     bookName,
@@ -1006,6 +1007,7 @@ export function resolveBookSelectionInLibrary(params: {
     booksState,
     libSort,
     effectiveFolderMap,
+    preferLibraryTab = false,
   } = params;
 
   const findInRows = (rows: UnifiedLibraryRow[]): number =>
@@ -1028,6 +1030,20 @@ export function resolveBookSelectionInLibrary(params: {
     return [];
   };
 
+  const hadFilter = currentFilterQuery.trim().length > 0;
+
+  if (preferLibraryTab) {
+    const libIdx = findInRows(buildRowsForView('library', null, ''));
+    if (libIdx >= 0) {
+      return {
+        tab: 'library',
+        drillTarget: null,
+        clearFilter: hadFilter,
+        index: libIdx,
+      };
+    }
+  }
+
   // 1. Prefer the book's updated position inside the current tab / shelf view
   const curIdx = findInRows(buildRowsForView(currentTab, currentDrillTarget, currentFilterQuery));
   if (curIdx >= 0) {
@@ -1040,7 +1056,6 @@ export function resolveBookSelectionInLibrary(params: {
   }
 
   // 2. If an active search filter hid the book, clear it and re-check the current view
-  const hadFilter = currentFilterQuery.trim().length > 0;
   if (hadFilter) {
     const unfilteredIdx = findInRows(buildRowsForView(currentTab, currentDrillTarget, ''));
     if (unfilteredIdx >= 0) {
@@ -1069,5 +1084,102 @@ export function resolveBookSelectionInLibrary(params: {
 
   return null;
 }
+
+/**
+ * Returns the uppercase fast-scroll index letter ('A'..'Z', or '#' for digits/symbols/empty)
+ * matching Folio's Library sort order (`az` by title, `author` by author name).
+ */
+export function getFastScrollLetter(
+  book: Pick<BookEntry, 'name' | 'author'>,
+  sortMode: LibrarySortMode
+): string {
+  const raw = sortMode === 'author' ? (book.author ?? '').trim() : (book.name ?? '').trim();
+  const match = raw.match(/[A-Za-z0-9]/);
+  if (!match) return '#';
+  const ch = match[0].toUpperCase();
+  return ch >= 'A' && ch <= 'Z' ? ch : '#';
+}
+
+export interface NextBookRecommendation {
+  book: BookEntry;
+  reason: string;
+}
+
+/**
+ * Picks the best "Up Next" book for the End-of-Book summary card:
+ *   1. Next volume in the same Calibre series (`seriesIndex > current.seriesIndex`), preferring unfinished.
+ *   2. Next unfinished book in the same custom shelf (A–Z).
+ *   3. Next unfinished book in the Library (A–Z).
+ */
+export function findNextBookRecommendation(params: {
+  currentBook: BookEntry;
+  masterLibrary: BookEntry[];
+  booksState: Record<string, BookProgressState>;
+  effectiveFolderMap: Record<string, string>;
+}): NextBookRecommendation | null {
+  const { currentBook, masterLibrary, booksState, effectiveFolderMap } = params;
+  const others = masterLibrary.filter((b) => b.name !== currentBook.name);
+  if (others.length === 0) return null;
+
+  // 1. Same Calibre series, next volume in order
+  const curSeries = (currentBook.series ?? '').trim().toLowerCase();
+  if (curSeries) {
+    const curIdx = currentBook.seriesIndex;
+    const sameSeries = others
+      .filter((b) => (b.series ?? '').trim().toLowerCase() === curSeries)
+      .sort((a, b) => {
+        const ia = a.seriesIndex ?? Number.POSITIVE_INFINITY;
+        const ib = b.seriesIndex ?? Number.POSITIVE_INFINITY;
+        if (ia !== ib) return ia - ib;
+        return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+      });
+
+    const later =
+      curIdx !== undefined
+        ? sameSeries.filter((b) => (b.seriesIndex ?? Number.NEGATIVE_INFINITY) > curIdx)
+        : sameSeries.filter((b) => !isBookFinished(booksState[b.name]));
+
+    const preferredLater = later.find((b) => !isBookFinished(booksState[b.name])) ?? later[0];
+    if (preferredLater) {
+      const idxLabel =
+        preferredLater.seriesIndex !== undefined ? ` · #${preferredLater.seriesIndex}` : '';
+      return {
+        book: preferredLater,
+        reason: `Next in series${idxLabel}`,
+      };
+    }
+  }
+
+  // 2. Same custom shelf (unfinished, A–Z)
+  const curFolder = effectiveFolderMap[currentBook.name];
+  if (curFolder) {
+    const shelfUnfinished = others
+      .filter(
+        (b) =>
+          effectiveFolderMap[b.name] === curFolder && !isBookFinished(booksState[b.name])
+      )
+      .sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+    if (shelfUnfinished.length > 0) {
+      return {
+        book: shelfUnfinished[0],
+        reason: `Up next in ${curFolder}`,
+      };
+    }
+  }
+
+  // 3. Any unfinished book in Library (A–Z)
+  const libraryUnfinished = others
+    .filter((b) => !isBookFinished(booksState[b.name]))
+    .sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+  if (libraryUnfinished.length > 0) {
+    return {
+      book: libraryUnfinished[0],
+      reason: 'Up next in Library',
+    };
+  }
+
+  return null;
+}
+
 
 

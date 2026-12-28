@@ -101,8 +101,10 @@ import {
   computeShelfScrollX,
   extractOpfCoverHref,
   filterBooksByQuery,
+  findNextBookRecommendation,
   generateProceduralCoverSpec,
   getEditorialJacketStyle,
+  getFastScrollLetter,
   getShelfRowItemCount,
   hashBookTitle,
   HEADER_TOOLS,
@@ -1604,8 +1606,8 @@ test('c_src/epub_bridge.c uses streaming XHTML extraction, chunked PDB finalizat
   );
 
   const pdxinfo = fs.readFileSync(path.resolve(process.cwd(), 'source/pdxinfo'), 'utf-8');
-  assert.match(pdxinfo, /version=1\.2\.0/);
-  assert.match(pdxinfo, /buildNumber=49/);
+  assert.match(pdxinfo, /version=1\.2\.1/);
+  assert.match(pdxinfo, /buildNumber=50/);
 });
 
 test('parseEpubArrayBuffer extracts EPUB2 (Discworld-style) and EPUB3 footnotes, skips back-links, and round-trips through parseBookContent', async () => {
@@ -2623,7 +2625,7 @@ test('Large-library (119+ books) unified Split-Pane cover cache & performance op
   assert.ok(luaSrc.includes('ui.cover.scannedSet'), 'ui.stepShelfCoverScan must track scanned books to avoid repeated Flash rescans');
 
   const pdxinfoRaw = fs.readFileSync(path.resolve(process.cwd(), 'source/pdxinfo'), 'utf-8');
-  assert.ok(pdxinfoRaw.includes('version=1.2.0') && pdxinfoRaw.includes('buildNumber=49'), 'source/pdxinfo must be bumped to 1.2.0 (build 49)');
+  assert.ok(pdxinfoRaw.includes('version=1.2.1') && pdxinfoRaw.includes('buildNumber=50'), 'source/pdxinfo must be bumped to 1.2.1 (build 50)');
 });
 
 test('Folio Storage & Book Deletion (1.1.6-a5) validates safe delete paths, formats sizes, sorts largest-first, and wires Playdate ui.MODAL_STORAGE', () => {
@@ -3262,8 +3264,8 @@ test('Folio 1.2.0 release hardening: Gutenberg/OPDS download completion & progre
   const siteHtml = fs.readFileSync(path.resolve(process.cwd(), 'public/site/index.html'), 'utf-8');
   const pkgJson = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf-8'));
 
-  // 1. Version 1.2.0 consistency
-  assert.equal(pkgJson.version, '1.2.0');
+  // 1. Version 1.2.1 consistency
+  assert.equal(pkgJson.version, '1.2.1');
 
   // 2. Gutenberg / OPDS download EOF & live progress fixes
   assert.ok(luaSrc.includes('conn:setKeepAlive(false)'), 'Downloads must disable HTTP keep-alive so servers close cleanly at EOF');
@@ -3426,9 +3428,119 @@ test('Returning to the Library always focuses the just-read book even if it reor
 
   // 5. Playdate Lua wires ui.focusBookInLibrary(currentBook) on Library menu return
   const luaSrc = fs.readFileSync(path.resolve(process.cwd(), 'source/main.lua'), 'utf-8');
-  assert.ok(luaSrc.includes('function ui.focusBookInLibrary(targetBook)'), 'Playdate Lua must define ui.focusBookInLibrary');
+  assert.ok(luaSrc.includes('function ui.focusBookInLibrary(targetBook, preferLibraryTab)'), 'Playdate Lua must define ui.focusBookInLibrary');
   assert.ok(luaSrc.includes('ui.focusBookInLibrary(currentBook)'), 'Playdate Library menu return must call ui.focusBookInLibrary(currentBook)');
 });
+
+test('Folio 1.2.1 QoL: download auto-focus, fast-scroll letter badge, and End-of-Book summary card', () => {
+  const books = [
+    { name: '1984', filename: '1984.pdb', ext: '.pdb' as const, path: '', isPDB: true, author: 'George Orwell', addedAt: 100 },
+    { name: 'Dune', filename: 'dune.pdb', ext: '.pdb' as const, path: '', isPDB: true, author: 'Frank Herbert', series: 'Dune', seriesIndex: 1, addedAt: 200 },
+    { name: 'Dune Messiah', filename: 'dune2.pdb', ext: '.pdb' as const, path: '', isPDB: true, author: 'Frank Herbert', series: 'Dune', seriesIndex: 2, addedAt: 300 },
+    { name: 'Children of Dune', filename: 'dune3.pdb', ext: '.pdb' as const, path: '', isPDB: true, author: 'Frank Herbert', series: 'Dune', seriesIndex: 3, addedAt: 400 },
+    { name: '“The” Hobbit', filename: 'hobbit.pdb', ext: '.pdb' as const, path: '', isPDB: true, author: 'J.R.R. Tolkien', addedAt: 500 },
+    { name: 'Zebra Tales', filename: 'zebra.pdb', ext: '.pdb' as const, path: '', isPDB: true, author: 'Ada Lovelace', addedAt: 600 },
+  ];
+
+  // 1. Jump to newly downloaded book directly in Library tab (clearing any active filter)
+  const dlFocus = resolveBookSelectionInLibrary({
+    bookName: 'Zebra Tales',
+    currentTab: 'stores',
+    currentDrillTarget: null,
+    currentFilterQuery: 'Dune',
+    masterLibrary: books,
+    booksState: {},
+    libSort: 'az',
+    effectiveFolderMap: {},
+    preferLibraryTab: true,
+  });
+  assert.deepEqual(dlFocus, { tab: 'library', drillTarget: null, clearFilter: true, index: 5 });
+
+  // 2. Fast-scroll letter badge (A–Z, Author, punctuation-stripped, numeric #)
+  assert.equal(getFastScrollLetter(books[0], 'az'), '#');
+  assert.equal(getFastScrollLetter(books[0], 'author'), 'G');
+  assert.equal(getFastScrollLetter(books[1], 'az'), 'D');
+  assert.equal(getFastScrollLetter(books[4], 'az'), 'T');
+  assert.equal(getFastScrollLetter(books[5], 'author'), 'A');
+  assert.equal(getFastScrollLetter({ name: '!!!', author: '' }, 'az'), '#');
+
+  // 3. End-of-Book next-book recommendation priority:
+  //    a) Same Calibre series next index
+  const recSeries = findNextBookRecommendation({
+    currentBook: books[1], // Dune #1
+    masterLibrary: books,
+    booksState: {},
+    effectiveFolderMap: { Dune: 'Sci-Fi', '1984': 'Sci-Fi' },
+  });
+  assert.equal(recSeries?.book.name, 'Dune Messiah');
+  assert.equal(recSeries?.reason, 'Next in series · #2');
+
+  //    b) Skips already-finished #2 in series to prefer unfinished #3
+  const recSeriesSkip = findNextBookRecommendation({
+    currentBook: books[1], // Dune #1
+    masterLibrary: books,
+    booksState: { 'Dune Messiah': { readIndex: 999, progress: 1, finished: true, bookmarks: [] } },
+    effectiveFolderMap: {},
+  });
+  assert.equal(recSeriesSkip?.book.name, 'Children of Dune');
+  assert.equal(recSeriesSkip?.reason, 'Next in series · #3');
+
+  //    c) End of series falls back to unfinished book in same custom shelf
+  const recShelf = findNextBookRecommendation({
+    currentBook: books[3], // Children of Dune (#3, final in series)
+    masterLibrary: books,
+    booksState: {
+      Dune: { readIndex: 1, progress: 1, finished: true, bookmarks: [] },
+      'Dune Messiah': { readIndex: 1, progress: 1, finished: true, bookmarks: [] },
+    },
+    effectiveFolderMap: { 'Children of Dune': 'Sci-Fi', '1984': 'Sci-Fi' },
+  });
+  assert.equal(recShelf?.book.name, '1984');
+  assert.equal(recShelf?.reason, 'Up next in Sci-Fi');
+
+  //    d) No same-shelf unread falls back to Library unread (A–Z)
+  const recLibrary = findNextBookRecommendation({
+    currentBook: books[3],
+    masterLibrary: books,
+    booksState: {
+      '1984': { readIndex: 1, progress: 1, finished: true, bookmarks: [] },
+      Dune: { readIndex: 1, progress: 1, finished: true, bookmarks: [] },
+      'Dune Messiah': { readIndex: 1, progress: 1, finished: true, bookmarks: [] },
+      '“The” Hobbit': { readIndex: 1, progress: 1, finished: true, bookmarks: [] },
+    },
+    effectiveFolderMap: { 'Children of Dune': 'Sci-Fi', '1984': 'Sci-Fi' },
+  });
+  assert.equal(recLibrary?.book.name, 'Zebra Tales');
+  assert.equal(recLibrary?.reason, 'Up next in Library');
+
+  //    e) Returns null when every other book is already finished
+  const allFinished = Object.fromEntries(
+    books.map((b) => [b.name, { readIndex: 1, progress: 1, finished: true, bookmarks: [] }])
+  );
+  const recNone = findNextBookRecommendation({
+    currentBook: books[3],
+    masterLibrary: books,
+    booksState: allFinished,
+    effectiveFolderMap: {},
+  });
+  assert.equal(recNone, null);
+
+  // 4. Playdate Lua invariants for all 3 QoL features + version 1.2.1 (build 50)
+  const luaSrc = fs.readFileSync(path.resolve(process.cwd(), 'source/main.lua'), 'utf-8');
+  assert.ok(luaSrc.includes('lastDownloadedBook = nil'), 'ui.store must track lastDownloadedBook');
+  assert.ok(luaSrc.includes('ui.store.lastDownloadedBook = newBook'), 'ui.registerDownloadedBook must record newly downloaded book');
+  assert.ok(luaSrc.includes('ui.focusBookInLibrary(dlBook, true)'), 'ui.storeClose must jump to newly downloaded book in Library');
+  assert.ok(luaSrc.includes('ui.storeClose(true, true)'), 'Open Now in store must skip download auto-focus before launching reader');
+  assert.ok(luaSrc.includes('function ui.getFastScrollLetter(book)'), 'Playdate Lua must define ui.getFastScrollLetter');
+  assert.ok(luaSrc.includes('function ui.maybeShowFastScrollBadge(fromCrank)'), 'Playdate Lua must define ui.maybeShowFastScrollBadge');
+  assert.ok(luaSrc.includes('lib.letterBadge and now < (lib.letterBadgeUntil or 0)'), 'ui.drawLibrary must render the fast-scroll letter badge');
+  assert.ok(luaSrc.includes('ui.MODAL_BOOK_END = 9'), 'Playdate Lua must define ui.MODAL_BOOK_END');
+  assert.ok(luaSrc.includes('function ui.findNextBookRecommendation(book)'), 'Playdate Lua must recommend next book in series/shelf/library');
+  assert.ok(luaSrc.includes('function ui.openBookEndModal()'), 'Playdate Lua must define ui.openBookEndModal');
+  assert.ok(luaSrc.includes('function ui.drawBookEndModal(now)'), 'Playdate Lua must define ui.drawBookEndModal');
+  assert.ok(luaSrc.includes('seriesIndex = meta and meta.seriesIndex or nil'), 'calibre.scanDir must preserve seriesIndex for series next-book recommendations');
+});
+
 
 
 
